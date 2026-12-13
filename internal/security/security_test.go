@@ -1,0 +1,187 @@
+package security
+
+import (
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestArgon2idHashAndVerify(t *testing.T) {
+	hasher := DefaultPasswordHasher()
+
+	h1, err := hasher.Hash("SuperSecretPass123!")
+	if err != nil {
+		t.Fatalf("Hash 1 error: %v", err)
+	}
+	h2, err := hasher.Hash("SuperSecretPass123!")
+	if err != nil {
+		t.Fatalf("Hash 2 error: %v", err)
+	}
+	if h1 == h2 {
+		t.Fatalf("expected distinct salts/hashes for identical passwords")
+	}
+	if !strings.HasPrefix(h1, "$argon2id$v=19$m=65536,t=3,p=2$") {
+		t.Errorf("unexpected PHC format: %s", h1)
+	}
+
+	ok, err := hasher.Verify("SuperSecretPass123!", h1)
+	if err != nil || !ok {
+		t.Fatalf("Verify valid password = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	ok, err = hasher.Verify("WrongPassword!", h1)
+	if err != nil || ok {
+		t.Fatalf("Verify wrong password = (%v, %v), want (false, nil)", ok, err)
+	}
+}
+
+func TestGenerateTempPassword(t *testing.T) {
+	p1, err := GenerateTempPassword(16)
+	if err != nil {
+		t.Fatalf("GenerateTempPassword 1 error: %v", err)
+	}
+	p2, err := GenerateTempPassword(16)
+	if err != nil {
+		t.Fatalf("GenerateTempPassword 2 error: %v", err)
+	}
+	if len(p1) != 16 {
+		t.Errorf("len(p1) = %d, want 16", len(p1))
+	}
+	if p1 == p2 {
+		t.Errorf("expected two generated passwords to differ")
+	}
+	for _, forbidden := range []string{"0", "O", "l", "1", "I"} {
+		if strings.Contains(p1, forbidden) {
+			t.Errorf("generated temp password %q contains ambiguous char %q", p1, forbidden)
+		}
+	}
+}
+
+func TestTokenManagerIssueParseAndExpiration(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	tm, err := NewTokenManager(secret, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager error: %v", err)
+	}
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	tm.nowFn = func() time.Time { return now }
+
+	tok, err := tm.IssueAccessToken("user-1", "sess-1", true)
+	if err != nil {
+		t.Fatalf("IssueAccessToken error: %v", err)
+	}
+
+	claims, err := tm.ParseAccessToken(tok)
+	if err != nil {
+		t.Fatalf("ParseAccessToken error: %v", err)
+	}
+	if claims.Subject != "user-1" || claims.SessionID != "sess-1" || !claims.MustChangePassword {
+		t.Errorf("unexpected claims: %+v", claims)
+	}
+
+	// Tampered token must fail.
+	if _, err := tm.ParseAccessToken(tok + "x"); err == nil {
+		t.Fatalf("expected error for tampered token")
+	}
+
+	// Token signed with another secret must fail.
+	otherTM, _ := NewTokenManager("fedcba9876543210fedcba9876543210", 15*time.Minute)
+	otherTM.nowFn = tm.nowFn
+	if _, err := otherTM.ParseAccessToken(tok); err == nil {
+		t.Fatalf("expected error for token signed with wrong secret")
+	}
+
+	// Expired token must fail.
+	tm.nowFn = func() time.Time { return now.Add(16 * time.Minute) }
+	if _, err := tm.ParseAccessToken(tok); err == nil {
+		t.Fatalf("expected error for expired token")
+	}
+}
+
+func TestOpaqueTokenAndHash(t *testing.T) {
+	t1, err := GenerateOpaqueToken(32)
+	if err != nil {
+		t.Fatalf("GenerateOpaqueToken error: %v", err)
+	}
+	t2, err := GenerateOpaqueToken(32)
+	if err != nil {
+		t.Fatalf("GenerateOpaqueToken error: %v", err)
+	}
+	if t1 == t2 {
+		t.Fatalf("expected distinct opaque tokens")
+	}
+	if h1, h2 := HashToken(t1), HashToken(t1); h1 != h2 || len(h1) != 64 {
+		t.Fatalf("unexpected SHA-256 token hash: %q", h1)
+	}
+}
+
+func TestRateLimiterAllowBlockAndRecover(t *testing.T) {
+	rl := NewRateLimiter(3, time.Minute)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	rl.nowFn = func() time.Time { return now }
+
+	for i := 0; i < 3; i++ {
+		if ok, _ := rl.Allow("127.0.0.1"); !ok {
+			t.Fatalf("attempt %d should be allowed", i+1)
+		}
+	}
+
+	ok, retryAfter := rl.Allow("127.0.0.1")
+	if ok {
+		t.Fatalf("4th attempt should be blocked")
+	}
+	if retryAfter <= 0 {
+		t.Errorf("retryAfter = %v, want > 0", retryAfter)
+	}
+
+	// Another IP is unaffected.
+	if ok, _ := rl.Allow("10.0.0.5"); !ok {
+		t.Fatalf("different key should be allowed")
+	}
+
+	// After window expires, original key recovers.
+	now = now.Add(61 * time.Second)
+	if ok, _ := rl.Allow("127.0.0.1"); !ok {
+		t.Fatalf("key should recover after window elapses")
+	}
+}
+
+func TestRateLimiterBoundedMaxEntries(t *testing.T) {
+	rl := NewRateLimiterWithMaxEntries(5, time.Minute, 10)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	rl.nowFn = func() time.Time { return now }
+
+	for i := 0; i < 50; i++ {
+		now = now.Add(time.Millisecond)
+		if ok, _ := rl.Allow(fmt.Sprintf("ip-%d", i)); !ok {
+			t.Fatalf("expected key %d to be allowed", i)
+		}
+	}
+	if rl.Len() > 10 {
+		t.Fatalf("RateLimiter map grew to %d entries, want <= 10", rl.Len())
+	}
+}
+
+func TestPasswordHasherConcurrencyCap(t *testing.T) {
+	hasher := NewPasswordHasher(Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	hash, err := hasher.Hash("ConcurrentSecret123!")
+	if err != nil {
+		t.Fatalf("Hash: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, err := hasher.Verify("ConcurrentSecret123!", hash)
+			if err != nil || !ok {
+				t.Errorf("concurrent Verify = (%v, %v), want (true, nil)", ok, err)
+			}
+		}()
+	}
+	wg.Wait()
+}

@@ -1,0 +1,291 @@
+package config
+
+import (
+	"bytes"
+	"errors"
+	"flag"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestLoadDefaults(t *testing.T) {
+	cfg, err := Load(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+
+	if cfg.Host != DefaultHost {
+		t.Errorf("Host = %q, want %q", cfg.Host, DefaultHost)
+	}
+	if cfg.Port != DefaultPort {
+		t.Errorf("Port = %d, want %d", cfg.Port, DefaultPort)
+	}
+	if cfg.DataDir != DefaultDataDir {
+		t.Errorf("DataDir = %q, want %q", cfg.DataDir, DefaultDataDir)
+	}
+	if cfg.MaxUploadMB != DefaultMaxUploadMB {
+		t.Errorf("MaxUploadMB = %d, want %d", cfg.MaxUploadMB, DefaultMaxUploadMB)
+	}
+	if cfg.MaxTextEditMB != DefaultMaxTextEditMB {
+		t.Errorf("MaxTextEditMB = %d, want %d", cfg.MaxTextEditMB, DefaultMaxTextEditMB)
+	}
+	if cfg.MaxStorageGB != DefaultMaxStorageGB {
+		t.Errorf("MaxStorageGB = %v, want %v", cfg.MaxStorageGB, DefaultMaxStorageGB)
+	}
+	if cfg.MaxStorageBytes() != 15*1024*1024*1024 {
+		t.Errorf("MaxStorageBytes() = %d, want %d", cfg.MaxStorageBytes(), int64(15*1024*1024*1024))
+	}
+	if cfg.MaxThumbnailMB != DefaultMaxThumbnailMB {
+		t.Errorf("MaxThumbnailMB = %v, want %v", cfg.MaxThumbnailMB, DefaultMaxThumbnailMB)
+	}
+	if cfg.MaxThumbnailBytes() != 256*1024*1024 {
+		t.Errorf("MaxThumbnailBytes() = %d, want %d", cfg.MaxThumbnailBytes(), int64(256*1024*1024))
+	}
+	if cfg.MaxNoteMB != DefaultMaxNoteMB {
+		t.Errorf("MaxNoteMB = %v, want %v", cfg.MaxNoteMB, DefaultMaxNoteMB)
+	}
+	if cfg.MaxNoteBytes() != 2*1024*1024 {
+		t.Errorf("MaxNoteBytes() = %d, want %d", cfg.MaxNoteBytes(), int64(2*1024*1024))
+	}
+	if cfg.DefaultLocale != DefaultLocale {
+		t.Errorf("DefaultLocale = %q, want %q", cfg.DefaultLocale, DefaultLocale)
+	}
+	if cfg.TrashRetentionDays != DefaultTrashRetentionDays {
+		t.Errorf("TrashRetentionDays = %d, want %d", cfg.TrashRetentionDays, DefaultTrashRetentionDays)
+	}
+	if cfg.CookieSecure != DefaultCookieSecure {
+		t.Errorf("CookieSecure = %q, want %q", cfg.CookieSecure, DefaultCookieSecure)
+	}
+	if cfg.TrustProxy != DefaultTrustProxy {
+		t.Errorf("TrustProxy = %v, want %v", cfg.TrustProxy, DefaultTrustProxy)
+	}
+	if cfg.LogLevel != DefaultLogLevel {
+		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, DefaultLogLevel)
+	}
+	if cfg.Addr() != "0.0.0.0:8080" {
+		t.Errorf("Addr() = %q, want 0.0.0.0:8080", cfg.Addr())
+	}
+}
+
+func TestLoadCLIFlagsOverrideEnv(t *testing.T) {
+	env := map[string]string{
+		"NEXXA_HOST":                 "127.0.0.1",
+		"NEXXA_PORT":                 "9000",
+		"NEXXA_DATA_DIR":             "/tmp/env-data",
+		"NEXXA_MAX_UPLOAD_MB":        "256",
+		"NEXXA_MAX_TEXT_EDIT_MB":     "10",
+		"NEXXA_MAX_STORAGE_GB":       "50",
+		"NEXXA_MAX_THUMBNAIL_MB":     "512",
+		"NEXXA_MAX_NOTE_MB":          "4",
+		"NEXXA_DEFAULT_LOCALE":       "es_ES",
+		"NEXXA_TRASH_RETENTION_DAYS": "15",
+		"NEXXA_COOKIE_SECURE":        "true",
+		"NEXXA_TRUST_PROXY":          "true",
+		"NEXXA_LOG_LEVEL":            "warn",
+		"NEXXA_CORS_ORIGINS":         "http://localhost:5173, https://nexxa.local",
+	}
+	getenv := func(k string) string { return env[k] }
+
+	args := []string{
+		"--port", "8081",
+		"--data-dir", "/tmp/cli-data",
+		"--max-storage-gb", "25.5",
+		"--max-thumbnail-mb", "128",
+		"--max-note-mb", "6",
+		"--default-locale", "en_US",
+		"--trash-retention-days", "45",
+		"--log-level", "debug",
+		"--cookie-secure", "false",
+	}
+
+	cfg, err := Load(args, getenv)
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+
+	if cfg.Host != "127.0.0.1" {
+		t.Errorf("Host = %q, want 127.0.0.1", cfg.Host)
+	}
+	if cfg.Port != 8081 {
+		t.Errorf("Port = %d, want 8081 (CLI should override env)", cfg.Port)
+	}
+	if cfg.DataDir != "/tmp/cli-data" {
+		t.Errorf("DataDir = %q, want /tmp/cli-data", cfg.DataDir)
+	}
+	if cfg.MaxStorageGB != 25.5 {
+		t.Errorf("MaxStorageGB = %v, want 25.5", cfg.MaxStorageGB)
+	}
+	if cfg.MaxThumbnailMB != 128 {
+		t.Errorf("MaxThumbnailMB = %v, want 128", cfg.MaxThumbnailMB)
+	}
+	if cfg.MaxNoteMB != 6 {
+		t.Errorf("MaxNoteMB = %v, want 6", cfg.MaxNoteMB)
+	}
+	if cfg.DefaultLocale != "en_US" {
+		t.Errorf("DefaultLocale = %q, want en_US", cfg.DefaultLocale)
+	}
+	if cfg.TrashRetentionDays != 45 {
+		t.Errorf("TrashRetentionDays = %d, want 45", cfg.TrashRetentionDays)
+	}
+	if cfg.LogLevel != "debug" {
+		t.Errorf("LogLevel = %q, want debug", cfg.LogLevel)
+	}
+	if cfg.CookieSecure != "false" {
+		t.Errorf("CookieSecure = %q, want false", cfg.CookieSecure)
+	}
+	if !cfg.TrustProxy {
+		t.Errorf("TrustProxy = false, want true")
+	}
+	if cfg.MaxUploadMB != 256 || cfg.MaxTextEditMB != 10 {
+		t.Errorf("unexpected env numeric values: upload=%d text=%d", cfg.MaxUploadMB, cfg.MaxTextEditMB)
+	}
+	wantOrigins := []string{"http://localhost:5173", "https://nexxa.local"}
+	if !slices.Equal(cfg.CORSOrigins, wantOrigins) {
+		t.Errorf("CORSOrigins = %v, want %v", cfg.CORSOrigins, wantOrigins)
+	}
+}
+
+func TestLoadZeroAndPositiveQuotas(t *testing.T) {
+	// 0 is valid for MaxStorageGB (disables uploads) and MaxThumbnailMB (disables thumbnails).
+	cfg, err := Load([]string{"--max-storage-gb", "0", "--max-thumbnail-mb", "0", "--max-note-mb", "12"}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load() unexpected error for zero quotas: %v", err)
+	}
+	if cfg.MaxStorageGB != 0 || cfg.MaxStorageBytes() != 0 {
+		t.Errorf("MaxStorage = (%v, %d), want (0, 0)", cfg.MaxStorageGB, cfg.MaxStorageBytes())
+	}
+	if cfg.MaxThumbnailMB != 0 || cfg.MaxThumbnailBytes() != 0 {
+		t.Errorf("MaxThumbnail = (%v, %d), want (0, 0)", cfg.MaxThumbnailMB, cfg.MaxThumbnailBytes())
+	}
+	if cfg.MaxNoteMB != 12 {
+		t.Errorf("MaxNoteMB = %v, want 12", cfg.MaxNoteMB)
+	}
+
+	// Env values also accept 0 for storage/thumbnails.
+	env := map[string]string{
+		"NEXXA_MAX_STORAGE_GB":   "0",
+		"NEXXA_MAX_THUMBNAIL_MB": "0",
+		"NEXXA_DEFAULT_LOCALE":   "es_ES",
+	}
+	cfgEnv, err := Load(nil, func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("Load() env zero quotas error: %v", err)
+	}
+	if cfgEnv.MaxStorageBytes() != 0 || cfgEnv.MaxThumbnailBytes() != 0 || cfgEnv.DefaultLocale != "es_ES" {
+		t.Errorf("unexpected env cfg: %+v", cfgEnv)
+	}
+}
+
+func TestLoadHelpOutputsCleanUsage(t *testing.T) {
+	var buf bytes.Buffer
+	_, err := LoadWithOutput([]string{"--help"}, func(string) string { return "" }, &buf)
+	if !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("LoadWithOutput(--help) err = %v, want flag.ErrHelp", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"Usage: nexxa", "exikun00", "-version", "-max-storage-gb", "-max-thumbnail-mb", "-max-note-mb", "-default-locale", "-trash-retention-days"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("help output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestLoadVersionFlag(t *testing.T) {
+	cfg, err := Load([]string{"--version"}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load(--version) unexpected error: %v", err)
+	}
+	if !cfg.ShowVersion {
+		t.Fatalf("ShowVersion = false, want true")
+	}
+}
+
+func TestLoadValidationErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		env  map[string]string
+	}{
+		{name: "negative port", args: []string{"--port", "-1"}},
+		{name: "port overflow", args: []string{"--port", "70000"}},
+		{name: "non-numeric env port", env: map[string]string{"NEXXA_PORT": "abc"}},
+		{name: "zero max upload", args: []string{"--max-upload-mb", "0"}},
+		{name: "negative max text edit", args: []string{"--max-text-edit-mb", "-5"}},
+		{name: "negative max storage flag", args: []string{"--max-storage-gb", "-1"}},
+		{name: "negative max storage env", env: map[string]string{"NEXXA_MAX_STORAGE_GB": "-0.5"}},
+		{name: "non-numeric max storage env", env: map[string]string{"NEXXA_MAX_STORAGE_GB": "big"}},
+		{name: "negative max thumbnail flag", args: []string{"--max-thumbnail-mb", "-10"}},
+		{name: "negative max thumbnail env", env: map[string]string{"NEXXA_MAX_THUMBNAIL_MB": "-1"}},
+		{name: "zero max note flag", args: []string{"--max-note-mb", "0"}},
+		{name: "negative max note flag", args: []string{"--max-note-mb", "-2"}},
+		{name: "zero max note env", env: map[string]string{"NEXXA_MAX_NOTE_MB": "0"}},
+		{name: "invalid default locale flag", args: []string{"--default-locale", "xx_ZZ"}},
+		{name: "invalid default locale env", env: map[string]string{"NEXXA_DEFAULT_LOCALE": "invalid"}},
+		{name: "removed legacy locale es_MX flag", args: []string{"--default-locale", "es_MX"}},
+		{name: "removed legacy locale en_GB env", env: map[string]string{"NEXXA_DEFAULT_LOCALE": "en_GB"}},
+		{name: "removed legacy locale fr_FR flag", args: []string{"--default-locale", "fr_FR"}},
+		{name: "zero trash retention", args: []string{"--trash-retention-days", "0"}},
+		{name: "negative trash retention", args: []string{"--trash-retention-days", "-3"}},
+		{name: "invalid cookie secure", args: []string{"--cookie-secure", "always"}},
+		{name: "invalid log level", args: []string{"--log-level", "trace"}},
+		{name: "empty data dir", args: []string{"--data-dir", "   "}},
+		{name: "short jwt secret", args: []string{"--jwt-secret", "too-short"}},
+		{name: "invalid trust proxy env", env: map[string]string{"NEXXA_TRUST_PROXY": "notabool"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			getenv := func(k string) string {
+				if tc.env == nil {
+					return ""
+				}
+				return tc.env[k]
+			}
+			var sink bytes.Buffer
+			if _, err := LoadWithOutput(tc.args, getenv, &sink); err == nil {
+				t.Fatalf("expected error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestEnsureDataDirs(t *testing.T) {
+	tmp := filepath.Join(t.TempDir(), "nexxa-data")
+	cfg, err := Load([]string{"--data-dir", tmp}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+
+	if err := cfg.EnsureDataDirs(); err != nil {
+		t.Fatalf("EnsureDataDirs() error: %v", err)
+	}
+
+	for _, dir := range []string{cfg.DataDir, cfg.BlobsDir(), cfg.ThumbnailsDir()} {
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatalf("stat %q: %v", dir, err)
+		}
+		if !info.IsDir() {
+			t.Fatalf("%q is not a directory", dir)
+		}
+	}
+	if cfg.ThumbnailsDir() != filepath.Join(tmp, "thumbnails") {
+		t.Errorf("ThumbnailsDir() = %q", cfg.ThumbnailsDir())
+	}
+}
+
+func TestIsSupportedLocaleStrictCatalog(t *testing.T) {
+	for _, valid := range []string{"es_DO", "es_ES", "en_US", " es_DO "} {
+		if !IsSupportedLocale(valid) {
+			t.Errorf("IsSupportedLocale(%q) = false, want true", valid)
+		}
+	}
+	for _, invalid := range []string{"", "es_MX", "es_CO", "es_AR", "en_GB", "pt_BR", "fr_FR", "de_DE", "it_IT", "xx_ZZ"} {
+		if IsSupportedLocale(invalid) {
+			t.Errorf("IsSupportedLocale(%q) = true, want false", invalid)
+		}
+	}
+}

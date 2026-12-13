@@ -1,0 +1,348 @@
+package service
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/exikun00/Nexxa/internal/database"
+	"github.com/exikun00/Nexxa/internal/domain"
+	"github.com/exikun00/Nexxa/internal/repository"
+	"github.com/exikun00/Nexxa/internal/security"
+)
+
+func newTestAuthService(t *testing.T) (*AuthService, *security.TokenManager) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	// Light Argon2id params strictly for fast unit tests.
+	hasher := security.NewPasswordHasher(security.Argon2Params{
+		Time:    1,
+		Memory:  8 * 1024,
+		Threads: 1,
+		SaltLen: 16,
+		KeyLen:  32,
+	})
+	tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+
+	svc := NewAuthService(
+		repository.NewUserRepository(db),
+		repository.NewSessionRepository(db),
+		hasher,
+		tm,
+	)
+	return svc, tm
+}
+
+func TestBootstrapAdminIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestAuthService(t)
+
+	created, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin 1 error: %v", err)
+	}
+	if !created || len(tempPass) != TempPasswordLength {
+		t.Fatalf("BootstrapAdmin 1 = (created=%v, len=%d), want (true, %d)", created, len(tempPass), TempPasswordLength)
+	}
+
+	created2, tempPass2, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin 2 error: %v", err)
+	}
+	if created2 || tempPass2 != "" {
+		t.Fatalf("BootstrapAdmin 2 = (created=%v, pass=%q), want (false, empty)", created2, tempPass2)
+	}
+}
+
+func TestFirstBootCredentialChangeFlow(t *testing.T) {
+	ctx := context.Background()
+	svc, tm := newTestAuthService(t)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	loginRes, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeMobile,
+		DeviceName: "Pixel 9",
+		IPAddress:  "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("initial Login error: %v", err)
+	}
+	if !loginRes.User.MustChangePassword {
+		t.Fatalf("expected must_change_password=true on first login")
+	}
+
+	claims, err := tm.ParseAccessToken(loginRes.AccessToken)
+	if err != nil || !claims.MustChangePassword {
+		t.Fatalf("expected JWT mcp=true, got claims=%+v err=%v", claims, err)
+	}
+
+	// Reusing the temp password as the new password must fail.
+	if _, err := svc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, UpdateCredentialsInput{
+		CurrentPassword: tempPass,
+		NewUsername:     "angel",
+		NewPassword:     tempPass,
+		IPAddress:       "127.0.0.1",
+	}); err == nil {
+		t.Fatalf("expected error when new password equals temporary password")
+	}
+
+	// Update username to "angel" and set new password.
+	updated, err := svc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, UpdateCredentialsInput{
+		CurrentPassword: tempPass,
+		NewUsername:     "angel",
+		NewPassword:     "NewSecurePass#2026",
+		IPAddress:       "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCredentials error: %v", err)
+	}
+	if updated.User.Username != "angel" || updated.User.MustChangePassword {
+		t.Fatalf("unexpected updated user: %+v", updated.User)
+	}
+
+	newClaims, err := tm.ParseAccessToken(updated.AccessToken)
+	if err != nil || newClaims.MustChangePassword {
+		t.Fatalf("expected fresh JWT with mcp=false, got claims=%+v err=%v", newClaims, err)
+	}
+
+	// Old username "admin" must no longer work.
+	if _, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeWeb,
+	}); err == nil {
+		t.Fatalf("expected login with old username admin to fail")
+	}
+
+	// New username and password must succeed.
+	relogin, err := svc.Login(ctx, LoginInput{
+		Username:   "angel",
+		Password:   "NewSecurePass#2026",
+		ClientType: domain.ClientTypeWeb,
+	})
+	if err != nil {
+		t.Fatalf("relogin with new credentials failed: %v", err)
+	}
+	if relogin.User.MustChangePassword {
+		t.Errorf("expected must_change_password=false after setup")
+	}
+}
+
+func TestRefreshRotationAndReuseDetection(t *testing.T) {
+	ctx := context.Background()
+	svc, _ := newTestAuthService(t)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	loginRes, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeMobile,
+		DeviceName: "Mobile Client",
+		IPAddress:  "10.0.0.2",
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+
+	// First rotation succeeds.
+	rot1, err := svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.2")
+	if err != nil {
+		t.Fatalf("Refresh 1 error: %v", err)
+	}
+	if rot1.RefreshToken == loginRes.RefreshToken {
+		t.Fatalf("expected rotated refresh token to differ from original")
+	}
+
+	// Replay attack: presenting the old refresh token revokes the entire session family.
+	_, err = svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.99")
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
+		t.Fatalf("expected TOKEN_REUSE_DETECTED on replay, got: %v", err)
+	}
+
+	// Even the newer rotated token must now be revoked because the family was compromised.
+	_, err = svc.Refresh(ctx, rot1.RefreshToken, "10.0.0.2")
+	if !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
+		t.Fatalf("expected newer token in compromised family to be revoked, got: %v", err)
+	}
+}
+
+func TestSessionListingAndRevocation(t *testing.T) {
+	ctx := context.Background()
+	svc, tm := newTestAuthService(t)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	s1, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeWeb, DeviceName: "Browser"})
+	if err != nil {
+		t.Fatalf("login 1: %v", err)
+	}
+	s2, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile, DeviceName: "Mobile Client"})
+	if err != nil {
+		t.Fatalf("login 2: %v", err)
+	}
+	s3, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile, DeviceName: "Tablet"})
+	if err != nil {
+		t.Fatalf("login 3: %v", err)
+	}
+
+	c1, _ := tm.ParseAccessToken(s1.AccessToken)
+	c2, _ := tm.ParseAccessToken(s2.AccessToken)
+	_ = s3
+
+	list, err := svc.ListSessions(ctx, s1.User.ID, c1.SessionID)
+	if err != nil {
+		t.Fatalf("ListSessions: %v", err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("len(list) = %d, want 3", len(list))
+	}
+
+	// Revoke session 2 individually.
+	if err := svc.RevokeSession(ctx, s1.User.ID, c2.SessionID); err != nil {
+		t.Fatalf("RevokeSession s2: %v", err)
+	}
+	list, _ = svc.ListSessions(ctx, s1.User.ID, c1.SessionID)
+	if len(list) != 2 {
+		t.Fatalf("len(list) after revoking s2 = %d, want 2", len(list))
+	}
+
+	// Revoke all other sessions except s1.
+	if err := svc.RevokeOtherSessions(ctx, s1.User.ID, c1.SessionID); err != nil {
+		t.Fatalf("RevokeOtherSessions: %v", err)
+	}
+	list, _ = svc.ListSessions(ctx, s1.User.ID, c1.SessionID)
+	if len(list) != 1 || !list[0].IsCurrent {
+		t.Fatalf("expected only current session s1 to remain, got: %+v", list)
+	}
+}
+
+func TestSanitizeDeviceNameRuneTruncationAndUnknownUserLogin(t *testing.T) {
+	// Multi-byte UTF-8 characters must be truncated by runes without corrupting UTF-8.
+	longUTF8 := strings.Repeat("áéíóú🚀", 40) // 240 runes, > 120
+	got := sanitizeDeviceName("  " + longUTF8 + "  ")
+	if !utf8.ValidString(got) {
+		t.Fatalf("sanitizeDeviceName produced invalid UTF-8")
+	}
+	if utf8.RuneCountInString(got) != maxDeviceNameLength {
+		t.Fatalf("rune count = %d, want %d", utf8.RuneCountInString(got), maxDeviceNameLength)
+	}
+
+	// Non-existent user login exercises dummy Argon2id check and still returns 401 INVALID_CREDENTIALS.
+	ctx := context.Background()
+	svc, _ := newTestAuthService(t)
+	_, _, _ = svc.BootstrapAdmin(ctx)
+
+	_, err := svc.Login(ctx, LoginInput{
+		Username:   "no-existe-usuario",
+		Password:   "SomePassword123!",
+		ClientType: domain.ClientTypeWeb,
+	})
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusUnauthorized || appErr.Code != domain.ErrCodeInvalidCredentials {
+		t.Fatalf("expected 401 INVALID_CREDENTIALS for unknown user, got: %v", err)
+	}
+}
+
+func TestSupportedLocalesAndLegacyDBFallback(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	svc := NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+	svc.SetPreferenceDefaults("es_DO", 30)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	loginRes, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeWeb})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	userID := loginRes.User.ID
+
+	// Only es_DO, es_ES, and en_US are accepted.
+	for _, valid := range []string{"es_DO", "es_ES", "en_US"} {
+		loc := valid
+		updated, err := svc.UpdatePreferences(ctx, userID, UpdatePreferencesInput{Locale: &loc})
+		if err != nil {
+			t.Fatalf("UpdatePreferences(%q) unexpected error: %v", valid, err)
+		}
+		if updated.Locale != valid {
+			t.Errorf("updated.Locale = %q, want %q", updated.Locale, valid)
+		}
+	}
+
+	// Legacy or unknown locales must be rejected with 400 VALIDATION_ERROR.
+	for _, invalid := range []string{"es_MX", "es_CO", "en_GB", "fr_FR", "pt_BR", "xx_ZZ", ""} {
+		loc := invalid
+		_, err := svc.UpdatePreferences(ctx, userID, UpdatePreferencesInput{Locale: &loc})
+		var appErr *domain.AppError
+		if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeValidation {
+			t.Fatalf("UpdatePreferences(%q) = %v, want 400 VALIDATION_ERROR", invalid, err)
+		}
+	}
+
+	// Simulate an existing DB row storing an unsupported legacy locale ("es_MX").
+	if _, err := db.Writer().ExecContext(ctx, `UPDATE users SET locale = ? WHERE id = ?`, "es_MX", userID); err != nil {
+		t.Fatalf("inject legacy locale in DB: %v", err)
+	}
+
+	profile, err := svc.GetProfile(ctx, userID)
+	if err != nil {
+		t.Fatalf("GetProfile with legacy DB locale: %v", err)
+	}
+	if profile.Locale != "es_DO" {
+		t.Fatalf("GetProfile legacy locale fallback = %q, want %q", profile.Locale, "es_DO")
+	}
+
+	// Updating an unrelated preference must also return the fallback locale (es_DO).
+	dark := domain.ThemeModeDark
+	updatedAfterLegacy, err := svc.UpdatePreferences(ctx, userID, UpdatePreferencesInput{ThemeMode: &dark})
+	if err != nil {
+		t.Fatalf("UpdatePreferences theme_mode with legacy DB locale: %v", err)
+	}
+	if updatedAfterLegacy.Locale != "es_DO" {
+		t.Fatalf("UpdatePreferences legacy locale fallback = %q, want %q", updatedAfterLegacy.Locale, "es_DO")
+	}
+}

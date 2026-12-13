@@ -1,0 +1,375 @@
+import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
+import { act, render, screen, waitFor } from '@testing-library/react';
+import { MAX_CONCURRENT_UPLOADS, MAX_RECENT_HISTORY, UploadProvider, useUploads } from '../useUploads';
+import { ToastProvider } from '../../components/ui/Toast';
+import { apiClient, ApiError } from '../../api/apiClient';
+import * as filesApi from '../../features/files/filesApi';
+import type { FileItem } from '../../types/api';
+
+function makeFileItem(id: string, name: string, folderId: string | null = null): FileItem {
+  return {
+    id,
+    folder_id: folderId,
+    name,
+    mime_type: 'text/plain',
+    size_bytes: 10,
+    sha256: `sha-${id}`,
+    is_plain_text: true,
+    is_previewable: false,
+    created_at: '2026-12-11T00:00:00Z',
+    updated_at: '2026-12-11T00:00:00Z',
+  };
+}
+
+describe('useUploads & uploadFileWithProgress stability', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    vi.spyOn(window, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify({ status: 'ok', max_upload_bytes: 512 * 1024 * 1024 }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    );
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('enforces max 3 concurrent uploads for 50 queued files, never truncates active/queued tasks, trims only finished history >40, and manages beforeunload', async () => {
+    type DeferredUpload = {
+      file: File;
+      resolve: (item: FileItem) => void;
+      reject: (err: Error) => void;
+    };
+
+    const inFlight: DeferredUpload[] = [];
+    let maxObservedConcurrency = 0;
+
+    vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation((file, _folderId) => {
+      let resolveFn!: (item: FileItem) => void;
+      let rejectFn!: (err: Error) => void;
+      const promise = new Promise<FileItem>((resolve, reject) => {
+        resolveFn = resolve;
+        rejectFn = reject;
+      });
+      const entry: DeferredUpload = {
+        file,
+        resolve: (item) => {
+          const idx = inFlight.indexOf(entry);
+          if (idx !== -1) inFlight.splice(idx, 1);
+          resolveFn(item);
+        },
+        reject: (err) => {
+          const idx = inFlight.indexOf(entry);
+          if (idx !== -1) inFlight.splice(idx, 1);
+          rejectFn(err);
+        },
+      };
+      inFlight.push(entry);
+      if (inFlight.length > maxObservedConcurrency) {
+        maxObservedConcurrency = inFlight.length;
+      }
+      return {
+        promise,
+        abort: () => entry.reject(new ApiError(0, 'ABORTED', 'Subida cancelada.')),
+      };
+    });
+
+    const addEventSpy = vi.spyOn(window, 'addEventListener');
+    const removeEventSpy = vi.spyOn(window, 'removeEventListener');
+
+    let latestCtx!: ReturnType<typeof useUploads>;
+    function Harness() {
+      latestCtx = useUploads();
+      return (
+        <div>
+          <span data-testid="total">{latestCtx.tasks.length}</span>
+          <span data-testid="active">{latestCtx.activeCount}</span>
+          <span data-testid="uploading">{latestCtx.uploadingCount}</span>
+          <span data-testid="completed">{latestCtx.completedCount}</span>
+        </div>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <UploadProvider>
+          <Harness />
+        </UploadProvider>
+      </ToastProvider>
+    );
+
+    const fiftyFiles = Array.from({ length: 50 }, (_, i) => new File(['abc'], `doc-${i + 1}.txt`));
+
+    act(() => {
+      latestCtx.enqueueFiles(fiftyFiles, null);
+    });
+
+    // Max 3 active XHRs at once, all 50 tasks preserved (no truncation of active/queued)
+    expect(inFlight).toHaveLength(MAX_CONCURRENT_UPLOADS);
+    expect(maxObservedConcurrency).toBe(MAX_CONCURRENT_UPLOADS);
+    expect(screen.getByTestId('total')).toHaveTextContent('50');
+    expect(screen.getByTestId('active')).toHaveTextContent('50');
+    expect(screen.getByTestId('uploading')).toHaveTextContent('3');
+    expect(addEventSpy).toHaveBeenCalledWith('beforeunload', expect.any(Function));
+
+    // Resolve all 50 uploads wave by wave
+    let counter = 0;
+    while (inFlight.length > 0) {
+      const batch = [...inFlight];
+      await act(async () => {
+        for (const item of batch) {
+          counter += 1;
+          item.resolve(makeFileItem(`f-${counter}`, item.file.name));
+        }
+        await Promise.resolve();
+      });
+      expect(inFlight.length).toBeLessThanOrEqual(MAX_CONCURRENT_UPLOADS);
+    }
+
+    expect(counter).toBe(50);
+    expect(maxObservedConcurrency).toBe(MAX_CONCURRENT_UPLOADS);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active')).toHaveTextContent('0');
+      // Only finished history trimmed to MAX_RECENT_HISTORY (40)
+      expect(screen.getByTestId('total')).toHaveTextContent(String(MAX_RECENT_HISTORY));
+      expect(screen.getByTestId('completed')).toHaveTextContent(String(MAX_RECENT_HISTORY));
+    });
+
+    expect(removeEventSpy).toHaveBeenCalledWith('beforeunload', expect.any(Function));
+  });
+
+  it('refreshes JWT once on XHR 401 and retries transparently without calling triggerUnauthorized', async () => {
+    const sentAuthHeaders: Array<string | undefined> = [];
+    let attempt = 0;
+
+    class MockXMLHttpRequest {
+      status = 0;
+      responseText = '';
+      withCredentials = false;
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      private headers: Record<string, string> = {};
+
+      open() {}
+      setRequestHeader(key: string, value: string) {
+        this.headers[key] = value;
+      }
+      send() {
+        attempt += 1;
+        sentAuthHeaders.push(this.headers['Authorization']);
+        queueMicrotask(() => {
+          if (attempt === 1) {
+            this.status = 401;
+            this.responseText = JSON.stringify({
+              error: { code: 'UNAUTHORIZED', message: 'Token expirado.' },
+            });
+          } else {
+            this.status = 201;
+            this.responseText = JSON.stringify(makeFileItem('ok-1', 'video.mp4'));
+          }
+          this.onload?.();
+        });
+      }
+      abort() {
+        this.onabort?.();
+      }
+    }
+
+    const originalXHR = globalThis.XMLHttpRequest;
+    globalThis.XMLHttpRequest = MockXMLHttpRequest as unknown as typeof XMLHttpRequest;
+
+    try {
+      apiClient.setAccessToken('expired-jwt');
+      const unauthorizedSpy = vi.spyOn(apiClient, 'triggerUnauthorized').mockImplementation(() => {});
+      const refreshSpy = vi.spyOn(apiClient, 'refreshSession').mockImplementation(async () => {
+        apiClient.setAccessToken('fresh-jwt');
+        return {
+          access_token: 'fresh-jwt',
+          expires_in_seconds: 900,
+          user: {
+            id: 'u1',
+            username: 'angel',
+            must_change_password: false,
+            theme_color: 'periwinkle',
+            theme_mode: 'light',
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        };
+      });
+
+      const file = new File(['data'], 'video.mp4', { type: 'video/mp4' });
+      const handle = filesApi.uploadFileWithProgress(file, null, () => {});
+      const uploaded = await handle.promise;
+
+      expect(uploaded.id).toBe('ok-1');
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(unauthorizedSpy).not.toHaveBeenCalled();
+      expect(sentAuthHeaders).toEqual(['Bearer expired-jwt', 'Bearer fresh-jwt']);
+    } finally {
+      globalThis.XMLHttpRequest = originalXHR;
+    }
+  });
+
+  it('calls triggerUnauthorized when XHR 401 refresh fails definitively', async () => {
+    class Always401XHR {
+      status = 401;
+      responseText = JSON.stringify({
+        error: { code: 'UNAUTHORIZED', message: 'Sesión expirada.' },
+      });
+      withCredentials = false;
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      send() {
+        queueMicrotask(() => this.onload?.());
+      }
+      abort() {}
+    }
+
+    const originalXHR = globalThis.XMLHttpRequest;
+    globalThis.XMLHttpRequest = Always401XHR as unknown as typeof XMLHttpRequest;
+
+    try {
+      const unauthorizedSpy = vi.spyOn(apiClient, 'triggerUnauthorized').mockImplementation(() => {});
+      const refreshSpy = vi.spyOn(apiClient, 'refreshSession').mockResolvedValue(null);
+
+      const handle = filesApi.uploadFileWithProgress(new File(['x'], 'doc.txt'), null, () => {});
+      await expect(handle.promise).rejects.toThrow(/sesión expirada/i);
+
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(unauthorizedSpy).toHaveBeenCalledWith('session_revoked');
+    } finally {
+      globalThis.XMLHttpRequest = originalXHR;
+    }
+  });
+
+  it('shows a clear human alert on 507 STORAGE_QUOTA_EXCEEDED and marks task as error without retrying', async () => {
+    const uploadSpy = vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation(() => ({
+      promise: Promise.reject(
+        new ApiError(507, 'STORAGE_QUOTA_EXCEEDED', 'Cuota de almacenamiento excedida.')
+      ),
+      abort: vi.fn(),
+    }));
+
+    let latestCtx!: ReturnType<typeof useUploads>;
+    function Harness() {
+      latestCtx = useUploads();
+      return (
+        <div>
+          {latestCtx.tasks.map((t) => (
+            <div key={t.id} data-testid={`task-${t.name}`}>
+              {t.status}:{t.error}
+            </div>
+          ))}
+        </div>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <UploadProvider>
+          <Harness />
+        </UploadProvider>
+      </ToastProvider>
+    );
+
+    act(() => {
+      latestCtx.enqueueFiles([new File(['big'], 'archivo.zip')], null);
+    });
+
+    expect(
+      await screen.findByText(/^no hay suficiente espacio disponible para subir este archivo\.$/i)
+    ).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('task-archivo.zip')).toHaveTextContent(
+        'error:No hay suficiente espacio disponible para subir este archivo.'
+      );
+    });
+    expect(uploadSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('orchestrates parent-to-child folder creation, reuses existing folders on 409 conflict, and uploads child files into resolved folder_id', async () => {
+    const postSpy = vi.spyOn(apiClient, 'post').mockImplementation(async (path, body) => {
+      if (path === '/folders') {
+        const { name, parent_id } = body as { name: string; parent_id: string | null };
+        if (name === 'Existente' && parent_id === 'root-1') {
+          throw new ApiError(409, 'CONFLICT', 'Ya existe una carpeta con ese nombre.');
+        }
+        return {
+          id: `dir-${name}`,
+          parent_id,
+          name,
+          created_at: '2026-12-11T00:00:00Z',
+          updated_at: '2026-12-11T00:00:00Z',
+        };
+      }
+      return {};
+    });
+
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      folder: null,
+      breadcrumbs: [],
+      folders: [
+        {
+          id: 'existing-id-1',
+          parent_id: 'root-1',
+          name: 'Existente',
+          created_at: '2026-12-11T00:00:00Z',
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+      ],
+      files: [],
+    });
+
+    const uploadCalls: Array<{ name: string; folderId: string | null }> = [];
+    vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation((file, folderId) => {
+      uploadCalls.push({ name: file.name, folderId });
+      return {
+        promise: Promise.resolve(makeFileItem(`f-${file.name}`, file.name, folderId)),
+        abort: vi.fn(),
+      };
+    });
+
+    let latestCtx!: ReturnType<typeof useUploads>;
+    function Harness() {
+      latestCtx = useUploads();
+      return null;
+    }
+
+    render(
+      <ToastProvider>
+        <UploadProvider>
+          <Harness />
+        </UploadProvider>
+      </ToastProvider>
+    );
+
+    const childFile = new File(['hello'], 'foto.jpg', { type: 'image/jpeg' });
+    await act(async () => {
+      await latestCtx.enqueueBatch(
+        {
+          folders: ['Existente', 'Existente/Sub'],
+          files: [{ file: childFile, relativeDir: 'Existente/Sub' }],
+        },
+        'root-1'
+      );
+    });
+
+    expect(postSpy).toHaveBeenNthCalledWith(1, '/folders', { name: 'Existente', parent_id: 'root-1' });
+    expect(postSpy).toHaveBeenNthCalledWith(2, '/folders', { name: 'Sub', parent_id: 'existing-id-1' });
+
+    await waitFor(() => {
+      expect(uploadCalls).toEqual([{ name: 'foto.jpg', folderId: 'dir-Sub' }]);
+    });
+  });
+});

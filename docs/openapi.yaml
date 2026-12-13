@@ -1,0 +1,1476 @@
+openapi: 3.1.0
+info:
+  title: Nexxa API
+  version: 1.0.0
+  contact:
+    name: exikun00
+    email: frankcedano64@gmail.com
+    url: https://github.com/exikun00/Nexxa
+  license:
+    name: MIT
+    url: https://github.com/exikun00/Nexxa/blob/main/LICENSE
+  description: |
+    API REST v1 oficial de Nexxa — servidor personal para gestión de archivos,
+    edición de texto plano, notas Markdown, miniaturas bajo presupuesto,
+    búsqueda indexada sin acentos (FTS5), sincronización en tiempo real (SSE)
+    y enlaces públicos de descarga (archivos y carpetas ZIP).
+servers:
+  - url: http://localhost:8080/api/v1
+    description: Servidor local de desarrollo
+
+tags:
+  - name: System
+  - name: Auth
+  - name: Account
+  - name: Storage
+  - name: Folders
+  - name: Files
+  - name: Notes
+  - name: Search
+  - name: Trash
+  - name: Shares
+  - name: PublicShares
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [System]
+      summary: Estado de salud del servidor
+      security: []
+      responses:
+        '200':
+          description: Servidor operativo
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, version, uptime_seconds]
+                properties:
+                  status: { type: string, example: ok }
+                  version: { type: string, example: 1.0.0 }
+                  uptime_seconds: { type: integer, example: 1204 }
+                  max_upload_bytes: { type: integer, example: 536870912 }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Iniciar sesión (Web o móvil)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, client_type]
+              properties:
+                username: { type: string, minLength: 1, maxLength: 64 }
+                password: { type: string, minLength: 1, maxLength: 128 }
+                client_type: { type: string, enum: [web, mobile] }
+                device_name: { type: string, maxLength: 120, example: "Pixel 9 Pro" }
+      responses:
+        '200':
+          description: Login exitoso
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokenResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Renovar Access Token con rotación de Refresh Token
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refresh_token:
+                  type: string
+                  description: Requerido para client_type=mobile; en web se lee desde cookie HttpOnly.
+      responses:
+        '200':
+          description: Tokens renovados
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokenResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Cerrar la sesión actual
+      responses:
+        '204':
+          description: Sesión revocada
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Obtener usuario autenticado y preferencias de tema
+      responses:
+        '200':
+          description: Perfil actual
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+
+  /auth/session-events:
+    get:
+      tags: [Auth]
+      summary: Stream Server-Sent Events (SSE) heredado para eventos de sesión y usuario
+      responses:
+        '200':
+          description: Flujo SSE (alias compatible de /events)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /events:
+    get:
+      tags: [System]
+      summary: Stream unificado Server-Sent Events (SSE) de cambios en vivo de la cuenta
+      description: |
+        Emite eventos en tiempo real con `event:` y `data:` JSON (`connected`, `session.revoked`,
+        `preferences.updated`, `file.created`, `file.updated`, `file.deleted`, `file.restored`,
+        `file.purged`, `folder.created`, `folder.updated`, `folder.deleted`, `folder.restored`,
+        `folder.purged`, `note.created`, `note.updated`, `note.deleted`, `note.restored`,
+        `note.purged`, `thumbnail.ready`, `thumbnail.cleared`, `storage.updated`, `resync_required`).
+      responses:
+        '200':
+          description: Flujo SSE autenticado
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /account/credentials:
+    put:
+      tags: [Account]
+      summary: Cambiar nombre de usuario y/o contraseña (incluye primer arranque de admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password]
+              properties:
+                current_password: { type: string }
+                new_username: { type: string, minLength: 3, maxLength: 32, pattern: '^[a-zA-Z0-9._-]+$' }
+                new_password: { type: string, minLength: 8, maxLength: 128 }
+      responses:
+        '200':
+          description: Credenciales actualizadas y nuevos tokens emitidos
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthTokenResponse'
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /account/preferences:
+    patch:
+      tags: [Account]
+      summary: Actualizar preferencias de apariencia, idioma, hora y retención de papelera
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                theme_color: { $ref: '#/components/schemas/ThemeColor' }
+                theme_mode: { $ref: '#/components/schemas/ThemeMode' }
+                locale: { $ref: '#/components/schemas/Locale' }
+                time_format: { type: string, enum: [12h, 24h] }
+                timezone_offset_min: { type: integer, minimum: -720, maximum: 840, multipleOf: 15 }
+                trash_retention_days: { type: integer, minimum: 1, maximum: 3650 }
+      responses:
+        '200':
+          description: Preferencias actualizadas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+
+  /storage/stats:
+    get:
+      tags: [Storage]
+      summary: Obtener estadísticas reales de almacenamiento físico, categorías y caché de miniaturas
+      responses:
+        '200':
+          description: Métricas de uso de disco y cuotas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageStats'
+
+  /storage/thumbnails:
+    delete:
+      tags: [Storage]
+      summary: Vaciar la caché de miniaturas en disco y devolver las métricas actualizadas
+      responses:
+        '200':
+          description: Caché de miniaturas vaciada
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageStats'
+
+  /account/sessions:
+    get:
+      tags: [Account]
+      summary: Listar sesiones activas (Web y móvil)
+      responses:
+        '200':
+          description: Lista de sesiones
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/SessionInfo' }
+    delete:
+      tags: [Account]
+      summary: Revocar todas las demás sesiones activas
+      responses:
+        '204':
+          description: Sesiones revocadas
+
+  /account/sessions/{id}:
+    delete:
+      tags: [Account]
+      summary: Revocar una sesión específica
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204':
+          description: Sesión revocada
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /folders:
+    get:
+      tags: [Folders]
+      summary: Listar contenido (subcarpetas y archivos) de una carpeta o la raíz
+      parameters:
+        - name: parent_id
+          in: query
+          schema: { type: string, format: uuid }
+        - $ref: '#/components/parameters/DateFieldParam'
+        - $ref: '#/components/parameters/DateFromParam'
+        - $ref: '#/components/parameters/DateToParam'
+        - name: sort
+          in: query
+          schema: { type: string, enum: [name_asc, name_desc, updated_desc, created_desc, size_desc], default: name_asc }
+      responses:
+        '200':
+          description: Contenido de la carpeta
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [folder, breadcrumbs, folders, files]
+                properties:
+                  folder:
+                    oneOf:
+                      - $ref: '#/components/schemas/Folder'
+                      - type: 'null'
+                  breadcrumbs:
+                    type: array
+                    items: { $ref: '#/components/schemas/BreadcrumbItem' }
+                  folders:
+                    type: array
+                    items: { $ref: '#/components/schemas/Folder' }
+                  files:
+                    type: array
+                    items: { $ref: '#/components/schemas/FileItem' }
+    post:
+      tags: [Folders]
+      summary: Crear nueva carpeta
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 255 }
+                parent_id: { type: [string, 'null'], format: uuid }
+      responses:
+        '201':
+          description: Carpeta creada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Folder' }
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /folders/tree:
+    get:
+      tags: [Folders]
+      summary: Obtener árbol de carpetas activas para selectores de mover/copiar
+      responses:
+        '200':
+          description: Árbol de carpetas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Folder' }
+
+  /folders/{id}:
+    get:
+      tags: [Folders]
+      summary: Metadatos de carpeta y breadcrumbs
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Detalle de carpeta
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [folder, breadcrumbs]
+                properties:
+                  folder: { $ref: '#/components/schemas/Folder' }
+                  breadcrumbs:
+                    type: array
+                    items: { $ref: '#/components/schemas/BreadcrumbItem' }
+    patch:
+      tags: [Folders]
+      summary: Renombrar y/o mover carpeta
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 1, maxLength: 255 }
+                parent_id: { type: [string, 'null'], format: uuid }
+                move_to_root: { type: boolean }
+      responses:
+        '200':
+          description: Carpeta actualizada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Folder' }
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+    delete:
+      tags: [Folders]
+      summary: Enviar carpeta y descendientes a Papelera
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204':
+          description: Enviada a Papelera
+
+  /folders/{id}/copy:
+    post:
+      tags: [Folders]
+      summary: Copiar carpeta recursivamente
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_parent_id: { type: [string, 'null'], format: uuid }
+      responses:
+        '201':
+          description: Carpeta copiada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Folder' }
+
+  /files:
+    get:
+      tags: [Files]
+      summary: Listar archivos con filtros de fecha y tipo
+      parameters:
+        - name: folder_id
+          in: query
+          schema: { type: string, format: uuid }
+        - name: only_plain_text
+          in: query
+          schema: { type: boolean }
+        - $ref: '#/components/parameters/DateFieldParam'
+        - $ref: '#/components/parameters/DateFromParam'
+        - $ref: '#/components/parameters/DateToParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/OffsetParam'
+      responses:
+        '200':
+          description: Lista paginada de archivos
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/FileItem' } }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+
+  /files/upload:
+    post:
+      tags: [Files]
+      summary: Subir uno o varios archivos (binarios o texto plano)
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                folder_id: { type: string, format: uuid }
+                file: { type: string, format: binary }
+      responses:
+        '201':
+          description: Archivo subido
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileItem' }
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/ErrorResponse'
+        '507':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /files/text:
+    post:
+      tags: [Files]
+      summary: Crear un nuevo archivo de texto plano
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, content]
+              properties:
+                folder_id: { type: [string, 'null'], format: uuid }
+                name: { type: string, minLength: 1, maxLength: 255, example: "notas_reunion.txt" }
+                content: { type: string }
+      responses:
+        '201':
+          description: Archivo de texto creado e indexado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileItem' }
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '422':
+          $ref: '#/components/responses/ErrorResponse'
+        '507':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /files/{id}:
+    get:
+      tags: [Files]
+      summary: Obtener metadatos del archivo
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Metadatos del archivo
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileItem' }
+    patch:
+      tags: [Files]
+      summary: Renombrar y/o mover archivo entre carpetas
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 1, maxLength: 255 }
+                folder_id: { type: [string, 'null'], format: uuid }
+                move_to_root: { type: boolean }
+      responses:
+        '200':
+          description: Archivo actualizado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileItem' }
+    delete:
+      tags: [Files]
+      summary: Enviar archivo a Papelera
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204':
+          description: Enviado a Papelera
+
+  /files/{id}/copy:
+    post:
+      tags: [Files]
+      summary: Crear una copia independiente del archivo
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                target_folder_id: { type: [string, 'null'], format: uuid }
+      responses:
+        '201':
+          description: Copia creada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileItem' }
+
+  /files/{id}/content:
+    get:
+      tags: [Files]
+      summary: Leer contenido de archivo de texto plano (rechaza binarios con 415)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Contenido UTF-8 del archivo
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, mime_type, content, version, updated_at]
+                properties:
+                  id: { type: string, format: uuid }
+                  name: { type: string }
+                  mime_type: { type: string }
+                  content: { type: string }
+                  version: { type: integer }
+                  updated_at: { type: string, format: date-time }
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+    put:
+      tags: [Files]
+      summary: Modificar contenido de archivo de texto plano (rechaza binarios con 415)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content: { type: string }
+                expected_version: { type: integer, minimum: 1 }
+                expected_updated_at: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Contenido actualizado y re-indexado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/FileItem' }
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /files/{id}/download:
+    get:
+      tags: [Files]
+      summary: Descargar archivo (soporta HTTP Range)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Contenido completo del archivo
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '206':
+          description: Contenido parcial (HTTP Range)
+
+  /files/{id}/preview:
+    get:
+      tags: [Files]
+      summary: Previsualización solo lectura para imágenes (incl. SVG), PDF, audio, video y fuentes (con CSP sandbox)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Flujo inline para visor
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /files/{id}/thumbnail:
+    get:
+      tags: [Files]
+      summary: Obtener miniatura pregenerada de un archivo (activo o en papelera) con soporte ETag
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Miniatura JPEG, PNG o SVG
+          content:
+            image/jpeg:
+              schema: { type: string, format: binary }
+            image/png:
+              schema: { type: string, format: binary }
+            image/svg+xml:
+              schema: { type: string, format: binary }
+        '304':
+          description: Sin cambios (ETag coincide)
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /files/{id}/zip-entries:
+    get:
+      tags: [Files]
+      summary: Listar el directorio interno de un archivo ZIP sin extraerlo (máx. 1000 entradas)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Entradas del archivo ZIP
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ZipEntriesResponse' }
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /notes:
+    get:
+      tags: [Notes]
+      summary: Listar notas Markdown con filtros por etiqueta y fecha
+      parameters:
+        - name: tag
+          in: query
+          schema: { type: string }
+        - name: pinned
+          in: query
+          schema: { type: boolean }
+        - $ref: '#/components/parameters/DateFieldParam'
+        - $ref: '#/components/parameters/DateFromParam'
+        - $ref: '#/components/parameters/DateToParam'
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/OffsetParam'
+      responses:
+        '200':
+          description: Lista paginada de notas
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/NoteSummary' } }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+    post:
+      tags: [Notes]
+      summary: Crear una nota Markdown
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title]
+              properties:
+                title: { type: string, minLength: 1, maxLength: 200 }
+                content: { type: string, default: "" }
+                is_pinned: { type: boolean, default: false }
+                tags: { type: array, items: { type: string }, maxItems: 20 }
+      responses:
+        '201':
+          description: Nota creada e indexada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NoteDetail' }
+
+  /notes/tags:
+    get:
+      tags: [Notes]
+      summary: Listar etiquetas de notas con conteo
+      responses:
+        '200':
+          description: Etiquetas disponibles
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      required: [tag, count]
+                      properties:
+                        tag: { type: string }
+                        count: { type: integer }
+
+  /notes/{id}:
+    get:
+      tags: [Notes]
+      summary: Obtener detalle completo de una nota
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Nota encontrada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NoteDetail' }
+    patch:
+      tags: [Notes]
+      summary: Editar una nota
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string, minLength: 1, maxLength: 200 }
+                content: { type: string }
+                is_pinned: { type: boolean }
+                tags: { type: array, items: { type: string }, maxItems: 20 }
+                expected_version: { type: integer, minimum: 1 }
+                expected_updated_at: { type: string, format: date-time }
+      responses:
+        '200':
+          description: Nota actualizada
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NoteDetail' }
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/ErrorResponse'
+    delete:
+      tags: [Notes]
+      summary: Enviar nota a Papelera
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204':
+          description: Nota enviada a Papelera
+
+  /search:
+    get:
+      tags: [Search]
+      summary: Búsqueda global FTS5 sin acentos e insensible a mayúsculas con filtros por fecha
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+          description: Término de búsqueda (ej. "Angel" coincide con "Ángel" y viceversa)
+        - name: scope
+          in: query
+          schema: { type: string, enum: [all, files, notes], default: all }
+        - name: only_plain_text
+          in: query
+          schema: { type: boolean }
+        - name: tag
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/DateFieldParam'
+        - $ref: '#/components/parameters/DateFromParam'
+        - $ref: '#/components/parameters/DateToParam'
+        - name: sort
+          in: query
+          schema: { type: string, enum: [relevance, updated_desc, created_desc], default: relevance }
+        - $ref: '#/components/parameters/LimitParam'
+        - $ref: '#/components/parameters/OffsetParam'
+      responses:
+        '200':
+          description: Resultados de búsqueda
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, limit, offset]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/SearchResultItem' } }
+                  total: { type: integer }
+                  limit: { type: integer }
+                  offset: { type: integer }
+
+  /trash:
+    get:
+      tags: [Trash]
+      summary: Listar elementos en Papelera
+      responses:
+        '200':
+          description: Elementos eliminados recuperables
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/TrashItem' } }
+    delete:
+      tags: [Trash]
+      summary: Vaciar completamente la Papelera
+      responses:
+        '204':
+          description: Papelera vaciada
+
+  /trash/restore:
+    post:
+      tags: [Trash]
+      summary: Restaurar archivo, carpeta o nota desde la Papelera
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [item_type, item_id]
+              properties:
+                item_type: { type: string, enum: [file, folder, note] }
+                item_id: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Elemento restaurado
+
+  /trash/restore-all:
+    post:
+      tags: [Trash]
+      summary: Restaurar todos los elementos (carpetas, archivos y notas) desde la Papelera
+      responses:
+        '200':
+          description: Todos los elementos de la Papelera restaurados
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, restored_count, folders_count, files_count, notes_count]
+                properties:
+                  status: { type: string, example: restored }
+                  restored_count: { type: integer }
+                  folders_count: { type: integer }
+                  files_count: { type: integer }
+                  notes_count: { type: integer }
+
+  /trash/files/{id}/preview:
+    get:
+      tags: [Trash]
+      summary: Previsualización solo lectura de un archivo ubicado en la Papelera (CSP sandbox)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Flujo inline para visor
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /trash/files/{id}/content:
+    get:
+      tags: [Trash]
+      summary: Leer contenido UTF-8 en modo solo lectura de un archivo de texto en la Papelera
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Contenido solo lectura del archivo en Papelera
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, mime_type, content, version, updated_at, read_only]
+                properties:
+                  id: { type: string, format: uuid }
+                  name: { type: string }
+                  mime_type: { type: string }
+                  content: { type: string }
+                  version: { type: integer }
+                  updated_at: { type: string, format: date-time }
+                  read_only: { type: boolean, example: true }
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /trash/files/{id}/zip-entries:
+    get:
+      tags: [Trash]
+      summary: Listar el directorio interno de un archivo ZIP ubicado en la Papelera
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Entradas del archivo ZIP en Papelera
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ZipEntriesResponse' }
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /trash/{type}/{id}:
+    delete:
+      tags: [Trash]
+      summary: Eliminar permanentemente un elemento de la Papelera
+      parameters:
+        - name: type
+          in: path
+          required: true
+          schema: { type: string, enum: [file, folder, note] }
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204':
+          description: Eliminado permanentemente
+
+  /shares:
+    get:
+      tags: [Shares]
+      summary: Listar enlaces compartidos creados (opcionalmente filtrados por archivo o carpeta)
+      parameters:
+        - name: target_type
+          in: query
+          required: false
+          schema: { type: string, enum: [file, folder] }
+        - name: target_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Lista de enlaces
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/ShareLink' } }
+    post:
+      tags: [Shares]
+      summary: Crear enlace de descarga para archivo o carpeta (con o sin contraseña)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [target_type, target_id]
+              properties:
+                target_type: { type: string, enum: [file, folder] }
+                target_id: { type: string, format: uuid }
+                password: { type: [string, 'null'], minLength: 4, maxLength: 128 }
+                expires_at: { type: [string, 'null'], format: date-time }
+                max_downloads: { type: [integer, 'null'], minimum: 1 }
+      responses:
+        '201':
+          description: Enlace creado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShareLink' }
+    delete:
+      tags: [Shares]
+      summary: Revocar todos los enlaces activos de un archivo/carpeta o de toda la cuenta
+      parameters:
+        - name: target_type
+          in: query
+          required: false
+          schema: { type: string, enum: [file, folder] }
+        - name: target_id
+          in: query
+          required: false
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Cantidad de enlaces revocados
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: { type: integer }
+
+  /shares/{id}:
+    patch:
+      tags: [Shares]
+      summary: Actualizar opciones de un enlace compartido
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                password: { type: string, minLength: 4, maxLength: 128 }
+                clear_password: { type: boolean }
+                expires_at: { type: [string, 'null'], format: date-time }
+                max_downloads: { type: [integer, 'null'], minimum: 1 }
+      responses:
+        '200':
+          description: Enlace actualizado
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShareLink' }
+    delete:
+      tags: [Shares]
+      summary: Revocar enlace compartido
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '204':
+          description: Enlace revocado
+
+  /public/shares/{token}:
+    get:
+      tags: [PublicShares]
+      summary: Inspeccionar enlace público de descarga
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Información pública del enlace
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicShareInfo' }
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /public/shares/{token}/events:
+    get:
+      tags: [PublicShares]
+      summary: Stream SSE público de cambios de tema y revocación del enlace compartido
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Flujo SSE (connected, theme.updated, share.revoked)
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /public/shares/{token}/unlock:
+    post:
+      tags: [PublicShares]
+      summary: Desbloquear enlace protegido por contraseña
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string }
+      responses:
+        '200':
+          description: Desbloqueado correctamente
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [unlock_token, expires_in_seconds, share]
+                properties:
+                  unlock_token: { type: string }
+                  expires_in_seconds: { type: integer, example: 600 }
+                  share: { $ref: '#/components/schemas/PublicShareInfo' }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /public/shares/{token}/download:
+    get:
+      tags: [PublicShares]
+      summary: Descargar archivo individual o carpeta completa como .zip en streaming
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string }
+        - name: unlock
+          in: query
+          schema: { type: string }
+          description: Token efímero si el enlace requiere contraseña (también aceptado vía header X-Share-Unlock-Token o cookie)
+      responses:
+        '200':
+          description: Archivo o flujo ZIP
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            application/zip:
+              schema: { type: string, format: binary }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '410':
+          $ref: '#/components/responses/ErrorResponse'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    IdParam:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    DateFieldParam:
+      name: date_field
+      in: query
+      schema: { type: string, enum: [updated_at, created_at], default: updated_at }
+    DateFromParam:
+      name: date_from
+      in: query
+      schema: { type: string, format: date-time }
+    DateToParam:
+      name: date_to
+      in: query
+      schema: { type: string, format: date-time }
+    LimitParam:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+    OffsetParam:
+      name: offset
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+
+  responses:
+    ErrorResponse:
+      description: Error estructurado de la API
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [error]
+            properties:
+              error:
+                type: object
+                required: [code, message]
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+                  details: { type: object, additionalProperties: true }
+
+  schemas:
+    ThemeColor:
+      type: string
+      enum: [rose, sakura, mint, sky, periwinkle]
+      description: |
+        rose=#FDE2E4, sakura=#FAD2E1, mint=#E2ECE9, sky=#BEE1E6, periwinkle=#DFE7FD
+    ThemeMode:
+      type: string
+      enum: [light, dark]
+
+    Locale:
+      type: string
+      enum:
+        - es_DO
+        - es_ES
+        - en_US
+
+    UserProfile:
+      type: object
+      required: [id, username, must_change_password, theme_color, theme_mode, locale, time_format, trash_retention_days, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        username: { type: string }
+        must_change_password: { type: boolean }
+        theme_color: { $ref: '#/components/schemas/ThemeColor' }
+        theme_mode: { $ref: '#/components/schemas/ThemeMode' }
+        locale: { $ref: '#/components/schemas/Locale' }
+        time_format: { type: string, enum: [12h, 24h] }
+        timezone_offset_min: { type: integer }
+        trash_retention_days: { type: integer }
+        defaults:
+          type: object
+          required: [default_locale, default_trash_retention_days]
+          properties:
+            default_locale: { $ref: '#/components/schemas/Locale' }
+            default_trash_retention_days: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    StorageStats:
+      type: object
+      required: [files, thumbnails, categories]
+      properties:
+        files:
+          type: object
+          required: [max_bytes, used_bytes, remaining_bytes, usage_percent, over_quota, uploads_disabled]
+          properties:
+            max_bytes: { type: integer }
+            used_bytes: { type: integer }
+            remaining_bytes: { type: integer }
+            usage_percent: { type: number }
+            over_quota: { type: boolean }
+            uploads_disabled: { type: boolean }
+        thumbnails:
+          type: object
+          required: [max_bytes, used_bytes, remaining_bytes, threshold_percent, threshold_reached, disabled]
+          properties:
+            max_bytes: { type: integer }
+            used_bytes: { type: integer }
+            remaining_bytes: { type: integer }
+            threshold_percent: { type: integer, example: 90 }
+            threshold_reached: { type: boolean }
+            disabled: { type: boolean }
+        categories:
+          type: object
+          required: [images_bytes, videos_bytes, text_bytes, other_bytes]
+          properties:
+            images_bytes: { type: integer }
+            videos_bytes: { type: integer }
+            text_bytes: { type: integer }
+            other_bytes: { type: integer }
+
+    ZipEntriesResponse:
+      type: object
+      required: [entries, truncated, total_entries]
+      properties:
+        entries:
+          type: array
+          items:
+            type: object
+            required: [name, size_bytes, is_dir]
+            properties:
+              name: { type: string }
+              size_bytes: { type: integer }
+              is_dir: { type: boolean }
+        truncated: { type: boolean }
+        total_entries: { type: integer }
+
+    AuthTokenResponse:
+      type: object
+      required: [access_token, expires_in_seconds, user]
+      properties:
+        access_token: { type: string }
+        refresh_token:
+          type: [string, 'null']
+          description: Presente únicamente cuando client_type=mobile.
+        expires_in_seconds: { type: integer, example: 900 }
+        user: { $ref: '#/components/schemas/UserProfile' }
+
+    SessionInfo:
+      type: object
+      required: [id, client_type, device_name, ip_address, is_current, last_used_at, created_at, expires_at]
+      properties:
+        id: { type: string, format: uuid }
+        client_type: { type: string, enum: [web, mobile] }
+        device_name: { type: string }
+        ip_address: { type: string }
+        is_current: { type: boolean }
+        last_used_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: string, format: date-time }
+
+    BreadcrumbItem:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+
+    Folder:
+      type: object
+      required: [id, name, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        parent_id: { type: [string, 'null'], format: uuid }
+        name: { type: string }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    FileItem:
+      type: object
+      required: [id, name, mime_type, size_bytes, sha256, is_plain_text, is_previewable, has_thumbnail, thumbnail_version, version, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        folder_id: { type: [string, 'null'], format: uuid }
+        name: { type: string }
+        mime_type: { type: string }
+        size_bytes: { type: integer }
+        sha256: { type: string }
+        is_plain_text: { type: boolean }
+        is_previewable: { type: boolean }
+        has_thumbnail: { type: boolean }
+        thumbnail_version: { type: integer }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    NoteSummary:
+      type: object
+      required: [id, title, excerpt, is_pinned, tags, version, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        excerpt: { type: string }
+        is_pinned: { type: boolean }
+        tags: { type: array, items: { type: string } }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    NoteDetail:
+      type: object
+      required: [id, title, content, excerpt, is_pinned, tags, version, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        content: { type: string }
+        excerpt: { type: string }
+        is_pinned: { type: boolean }
+        tags: { type: array, items: { type: string } }
+        version: { type: integer }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    SearchResultItem:
+      type: object
+      required: [entity_id, entity_type, title, created_at, updated_at]
+      properties:
+        entity_id: { type: string, format: uuid }
+        entity_type: { type: string, enum: [file, note] }
+        title: { type: string }
+        title_snippet: { type: [string, 'null'] }
+        body_snippet: { type: [string, 'null'] }
+        folder_id: { type: [string, 'null'], format: uuid }
+        mime_type: { type: [string, 'null'] }
+        size_bytes: { type: [integer, 'null'] }
+        is_plain_text: { type: [boolean, 'null'] }
+        is_pinned: { type: [boolean, 'null'] }
+        tags: { type: array, items: { type: string } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+
+    TrashItem:
+      type: object
+      required: [item_type, item_id, name, is_plain_text, is_previewable, has_thumbnail, thumbnail_version, deleted_at, purge_at]
+      properties:
+        item_type: { type: string, enum: [file, folder, note] }
+        item_id: { type: string, format: uuid }
+        name: { type: string }
+        mime_type: { type: [string, 'null'] }
+        is_plain_text: { type: boolean }
+        is_previewable: { type: boolean }
+        size_bytes: { type: [integer, 'null'] }
+        has_thumbnail: { type: boolean }
+        thumbnail_version: { type: integer }
+        deleted_at: { type: string, format: date-time }
+        purge_at: { type: string, format: date-time }
+
+    ShareLink:
+      type: object
+      required: [id, token, url, target_type, target_id, target_name, has_password, download_count, is_revoked, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        token: { type: string }
+        url: { type: string, example: "/s/xK9mP2vQ7nR4tL8w" }
+        target_type: { type: string, enum: [file, folder] }
+        target_id: { type: string, format: uuid }
+        target_name: { type: string }
+        has_password: { type: boolean }
+        max_downloads: { type: [integer, 'null'] }
+        download_count: { type: integer }
+        expires_at: { type: [string, 'null'], format: date-time }
+        is_revoked: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    PublicShareInfo:
+      type: object
+      required: [token, target_type, requires_password]
+      properties:
+        token: { type: string }
+        target_type: { type: string, enum: [file, folder] }
+        requires_password: { type: boolean }
+        name: { type: [string, 'null'] }
+        mime_type: { type: [string, 'null'] }
+        size_bytes: { type: [integer, 'null'] }
+        file_count: { type: [integer, 'null'] }
+        expires_at: { type: [string, 'null'], format: date-time }
+        remaining_downloads: { type: [integer, 'null'] }
+        theme_color: { $ref: '#/components/schemas/ThemeColor' }
+        theme_mode: { $ref: '#/components/schemas/ThemeMode' }

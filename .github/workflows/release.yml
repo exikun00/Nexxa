@@ -1,0 +1,188 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Tests Before Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            scripts/package-lock.json
+
+      - name: Install dependencies
+        run: |
+          cd web && npm ci
+          cd ../scripts && npm ci
+
+      - name: Run full test suite (Go, Web, Brand, E2E)
+        run: |
+          go test -race ./internal/... ./cmd/...
+          make test-web
+          make test-brand
+          make test-e2e
+
+  release-binaries:
+    name: Build & Publish Cross-Platform Binaries
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build and embed frontend SPA
+        run: |
+          cd web && npm ci && cd ..
+          make build-web
+
+      - name: Cross-compile binaries and package release archives
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+
+          targets=(
+            "linux/amd64"
+            "linux/arm64"
+            "darwin/amd64"
+            "darwin/arm64"
+            "windows/amd64"
+          )
+
+          for target in "${targets[@]}"; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            STAGE_DIR="dist-release/nexxa_${VERSION}_${GOOS}_${GOARCH}"
+            BIN_NAME="nexxa"
+            if [ "$GOOS" = "windows" ]; then
+              BIN_NAME="nexxa.exe"
+            fi
+
+            mkdir -p "$STAGE_DIR"
+            echo "Building ${GOOS}/${GOARCH} (${VERSION})..."
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" go build \
+              -trimpath \
+              -ldflags="-s -w -X main.version=${VERSION}" \
+              -o "${STAGE_DIR}/${BIN_NAME}" \
+              ./cmd/nexxa
+
+            cp README.md LICENSE "$STAGE_DIR/"
+
+            if [ "$GOOS" = "windows" ]; then
+              (cd dist-release && zip -rq "nexxa_${VERSION}_${GOOS}_${GOARCH}.zip" "nexxa_${VERSION}_${GOOS}_${GOARCH}")
+            else
+              tar -C dist-release -czf "dist-release/nexxa_${VERSION}_${GOOS}_${GOARCH}.tar.gz" "nexxa_${VERSION}_${GOOS}_${GOARCH}"
+            fi
+
+            rm -rf "$STAGE_DIR"
+          done
+
+          (cd dist-release && sha256sum *.tar.gz *.zip > SHA256SUMS.txt)
+          ls -lh dist-release
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/*.tar.gz
+            dist-release/*.zip
+            dist-release/SHA256SUMS.txt
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+
+  publish-docker:
+    name: Publish Docker Image (${{ matrix.variant }})
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            install_media_tools: "false"
+            tag_suffix: ""
+          - variant: media
+            install_media_tools: "true"
+            tag_suffix: "-media"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=tag,suffix=${{ matrix.tag_suffix }}
+            type=semver,pattern={{version}},suffix=${{ matrix.tag_suffix }}
+            type=semver,pattern={{major}}.{{minor}},suffix=${{ matrix.tag_suffix }}
+            type=semver,pattern={{major}},suffix=${{ matrix.tag_suffix }}
+            type=raw,value=latest${{ matrix.tag_suffix }},enable=${{ !contains(github.ref_name, '-') }}
+
+      - name: Build and push multi-arch Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            INSTALL_MEDIA_TOOLS=${{ matrix.install_media_tools }}
+          cache-from: type=gha,scope=release-docker-${{ matrix.variant }}
+          cache-to: type=gha,mode=max,scope=release-docker-${{ matrix.variant }}

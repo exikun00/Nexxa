@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Go, Web, Brand & E2E Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: |
+            web/package-lock.json
+            scripts/package-lock.json
+
+      - name: Install frontend and brand script dependencies
+        run: |
+          cd web && npm ci
+          cd ../scripts && npm ci
+
+      - name: Run Go unit and integration tests (-race)
+        run: go test -race ./internal/... ./cmd/...
+
+      - name: Run frontend typecheck and unit tests
+        run: make test-web
+
+      - name: Verify brand assets and WCAG AA theme contrast
+        run: make test-brand
+
+      - name: Build single binary and run End-to-End tests
+        run: make test-e2e
+
+      - name: Verify CLI --version output
+        run: ./bin/nexxa --version
+
+  docker-check:
+    name: Verify Docker Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build Docker image (dry run)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: false
+          cache-from: type=gha,scope=ci-docker
+          cache-to: type=gha,mode=max,scope=ci-docker

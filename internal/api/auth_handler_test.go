@@ -1,0 +1,401 @@
+package api
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/exikun00/Nexxa/internal/database"
+	"github.com/exikun00/Nexxa/internal/domain"
+	"github.com/exikun00/Nexxa/internal/repository"
+	"github.com/exikun00/Nexxa/internal/security"
+	"github.com/exikun00/Nexxa/internal/service"
+)
+
+func setupAuthTestRouter(t *testing.T, loginLimit int) (chi.Router, string) {
+	t.Helper()
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{
+		Time:    1,
+		Memory:  8 * 1024,
+		Threads: 1,
+		SaltLen: 16,
+		KeyLen:  32,
+	})
+	tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+
+	authSvc := service.NewAuthService(
+		repository.NewUserRepository(db),
+		repository.NewSessionRepository(db),
+		hasher,
+		tm,
+	)
+
+	_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	router := NewRouter(ServerConfig{
+		Version:      "1.0.0-test",
+		CookieSecure: "false",
+		Logger:       discardLogger(),
+		DB:           db,
+		AuthService:  authSvc,
+		TokenManager: tm,
+		LoginLimiter: security.NewRateLimiter(loginLimit, time.Minute),
+	})
+	return router, tempPass
+}
+
+func doJSONReq(t *testing.T, router http.Handler, method, path string, body any, bearer string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	if body != nil {
+		if err := json.NewEncoder(&buf).Encode(body); err != nil {
+			t.Fatalf("encode body: %v", err)
+		}
+	}
+	req := httptest.NewRequest(method, path, &buf)
+	req.RemoteAddr = "127.0.0.1:42424"
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+bearer)
+	}
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestWebLoginCookieRefreshAndPasswordChangeEnforcement(t *testing.T) {
+	router, tempPass := setupAuthTestRouter(t, 20)
+
+	// 1. Login as web client -> HttpOnly cookie set, refresh_token omitted from JSON body.
+	rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "admin",
+		"password":    tempPass,
+		"client_type": "web",
+	}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("web login status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	var rawMap map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &rawMap); err != nil {
+		t.Fatalf("unmarshal raw login response: %v", err)
+	}
+	if _, exists := rawMap["refresh_token"]; exists {
+		t.Fatalf("web login response must NOT expose refresh_token in JSON body")
+	}
+
+	var loginResp authTokenResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &loginResp); err != nil {
+		t.Fatalf("unmarshal loginResp: %v", err)
+	}
+
+	var refreshCookie *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == refreshCookieName {
+			refreshCookie = c
+		}
+	}
+	if refreshCookie == nil || !refreshCookie.HttpOnly || refreshCookie.Path != refreshCookiePath {
+		t.Fatalf("expected HttpOnly refresh cookie at %s, got: %+v", refreshCookiePath, refreshCookie)
+	}
+
+	// 2. While must_change_password=true, /account/preferences must return 403 PASSWORD_CHANGE_REQUIRED.
+	prefBlocked := doJSONReq(t, router, http.MethodPatch, "/api/v1/account/preferences", map[string]any{
+		"theme_color": "rose",
+	}, loginResp.AccessToken)
+	if prefBlocked.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 before password change, got %d: %s", prefBlocked.Code, prefBlocked.Body.String())
+	}
+	var errEnv ErrorEnvelope
+	_ = json.Unmarshal(prefBlocked.Body.Bytes(), &errEnv)
+	if errEnv.Error.Code != domain.ErrCodePasswordChangeRequired {
+		t.Errorf("error code = %q, want %q", errEnv.Error.Code, domain.ErrCodePasswordChangeRequired)
+	}
+
+	// 3. /auth/me IS allowed during must_change_password=true.
+	meRec := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, loginResp.AccessToken)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("/auth/me status = %d, want 200", meRec.Code)
+	}
+
+	// 4. Refresh via cookie works for web client.
+	refRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", nil, "", refreshCookie)
+	if refRec.Code != http.StatusOK {
+		t.Fatalf("cookie refresh status = %d, body = %s", refRec.Code, refRec.Body.String())
+	}
+	var refResp authTokenResponse
+	_ = json.Unmarshal(refRec.Body.Bytes(), &refResp)
+
+	// 5. Complete first-boot credential change.
+	credRec := doJSONReq(t, router, http.MethodPut, "/api/v1/account/credentials", map[string]any{
+		"current_password": tempPass,
+		"new_username":     "angel",
+		"new_password":     "MyStrongPass2026!",
+	}, refResp.AccessToken)
+	if credRec.Code != http.StatusOK {
+		t.Fatalf("credentials update status = %d, body = %s", credRec.Code, credRec.Body.String())
+	}
+	var credResp authTokenResponse
+	_ = json.Unmarshal(credRec.Body.Bytes(), &credResp)
+	if credResp.User.Username != "angel" || credResp.User.MustChangePassword {
+		t.Fatalf("unexpected user after credential update: %+v", credResp.User)
+	}
+
+	// 6. Now /account/preferences works for all 5 pastel themes & light/dark modes.
+	for _, color := range []string{"rose", "sakura", "mint", "sky", "periwinkle"} {
+		prefOK := doJSONReq(t, router, http.MethodPatch, "/api/v1/account/preferences", map[string]any{
+			"theme_color": color,
+			"theme_mode":  "dark",
+		}, credResp.AccessToken)
+		if prefOK.Code != http.StatusOK {
+			t.Fatalf("update preferences (%s) status = %d, body = %s", color, prefOK.Code, prefOK.Body.String())
+		}
+	}
+
+	// Invalid color must fail 400.
+	prefBad := doJSONReq(t, router, http.MethodPatch, "/api/v1/account/preferences", map[string]any{
+		"theme_color": "chartreuse",
+	}, credResp.AccessToken)
+	if prefBad.Code != http.StatusBadRequest {
+		t.Fatalf("invalid theme_color status = %d, want 400", prefBad.Code)
+	}
+
+	// Verify persisted preferences via /auth/me.
+	meAfter := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, credResp.AccessToken)
+	var profile domain.User
+	_ = json.Unmarshal(meAfter.Body.Bytes(), &profile)
+	if profile.ThemeColor != domain.ThemePeriwinkle || profile.ThemeMode != domain.ThemeModeDark {
+		t.Errorf("persisted preferences = (%s, %s), want (periwinkle, dark)", profile.ThemeColor, profile.ThemeMode)
+	}
+
+	// 7. Logout revokes session and clears cookie.
+	logoutRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/logout", nil, credResp.AccessToken)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204", logoutRec.Code)
+	}
+}
+
+func TestMobileLoginAndBodyRefresh(t *testing.T) {
+	router, tempPass := setupAuthTestRouter(t, 20)
+
+	rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "admin",
+		"password":    tempPass,
+		"client_type": "mobile",
+		"device_name": "Pixel 9 Pro",
+	}, "")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("mobile login status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Mobile client must NOT get a refresh cookie, and MUST get refresh_token in JSON.
+	if len(rec.Result().Cookies()) != 0 {
+		t.Fatalf("mobile login should not set cookies, got: %+v", rec.Result().Cookies())
+	}
+	var loginResp authTokenResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &loginResp)
+	if loginResp.RefreshToken == nil || *loginResp.RefreshToken == "" {
+		t.Fatalf("expected refresh_token in mobile login response")
+	}
+
+	// Refresh via JSON body.
+	refRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", map[string]any{
+		"refresh_token": *loginResp.RefreshToken,
+	}, "")
+	if refRec.Code != http.StatusOK {
+		t.Fatalf("mobile refresh status = %d, body = %s", refRec.Code, refRec.Body.String())
+	}
+	var refResp authTokenResponse
+	_ = json.Unmarshal(refRec.Body.Bytes(), &refResp)
+	if refResp.RefreshToken == nil || *refResp.RefreshToken == *loginResp.RefreshToken {
+		t.Fatalf("expected rotated refresh_token in mobile refresh response")
+	}
+}
+
+func TestLoginRateLimitReturns429WithRetryAfter(t *testing.T) {
+	router, _ := setupAuthTestRouter(t, 5)
+
+	for i := 0; i < 5; i++ {
+		rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+			"username":    "admin",
+			"password":    "wrong-password",
+			"client_type": "web",
+		}, "")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d status = %d, want 401", i+1, rec.Code)
+		}
+	}
+
+	// 6th attempt must be rate-limited with 429 and Retry-After header.
+	rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "admin",
+		"password":    "wrong-password",
+		"client_type": "web",
+	}, "")
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("6th attempt status = %d, want 429", rec.Code)
+	}
+	if rec.Header().Get("Retry-After") == "" {
+		t.Errorf("expected Retry-After header on 429 response")
+	}
+	var env ErrorEnvelope
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	if env.Error.Code != domain.ErrCodeRateLimitExceeded {
+		t.Errorf("error code = %q, want %q", env.Error.Code, domain.ErrCodeRateLimitExceeded)
+	}
+}
+
+func TestRemoteSessionRevocationImmediatelyBlocksAPIAndPushesSSE(t *testing.T) {
+	router, tempPass := setupAuthTestRouter(t, 30)
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	// Complete initial password change so /account/sessions endpoints are accessible.
+	initLogin := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "admin",
+		"password":    tempPass,
+		"client_type": "web",
+	}, "")
+	var initResp authTokenResponse
+	_ = json.Unmarshal(initLogin.Body.Bytes(), &initResp)
+
+	credRec := doJSONReq(t, router, http.MethodPut, "/api/v1/account/credentials", map[string]any{
+		"current_password": tempPass,
+		"new_username":     "alice",
+		"new_password":     "SuperSecurePass123!",
+	}, initResp.AccessToken)
+	if credRec.Code != http.StatusOK {
+		t.Fatalf("update credentials status = %d, body = %s", credRec.Code, credRec.Body.String())
+	}
+
+	// Device A logs in.
+	devALogin := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "alice",
+		"password":    "SuperSecurePass123!",
+		"client_type": "web",
+		"device_name": "Device A",
+	}, "")
+	if devALogin.Code != http.StatusOK {
+		t.Fatalf("device A login status = %d", devALogin.Code)
+	}
+	var devAResp authTokenResponse
+	_ = json.Unmarshal(devALogin.Body.Bytes(), &devAResp)
+
+	// Device B logs in.
+	devBLogin := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "alice",
+		"password":    "SuperSecurePass123!",
+		"client_type": "web",
+		"device_name": "Device B",
+	}, "")
+	if devBLogin.Code != http.StatusOK {
+		t.Fatalf("device B login status = %d", devBLogin.Code)
+	}
+	var devBResp authTokenResponse
+	_ = json.Unmarshal(devBLogin.Body.Bytes(), &devBResp)
+
+	// Open real SSE stream as Device A.
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSSE()
+	sseReq, err := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/auth/session-events", nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	sseReq.Header.Set("Authorization", "Bearer "+devAResp.AccessToken)
+	sseRes, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("SSE connect: %v", err)
+	}
+	defer sseRes.Body.Close()
+	if sseRes.StatusCode != http.StatusOK {
+		t.Fatalf("SSE status = %d, want 200", sseRes.StatusCode)
+	}
+
+	reader := bufio.NewReader(sseRes.Body)
+	// Read initial connected event
+	connectedLine, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(connectedLine, "event: connected") {
+		t.Fatalf("expected connected SSE event, got %q (err=%v)", connectedLine, err)
+	}
+	_, _ = reader.ReadString('\n') // data line
+	_, _ = reader.ReadString('\n') // blank line
+
+	// Device B lists sessions and revokes Device A's session.
+	listRec := doJSONReq(t, router, http.MethodGet, "/api/v1/account/sessions", nil, devBResp.AccessToken)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("list sessions status = %d", listRec.Code)
+	}
+	var listPayload struct {
+		Items []service.SessionView `json:"items"`
+	}
+	_ = json.Unmarshal(listRec.Body.Bytes(), &listPayload)
+
+	var devASessionID string
+	for _, s := range listPayload.Items {
+		if s.DeviceName == "Device A" {
+			devASessionID = s.ID
+			break
+		}
+	}
+	if devASessionID == "" {
+		t.Fatalf("could not find Device A session in %+v", listPayload.Items)
+	}
+
+	revokeRec := doJSONReq(t, router, http.MethodDelete, "/api/v1/account/sessions/"+devASessionID, nil, devBResp.AccessToken)
+	if revokeRec.Code != http.StatusNoContent {
+		t.Fatalf("revoke Device A status = %d, want 204", revokeRec.Code)
+	}
+
+	// 1. Device A's SSE stream must immediately receive "event: revoked".
+	evLine, err := reader.ReadString('\n')
+	if err != nil || !strings.Contains(evLine, "event: revoked") {
+		t.Fatalf("expected revoked SSE event on Device A, got %q (err=%v)", evLine, err)
+	}
+
+	// 2. Device A's still-unexpired JWT must immediately be rejected with 401 on protected endpoints.
+	meRec := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, devAResp.AccessToken)
+	if meRec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked Device A /auth/me status = %d, want 401 (body=%s)", meRec.Code, meRec.Body.String())
+	}
+	sessionsRec := doJSONReq(t, router, http.MethodGet, "/api/v1/account/sessions", nil, devAResp.AccessToken)
+	if sessionsRec.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked Device A /account/sessions status = %d, want 401", sessionsRec.Code)
+	}
+
+	// 3. Device B must remain authenticated and unaffected.
+	meBRec := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, devBResp.AccessToken)
+	if meBRec.Code != http.StatusOK {
+		t.Fatalf("Device B /auth/me status = %d, want 200", meBRec.Code)
+	}
+}

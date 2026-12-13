@@ -1,0 +1,445 @@
+import { describe, expect, it, vi, afterEach } from 'vitest';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { LARGE_NOTE_THRESHOLD, NotesPage } from '../NotesPage';
+import { ToastProvider } from '../../../components/ui/Toast';
+import { I18nProvider, LOCALE_STORAGE_KEY } from '../../../i18n';
+import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
+import { apiClient } from '../../../api/apiClient';
+
+function createMockRealtime() {
+  const listeners = new Map<string, Set<RealtimeEventHandler>>();
+  return {
+    value: {
+      isConnected: true,
+      subscribe(types: string | string[], fn: RealtimeEventHandler) {
+        const list = Array.isArray(types) ? types : [types];
+        for (const t of list) {
+          let set = listeners.get(t);
+          if (!set) {
+            set = new Set();
+            listeners.set(t, set);
+          }
+          set.add(fn);
+        }
+        return () => {
+          for (const t of list) {
+            listeners.get(t)?.delete(fn);
+          }
+        };
+      },
+    },
+    emit(type: string, data: Record<string, unknown>) {
+      const set = listeners.get(type);
+      if (set) {
+        for (const fn of set) fn({ type, data });
+      }
+    },
+  };
+}
+
+function renderNotes(initialPath = '/notes/n1', realtimeValue?: ReturnType<typeof createMockRealtime>['value']) {
+  const tree = (
+    <MemoryRouter initialEntries={[initialPath]}>
+      <ToastProvider>
+        <Routes>
+          <Route path="/notes" element={<NotesPage />} />
+          <Route path="/notes/:noteId" element={<NotesPage />} />
+        </Routes>
+      </ToastProvider>
+    </MemoryRouter>
+  );
+
+  if (realtimeValue) {
+    return render(<RealtimeContext.Provider value={realtimeValue}>{tree}</RealtimeContext.Provider>);
+  }
+  return render(tree);
+}
+
+describe('NotesPage', () => {
+  afterEach(() => {
+    localStorage.removeItem(LOCALE_STORAGE_KEY);
+    vi.restoreAllMocks();
+  });
+
+  it('edits Markdown note with safe XSS neutralization, debounced autosave, pin, tags and date filter', async () => {
+    const noteDetail = {
+      id: 'n1',
+      title: 'Ideas de Ángel',
+      content: '# Plan\n\n<script>alert(1)</script>\n\n- [x] Listo',
+      is_pinned: false,
+      tags: ['personal'],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    const getSpy = vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [{ tag: 'personal', count: 1 }] };
+      if (path === '/notes/n1') return noteDetail;
+      return {
+        items: [
+          {
+            id: 'n1',
+            title: noteDetail.title,
+            excerpt: 'Plan Listo',
+            is_pinned: false,
+            tags: ['personal'],
+            version: 1,
+            created_at: noteDetail.created_at,
+            updated_at: noteDetail.updated_at,
+          },
+        ],
+        total: 1,
+        limit: 100,
+        offset: 0,
+      };
+    });
+
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({
+      ...noteDetail,
+      version: 2,
+      updated_at: '2026-12-08T10:05:00.000Z',
+    });
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n1');
+
+    // Verify Markdown preview renders heading and neutralizes <script>
+    const preview = await screen.findByTestId('markdown-preview');
+    expect(preview.querySelector('h1')).toHaveTextContent('Plan');
+    expect(preview.querySelector('script')).toBeNull();
+
+    // Edit content and wait for debounced autosave sending expected_version
+    const textarea = screen.getByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, '\nNueva línea');
+
+    await waitFor(
+      () => {
+        expect(patchSpy).toHaveBeenCalledWith(
+          '/notes/n1',
+          expect.objectContaining({
+            content: expect.stringContaining('Nueva línea'),
+            expected_version: 1,
+          })
+        );
+      },
+      { timeout: 2500 }
+    );
+
+    // Add a tag with Enter
+    const tagInput = screen.getByLabelText(/añadir etiqueta/i);
+    await user.type(tagInput, 'nexxa{Enter}');
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith(
+        '/notes/n1',
+        expect.objectContaining({ tags: ['personal', 'nexxa'] })
+      );
+    });
+
+    // Pin note
+    await user.click(screen.getByRole('button', { name: /fijar nota/i }));
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith('/notes/n1', expect.objectContaining({ is_pinned: true }));
+    });
+
+    // Date filter sends date_from
+    await user.click(screen.getByRole('button', { name: /filtrar notas por fecha/i }));
+    await user.type(screen.getByLabelText(/desde/i), '2026-12-01');
+    await waitFor(() => {
+      const urls = getSpy.mock.calls.map((c) => c[0]);
+      expect(urls.some((u) => u.includes('/notes?') && u.includes('date_from=2026-12-01'))).toBe(true);
+    });
+  });
+
+  it('requires explicit confirmation modal before deleting a note', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') {
+        return {
+          id: 'n1',
+          title: 'Nota importante',
+          content: 'No borrar por accidente',
+          is_pinned: false,
+          tags: [],
+          version: 1,
+          created_at: '2026-12-08T10:00:00.000Z',
+          updated_at: '2026-12-08T10:00:00.000Z',
+        };
+      }
+      return { items: [], total: 0, limit: 100, offset: 0 };
+    });
+    const deleteSpy = vi.spyOn(apiClient, 'delete').mockResolvedValue(undefined);
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n1');
+
+    expect(await screen.findByDisplayValue('Nota importante')).toBeInTheDocument();
+
+    // Clicking toolbar delete opens confirmation modal without deleting yet
+    await user.click(screen.getByRole('button', { name: /eliminar nota/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/¿eliminar esta nota\?/i)).toBeInTheDocument();
+    expect(deleteSpy).not.toHaveBeenCalled();
+
+    // Confirming inside modal sends DELETE
+    await user.click(within(dialog).getByRole('button', { name: /eliminar nota/i }));
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('/notes/n1');
+    });
+  });
+
+  it('auto-syncs clean notes on SSE note.updated and opens 3-option conflict dialog when local edits are dirty', async () => {
+    const rt = createMockRealtime();
+    let serverVersion = 1;
+    let serverContent = 'Versión inicial';
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') {
+        return {
+          id: 'n1',
+          title: 'Compartida',
+          content: serverContent,
+          is_pinned: false,
+          tags: [],
+          version: serverVersion,
+          created_at: '2026-12-08T10:00:00.000Z',
+          updated_at: '2026-12-08T10:00:00.000Z',
+        };
+      }
+      return { items: [], total: 0, limit: 100, offset: 0 };
+    });
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n1', rt.value);
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    expect(textarea).toHaveValue('Versión inicial');
+
+    // Clean state -> remote SSE update reloads content seamlessly
+    serverVersion = 2;
+    serverContent = 'Actualizada en remoto';
+    act(() => {
+      rt.emit('note.updated', { note_id: 'n1', version: 2 });
+    });
+
+    await waitFor(() => {
+      expect(textarea).toHaveValue('Actualizada en remoto');
+    });
+
+    // Make local dirty edit -> remote SSE update opens 3-option conflict modal without losing local edits
+    await user.type(textarea, ' + local');
+    serverVersion = 3;
+    serverContent = 'Otra edición remota';
+    act(() => {
+      rt.emit('note.updated', { note_id: 'n1', version: 3 });
+    });
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /modificada desde otro dispositivo/i })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /cargar la versión más reciente/i })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /guardar mi versión como nota nueva/i })).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /sobrescribir con mi versión/i })).toBeInTheDocument();
+  });
+
+  it('pauses live Markdown preview automatically for large notes (>500KB) and cancels autosave on note switch', async () => {
+    const bigBody = 'A'.repeat(LARGE_NOTE_THRESHOLD + 200);
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/big') {
+        return {
+          id: 'big',
+          title: 'Nota gigante',
+          content: bigBody,
+          is_pinned: false,
+          tags: [],
+          version: 1,
+          created_at: '2026-12-08T10:00:00.000Z',
+          updated_at: '2026-12-08T10:00:00.000Z',
+        };
+      }
+      if (path === '/notes/n2') {
+        return {
+          id: 'n2',
+          title: 'Segunda nota',
+          content: 'Corta',
+          is_pinned: false,
+          tags: [],
+          version: 1,
+          created_at: '2026-12-08T10:00:00.000Z',
+          updated_at: '2026-12-08T10:00:00.000Z',
+        };
+      }
+      return {
+        items: [
+          {
+            id: 'big',
+            title: 'Nota gigante',
+            excerpt: 'AAAA',
+            is_pinned: false,
+            tags: [],
+            created_at: '2026-12-08T10:00:00.000Z',
+            updated_at: '2026-12-08T10:00:00.000Z',
+          },
+          {
+            id: 'n2',
+            title: 'Segunda nota',
+            excerpt: 'Corta',
+            is_pinned: false,
+            tags: [],
+            created_at: '2026-12-08T10:00:00.000Z',
+            updated_at: '2026-12-08T10:00:00.000Z',
+          },
+        ],
+        total: 2,
+        limit: 100,
+        offset: 0,
+      };
+    });
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({});
+
+    const user = userEvent.setup();
+    renderNotes('/notes/big');
+
+    expect(await screen.findByTestId('large-note-notice')).toBeInTheDocument();
+    expect(screen.queryByTestId('markdown-preview')).not.toBeInTheDocument();
+
+    // Edit title of big note, then immediately switch to n2 before debounce fires
+    const titleInput = screen.getByLabelText(/título de la nota/i);
+    await user.type(titleInput, ' X');
+    await user.click(screen.getByText('Segunda nota'));
+
+    expect(await screen.findByDisplayValue('Segunda nota')).toBeInTheDocument();
+    // Wait briefly to confirm canceled autosave from 'big' did not fire onto either note
+    await new Promise((r) => setTimeout(r, 950));
+    expect(patchSpy).not.toHaveBeenCalled();
+  });
+
+  it('strips Markdown syntax and HTML tags in unopened note list previews', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      return {
+        items: [
+          {
+            id: 'n2',
+            title: 'Nota cerrada',
+            excerpt: '# Encabezado **hola** _mundo_ `codigo` [link](https://example.com)',
+            is_pinned: false,
+            tags: [],
+            created_at: '2026-12-08T10:00:00.000Z',
+            updated_at: '2026-12-08T10:00:00.000Z',
+          },
+        ],
+        total: 1,
+        limit: 100,
+        offset: 0,
+      };
+    });
+
+    renderNotes('/notes');
+
+    expect(await screen.findByText('Nota cerrada')).toBeInTheDocument();
+    expect(screen.getByText('Encabezado hola mundo codigo link')).toBeInTheDocument();
+    expect(screen.queryByText(/\*\*hola\*\*/)).not.toBeInTheDocument();
+  });
+
+  it('toggles expand/collapse mode to hide/show notes sidebar and expand editor + preview to full width', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') {
+        return {
+          id: 'n1',
+          title: 'Nota expandible',
+          content: '# Encabezado\n\nTexto de prueba',
+          is_pinned: false,
+          tags: [],
+          version: 1,
+          created_at: '2026-12-08T10:00:00.000Z',
+          updated_at: '2026-12-08T10:00:00.000Z',
+        };
+      }
+      return {
+        items: [
+          {
+            id: 'n1',
+            title: 'Nota expandible',
+            excerpt: 'Encabezado Texto de prueba',
+            is_pinned: false,
+            tags: [],
+            created_at: '2026-12-08T10:00:00.000Z',
+            updated_at: '2026-12-08T10:00:00.000Z',
+          },
+        ],
+        total: 1,
+        limit: 100,
+        offset: 0,
+      };
+    });
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n1');
+
+    expect(await screen.findByDisplayValue('Nota expandible')).toBeInTheDocument();
+    expect(screen.getByTestId('notes-list-pane')).toBeInTheDocument();
+    const editorPane = screen.getByTestId('notes-editor-pane');
+    expect(editorPane.className).toContain('lg:col-span-8');
+    expect(editorPane.className).not.toContain('lg:col-span-12');
+
+    // Expand editor + preview
+    const expandBtn = screen.getByRole('button', { name: /expandir editor/i });
+    expect(expandBtn).toHaveAttribute('aria-pressed', 'false');
+    await user.click(expandBtn);
+
+    expect(screen.queryByTestId('notes-list-pane')).not.toBeInTheDocument();
+    expect(editorPane.className).toContain('lg:col-span-12');
+    expect(editorPane.className).not.toContain('lg:col-span-8');
+    expect(screen.getByTestId('markdown-preview')).toBeInTheDocument();
+
+    // Collapse back to sidebar + editor layout
+    const collapseBtn = screen.getByRole('button', { name: /contraer editor/i });
+    expect(collapseBtn).toHaveAttribute('aria-pressed', 'true');
+    await user.click(collapseBtn);
+
+    expect(screen.getByTestId('notes-list-pane')).toBeInTheDocument();
+    expect(editorPane.className).toContain('lg:col-span-8');
+    expect(editorPane.className).not.toContain('lg:col-span-12');
+  });
+
+  it('renders NotesPage labels and editor controls in English when locale is en_US', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') {
+        return {
+          id: 'n1',
+          title: 'English Note',
+          content: 'Hello world',
+          is_pinned: false,
+          tags: [],
+          version: 1,
+          created_at: '2026-12-08T10:00:00.000Z',
+          updated_at: '2026-12-08T10:00:00.000Z',
+        };
+      }
+      return { items: [], total: 0, limit: 100, offset: 0 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={['/notes/n1']}>
+        <I18nProvider initialLocale="en_US">
+          <ToastProvider>
+            <Routes>
+              <Route path="/notes/:noteId" element={<NotesPage />} />
+            </Routes>
+          </ToastProvider>
+        </I18nProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByRole('heading', { name: 'Notes' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /new note/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /expand editor/i })).toBeInTheDocument();
+    expect(screen.getByLabelText(/note markdown content/i)).toBeInTheDocument();
+  });
+});

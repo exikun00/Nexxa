@@ -1,0 +1,292 @@
+# Nexxa (`nXa`)
+
+![Version](https://img.shields.io/badge/version-v1.0.0-2E7D32?style=flat-square)
+![Go](https://img.shields.io/badge/Go-1.23%2B-2E7D32?style=flat-square&logo=go&logoColor=white)
+![TypeScript](https://img.shields.io/badge/React%20%2B%20TypeScript-Vite%20%2B%20Tailwind-2E7D32?style=flat-square&logo=typescript&logoColor=white)
+![SQLite](https://img.shields.io/badge/Database-SQLite%20%2B%20FTS5-2E7D32?style=flat-square&logo=sqlite&logoColor=white)
+![OpenAPI](https://img.shields.io/badge/API-OpenAPI%203.1-2E7D32?style=flat-square&logo=openapiinitiative&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Ready-2E7D32?style=flat-square&logo=docker&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-2E7D32?style=flat-square)
+
+**Nexxa** es un servidor personal autoalojado (*self-hosted*) con interfaz web minimalista y **API REST v1** diseñado para almacenar y administrar **archivos** y **notas en Markdown** de forma local, rápida y segura.
+
+---
+
+## ¿Para qué sirve Nexxa?
+
+- **Gestión completa de archivos y carpetas:** Subir archivos y carpetas enteras (con arrastrar y soltar, cola de progreso y autorrenombrado atómico), organizar en carpetas, renombrar, mover, copiar y recuperar elementos desde la **Papelera** (con previsualización de solo lectura y purga automática configurable).
+- **Cuotas de almacenamiento y miniaturas bajo presupuesto:** Almacenamiento físico deduplicado por contenido (CAS), métricas en tiempo real por categoría (Imágenes, Videos, Texto, Otros) y caché de miniaturas para imágenes, texto, SVG, video (si `ffmpeg` está disponible) y PDF (si `pdftoppm`/`mutool` está disponible) con corte automático al 90%.
+- **Edición exclusiva de texto plano vs. visores seguros:** Crea y edita documentos **UTF-8** (`.txt`, `.md`, `.json`, `.yaml`, código, etc.) con control de concurrencia por versión; los binarios ofrecen **previsualización integrada de solo lectura con `CSP: sandbox`** (imágenes, SVG, PDF, audio, video, fuentes y contenido de archivos `.zip`).
+- **Administración de notas en Markdown:** Crea, edita (con vista previa segura, autoguardado y detección de conflictos entre pestañas), fija, etiqueta y elimina notas en una sección dedicada.
+- **Búsqueda instantánea:** Indexación transaccional con **SQLite FTS5 (`unicode61 remove_diacritics 2`)** sobre nombres de archivo, contenido de texto plano, etiquetas y notas, combinada con filtros por rango de fechas.
+- **Sincronización en vivo (SSE) y personalización:** Actualización instantánea entre pestañas/sesiones, 5 paletas pastel (claro/oscuro), soporte para 3 configuraciones regionales (`es_DO`, `es_ES`, `en_US`), formato 12h/24h y enlaces públicos de descarga (`/s/:token`) con tema sincronizado y protección opcional por **contraseña (Argon2id)**.
+- **Primer arranque seguro:** Al iniciar por primera vez crea el usuario `admin` con una contraseña temporal aleatoria y exige cambiar usuario y contraseña al entrar.
+
+---
+
+## Compilación
+
+Todo el proyecto (backend Go + SQLite en Go puro sin CGO + interfaz React embebida con `go:embed`) se compila en **un único ejecutable nativo** (`./bin/nexxa`).
+
+### Requisitos previos
+- **Go 1.23+**
+- **Node.js 20+** y **npm**
+
+### Compilar el binario único
+
+```bash
+# Instalar dependencias del cliente web (solo la primera vez)
+cd web && npm ci && cd ..
+
+# Compilar frontend, embeberlo en Go y generar el binario estático ./bin/nexxa
+make build
+```
+
+*(Opcional) Regenerar el pack de iconos del logo `nXa`:*
+```bash
+cd scripts && npm ci && cd ..
+make icons
+```
+
+---
+
+## Ejecución Directa (Binario Nativo)
+
+Una vez compilado `./bin/nexxa`, puedes ejecutarlo directamente desde cualquier máquina Linux/macOS/Windows sin instalar base de datos ni servicios externos:
+
+```bash
+# Arranque básico con valores por defecto (puerto 8080, datos en ./data)
+./bin/nexxa
+
+# Ejemplo personalizado con argumentos
+./bin/nexxa \
+  --host 127.0.0.1 \
+  --port 9000 \
+  --data-dir /var/lib/nexxa \
+  --max-storage-gb 50 \
+  --max-thumbnail-mb 512 \
+  --max-upload-mb 1024 \
+  --default-locale es_DO \
+  --trash-retention-days 15
+```
+
+Al iniciar por primera vez se mostrará en consola un banner con las credenciales temporales (`admin` + clave aleatoria de un solo uso). Abre `http://localhost:8080` para cambiar tu usuario y contraseña.
+
+### Argumentos disponibles (CLI Flags)
+
+> **Prioridad de configuración:** `CLI Flags` > `Variables de entorno (NEXXA_*)` > `Valores por defecto`.
+
+| Argumento | Valor por defecto | Descripción |
+| :--- | :--- | :--- |
+| `--host` | `0.0.0.0` | Interfaz de red donde escucha el servidor HTTP. |
+| `--port` | `8080` | Puerto HTTP del servidor (`1`–`65535`). |
+| `--data-dir` | `./data` | Directorio donde se crean `nexxa.db`, `blobs/` y `thumbnails/`. |
+| `--max-storage-gb` | `15` | Cuota máxima de almacenamiento físico para archivos en `blobs/` (GiB). `<0` aborta el arranque; `0` deshabilita nuevas subidas manteniendo lectura/descarga. |
+| `--max-thumbnail-mb` | `256` | Presupuesto máximo para la caché de miniaturas en `thumbnails/` (MiB, corte automático al 90%). `<0` aborta el arranque; `0` deshabilita y limpia miniaturas. |
+| `--max-upload-mb` | `512` | Tamaño máximo por archivo subido (en MiB). |
+| `--max-text-edit-mb` | `5` | Tamaño máximo de un archivo de texto plano para edición en línea e indexación FTS5 (en MiB). |
+| `--max-note-mb` | `2` | Tamaño máximo permitido por nota Markdown (en MiB; debe ser `>0`). |
+| `--default-locale` | `es_DO` | Configuración regional predeterminada (24 locales soportados: `es_DO`, `es_ES`, `es_MX`, `es_CO`, `es_AR`, `es_US`, `es_CL`, `es_PE`, `es_VE`, `es_PR`, `es_CR`, `es_PA`, `es_EC`, `es_UY`, `es_GT`, `en_US`, `en_GB`, `en_CA`, `en_AU`, `pt_BR`, `pt_PT`, `fr_FR`, `de_DE`, `it_IT`). |
+| `--trash-retention-days` | `30` | Días predeterminados antes de purgar definitivamente elementos de la Papelera (`>=1`; cada usuario puede personalizarlo en Ajustes). |
+| `--trust-proxy` | `false` | Confiar en `X-Forwarded-For` y `X-Forwarded-Proto` (activar solo detrás de Nginx/Caddy/Traefik). |
+| `--cookie-secure` | `auto` | Bandera `Secure` en cookies `HttpOnly`: `auto` (detecta HTTPS), `true` (siempre HTTPS) o `false`. |
+| `--log-level` | `info` | Nivel de logs estructurados: `debug`, `info`, `warn` o `error`. |
+| `--jwt-secret` | *(autogenerado)* | Clave de firma HS256 (mín. 32 bytes). Si se omite, se genera aleatoriamente y se guarda en `nexxa.db`. |
+| `--cors-origins` | *(vacío)* | Orígenes CORS permitidos separados por coma (ej. `http://localhost:5173` en desarrollo). |
+| `--version` | `false` | Muestra la versión de Nexxa, autor, licencia y repositorio y sale. |
+
+### Herramientas opcionales para miniaturas (video y PDF)
+
+Si `ffmpeg` está instalado en el `PATH` del host/contenedor, Nexxa genera miniaturas automáticamente para videos; si `pdftoppm` (prioritario) o `mutool` está disponible, también genera miniaturas de la primera página de documentos PDF. Sin ellos el servidor funciona con total normalidad usando el generador puro en Go. *(Solo necesitas instalar uno de los dos para PDF: `pdftoppm` o `mutool`, y reiniciar Nexxa para que los detecte al arrancar).*
+
+#### Debian / Ubuntu
+
+```bash
+# Video (ffmpeg) + PDF con pdftoppm (recomendado)
+sudo apt update
+sudo apt install -y ffmpeg poppler-utils
+
+# Alternativa para PDF usando mutool en lugar de pdftoppm
+sudo apt install -y ffmpeg mupdf-tools
+```
+
+#### Fedora
+
+```bash
+# 1. PDF: elegir poppler-utils (pdftoppm, recomendado) o mupdf (mutool)
+sudo dnf install -y poppler-utils
+# Alternativa: sudo dnf install -y mupdf
+
+# 2. Video (ffmpeg):
+# Opción A — Repositorios oficiales (códecs libres):
+sudo dnf install -y ffmpeg-free
+
+# Opción B — Soporte completo (MP4/H.264/HEVC) vía RPM Fusion Free (recomendado):
+sudo dnf install -y "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+sudo dnf install -y ffmpeg --allowerasing
+```
+
+#### openSUSE (Tumbleweed / Leap)
+
+```bash
+# Video (ffmpeg) + PDF con pdftoppm (paquete poppler-tools en openSUSE)
+sudo zypper install -y ffmpeg poppler-tools
+
+# Alternativa para PDF usando mutool en lugar de pdftoppm
+sudo zypper install -y ffmpeg mupdf
+```
+
+> **Nota para openSUSE:** El `ffmpeg` de los repositorios oficiales incluye únicamente códecs libres. Si necesitas miniaturas de videos `.mp4` con códecs propietarios (H.264/HEVC), habilita los códecs desde Packman (por ejemplo con `sudo zypper install -y opi && opi codecs`).
+
+Puedes verificar que las herramientas quedaron accesibles en el `PATH` ejecutando:
+
+```bash
+which ffmpeg pdftoppm mutool
+```
+
+---
+
+## Ejecución con Docker
+
+### Usando la imagen precompilada (GHCR)
+
+Cada release publica imágenes multi-arquitectura (`linux/amd64` y `linux/arm64`) en GitHub Container Registry:
+
+```bash
+# Imagen ligera por defecto (generador puro en Go)
+docker run -d \
+  --name nexxa \
+  -p 8080:8080 \
+  -v "$(pwd)/nexxa-data:/data" \
+  ghcr.io/exikun00/nexxa:latest
+
+# Variante con ffmpeg y pdftoppm incluidos (miniaturas de video y PDF)
+docker run -d \
+  --name nexxa \
+  -p 8080:8080 \
+  -v "$(pwd)/nexxa-data:/data" \
+  ghcr.io/exikun00/nexxa:latest-media
+```
+
+### Con Docker Compose
+
+```bash
+# Construir imagen y levantar el contenedor en segundo plano
+docker compose up -d --build
+
+# Ver los logs del primer arranque (contiene la contraseña temporal de admin)
+docker compose logs nexxa
+
+# Detener el servidor
+docker compose down
+```
+
+Tus archivos y base de datos persisten en la carpeta local `./nexxa-data` (montada en `/data` dentro del contenedor).
+
+### Con `docker run` directo
+
+```bash
+# Imagen mínima por defecto (sin ffmpeg ni pdftoppm)
+docker build -t nexxa:v1.0.0 .
+
+# Opcional: incluir ffmpeg y pdftoppm (poppler-utils) para miniaturas de video y PDF
+docker build --build-arg INSTALL_MEDIA_TOOLS=true -t nexxa:v1.0.0 .
+
+docker run -d \
+  --name nexxa \
+  -p 8080:8080 \
+  -v "$(pwd)/nexxa-data:/data" \
+  -e NEXXA_MAX_UPLOAD_MB=1024 \
+  nexxa:v1.0.0
+```
+
+### Miniaturas de video y PDF en Docker (`INSTALL_MEDIA_TOOLS`)
+
+Por defecto, la imagen Docker se mantiene ligera (`INSTALL_MEDIA_TOOLS=false`) usando únicamente el generador puro en Go (imágenes, SVG y texto plano). Si deseas habilitar miniaturas de **video (`ffmpeg`)** y **PDF (`pdftoppm`)** dentro del contenedor:
+
+- **Con `docker build`:**
+  ```bash
+  docker build --build-arg INSTALL_MEDIA_TOOLS=true -t nexxa:v1.0.0 .
+  ```
+- **Con Docker Compose:** descomenta el bloque `args:` en [docker-compose.yml](docker-compose.yml) y recompila:
+  ```yaml
+  build:
+    context: .
+    dockerfile: Dockerfile
+    args:
+      INSTALL_MEDIA_TOOLS: "true"
+  ```
+  Luego reconstruye el contenedor con:
+  ```bash
+  docker compose up -d --build
+  ```
+
+### Variables de entorno (Docker / Producción)
+
+Todas las variables son opcionales: si se omiten o permanecen comentadas en [docker-compose.yml](docker-compose.yml), Nexxa usa automáticamente su valor por defecto.
+
+| Variable de entorno | Valor por defecto | Descripción |
+| :--- | :--- | :--- |
+| `NEXXA_HOST` | `0.0.0.0` | Interfaz de red dentro del contenedor (mantener `0.0.0.0` en Docker). |
+| `NEXXA_PORT` | `8080` | Puerto interno HTTP del contenedor. |
+| `NEXXA_DATA_DIR` | `/data` *(en Docker)* / `./data` *(binario)* | Ruta donde viven `nexxa.db`, `blobs/` y `thumbnails/`. |
+| `NEXXA_MAX_STORAGE_GB` | `15` | Cuota máxima de almacenamiento físico para archivos en `blobs/` (GiB; `0` deshabilita subidas, `<0` error fatal). |
+| `NEXXA_MAX_THUMBNAIL_MB` | `256` | Presupuesto máximo de caché de miniaturas en `thumbnails/` (MiB; `0` deshabilita y limpia miniaturas, `<0` error fatal). |
+| `NEXXA_MAX_UPLOAD_MB` | `512` | Tamaño máximo permitido por archivo subido (en MiB). |
+| `NEXXA_MAX_TEXT_EDIT_MB` | `5` | Tamaño máximo editable e indexable para archivos de texto plano (en MiB). |
+| `NEXXA_MAX_NOTE_MB` | `2` | Tamaño máximo permitido por nota Markdown (en MiB; debe ser `>0`). |
+| `NEXXA_DEFAULT_LOCALE` | `es_DO` | Configuración regional predeterminada (cualquiera de los 24 locales soportados, p. ej. `es_DO`, `es_ES`,`en_US`). |
+| `NEXXA_TRASH_RETENTION_DAYS` | `30` | Días predeterminados de retención en la Papelera antes de la purga física automática. |
+| `NEXXA_TRUST_PROXY` | `false` | Activar (`true`) solo detrás de un reverse proxy para leer IP y protocolo HTTPS reales. |
+| `NEXXA_COOKIE_SECURE` | `auto` | Política `Secure` de cookies `HttpOnly` (`auto`, `true`, `false`). |
+| `NEXXA_LOG_LEVEL` | `info` | Verbosidad de logs (`debug`, `info`, `warn`, `error`). |
+| `NEXXA_JWT_SECRET` | *(autogenerado en `nexxa.db`)* | Secreto HS256 manual (mín. 32 caracteres); opcional. |
+| `NEXXA_CORS_ORIGINS` | *(desactivado)* | Lista separada por comas de orígenes CORS permitidos; opcional. |
+
+---
+
+## Ejecución de Tests
+
+Nexxa cuenta con cuatro niveles de verificación automatizada: backend Go (con detector de carreras `-race` y contrato OpenAPI), frontend React/TypeScript (Vitest + Testing Library), integridad de marca/iconos/contraste WCAG AA y pruebas End-to-End sobre el binario compilado real.
+
+### Ejecutar toda la suite de pruebas (Unitarias + Integración + Frontend + Marca/WCAG)
+
+```bash
+make test
+```
+
+### Ejecutar las pruebas End-to-End (compila `./bin/nexxa` y prueba el ciclo completo)
+
+```bash
+make test-e2e
+```
+
+### Ejecutar cada suite por separado
+
+```bash
+# 1. Backend Go + SQLite FTS5 + Contrato OpenAPI (con -race)
+make test-go
+# o directamente:
+go test -v -race ./internal/... ./cmd/...
+
+# 2. Frontend TypeScript typecheck + Vitest
+make test-web
+# o directamente:
+cd web && npm run typecheck && npm test -- --run
+
+# 3. Verificación matemática WCAG AA (5 paletas x Claro/Oscuro) e integridad del pack de iconos nXa
+make test-brand
+# o directamente:
+node scripts/verify-brand-and-themes.mjs
+
+# 4. Suite End-to-End contra el binario ./bin/nexxa ya compilado
+go test -v -count=1 ./tests/e2e/...
+```
+
+---
+
+## Autor y Licencia
+
+- **Autor:** exikun00 ([frankcedano64@gmail.com](mailto:frankcedano64@gmail.com))
+- **Repositorio:** [https://github.com/exikun00/Nexxa](https://github.com/exikun00/Nexxa)
+- **Licencia:** Distribuido bajo la [Licencia MIT](LICENSE). Copyright (c) 2026 exikun00.

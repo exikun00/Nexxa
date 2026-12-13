@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="es" data-theme="periwinkle" data-mode="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nexxa (nXa) — Brand &amp; Themes Preview</title>
+  <link rel="stylesheet" href="../web/src/styles/themes.css" />
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px;
+      font-family: var(--font-sans);
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      transition: background var(--transition-fast), color var(--transition-fast);
+    }
+    .wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 28px; }
+    .bar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px;
+      padding: 16px 20px; background: var(--bg-surface); border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card); box-shadow: var(--shadow-sm);
+    }
+    .swatches { display: flex; align-items: center; gap: 10px; }
+    .swatch {
+      width: 28px; height: 28px; border-radius: 999px; border: 2px solid var(--border-strong); cursor: pointer;
+    }
+    .swatch.active { outline: 3px solid var(--accent-solid); outline-offset: 2px; }
+    .btn {
+      padding: 8px 16px; border-radius: var(--radius-control); border: none; cursor: pointer; font-weight: 600;
+      background: var(--accent-solid); color: var(--accent-on-solid);
+    }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; }
+    .card {
+      padding: 20px; background: var(--bg-surface); border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-card); display: flex; flex-direction: column; gap: 12px; align-items: flex-start;
+    }
+    .chip {
+      padding: 4px 10px; border-radius: 999px; background: var(--accent-pastel); color: #1F2436; font-size: 12px; font-weight: 600;
+    }
+    .muted { color: var(--text-secondary); font-size: 13px; margin: 0; }
+    .sizes { display: flex; align-items: flex-end; gap: 18px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="bar">
+      <div style="display:flex;align-items:center;gap:14px;">
+        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 48" width="96" height="38" fill="none">
+          <path d="M16 36V18M16 25C16 19.5 20 18 25 18C30.5 18 34 21 34 26V36" stroke="var(--text-primary)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M47 12L73 36M73 12L47 36" stroke="var(--accent-solid)" stroke-width="4.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M104 27A9 9 0 1 1 86 27A9 9 0 1 1 104 27M104 18V36" stroke="var(--text-primary)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <div>
+          <strong>Nexxa Design System</strong>
+          <p class="muted">5 Pastel Palettes &times; Light / Dark (WCAG AA)</p>
+        </div>
+      </div>
+      <div class="swatches">
+        <button class="swatch" data-t="rose" style="background:#FDE2E4" title="Rose Blush #FDE2E4"></button>
+        <button class="swatch" data-t="sakura" style="background:#FAD2E1" title="Sakura Petal #FAD2E1"></button>
+        <button class="swatch" data-t="mint" style="background:#E2ECE9" title="Mint Sage #E2ECE9"></button>
+        <button class="swatch" data-t="sky" style="background:#BEE1E6" title="Sky Aqua #BEE1E6"></button>
+        <button class="swatch active" data-t="periwinkle" style="background:#DFE7FD" title="Periwinkle Mist #DFE7FD"></button>
+        <button class="btn" id="modeBtn">Alternar Oscuro</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <span class="chip">App Icons &amp; Favicons (16px → 192px)</span>
+      <div class="sizes">
+        <img src="../web/public/favicon.svg" width="16" height="16" alt="16px" />
+        <img src="../web/public/favicon.svg" width="32" height="32" alt="32px" />
+        <img src="../web/public/icons/icon-192.png" width="64" height="64" alt="64px" />
+        <img src="../web/public/icons/icon-192.png" width="128" height="128" alt="128px" />
+        <img src="../web/public/icons/icon-maskable-512.png" width="128" height="128" style="border-radius:28px" alt="maskable" />
+        <img src="logo/nxa-mark-square-dark.svg" width="128" height="128" alt="dark mark" />
+      </div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <span class="chip">Botón Primario</span>
+        <button class="btn">Subir archivos</button>
+        <p class="muted">Contraste garantizado WCAG AA &ge; 4.5:1 en los 10 modos.</p>
+      </div>
+      <div class="card">
+        <span class="chip">Búsqueda sin acentos</span>
+        <p style="margin:0">Coincidencia: <mark style="background:var(--highlight-bg);color:var(--text-primary);padding:1px 4px;border-radius:4px">Ángel</mark> &harr; Angel</p>
+        <p class="muted">Texto secundario teñido armónicamente con el matiz.</p>
+      </div>
+    </div>
+  </div>
+  <script>
+    const html = document.documentElement;
+    document.querySelectorAll('.swatch').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.swatch').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        html.dataset.theme = btn.dataset.t;
+      });
+    });
+    const modeBtn = document.getElementById('modeBtn');
+    modeBtn.addEventListener('click', () => {
+      const next = html.dataset.mode === 'light' ? 'dark' : 'light';
+      html.dataset.mode = next;
+      modeBtn.textContent = next === 'light' ? 'Alternar Oscuro' : 'Alternar Claro';
+    });
+  </script>
+</body>
+</html>

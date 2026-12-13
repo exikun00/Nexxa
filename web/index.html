@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="es" data-theme="periwinkle" data-mode="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nexxa — Espacio Personal de Archivos y Notas</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" sizes="any" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta name="theme-color" content="#DFE7FD" />
+    <script>
+      (function () {
+        try {
+          var raw = localStorage.getItem('nexxa_theme_cache');
+          if (!raw) return;
+          var parsed = JSON.parse(raw);
+          var colors = ['rose', 'sakura', 'mint', 'sky', 'periwinkle'];
+          var modes = ['light', 'dark'];
+          if (parsed && colors.indexOf(parsed.color) !== -1) {
+            document.documentElement.dataset.theme = parsed.color;
+          }
+          if (parsed && modes.indexOf(parsed.mode) !== -1) {
+            document.documentElement.dataset.mode = parsed.mode;
+          }
+        } catch (_) {}
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

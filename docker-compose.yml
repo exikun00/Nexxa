@@ -1,0 +1,30 @@
+services:
+  nexxa:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      # args:
+      #   INSTALL_MEDIA_TOOLS: "true"  # Opcional: instala ffmpeg y pdftoppm (poppler-utils) para miniaturas de video y PDF
+    image: nexxa:local
+    container_name: nexxa
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./nexxa-data:/data
+    environment:
+      - NEXXA_HOST=0.0.0.0
+      - NEXXA_PORT=8080
+      - NEXXA_DATA_DIR=/data
+      # - NEXXA_MAX_STORAGE_GB=15
+      # - NEXXA_MAX_THUMBNAIL_MB=256
+      # - NEXXA_MAX_UPLOAD_MB=512
+      # - NEXXA_MAX_TEXT_EDIT_MB=5
+      # - NEXXA_MAX_NOTE_MB=2
+      # - NEXXA_DEFAULT_LOCALE=es_DO
+      # - NEXXA_TRASH_RETENTION_DAYS=30
+      # - NEXXA_TRUST_PROXY=false
+      # - NEXXA_COOKIE_SECURE=auto
+      # - NEXXA_LOG_LEVEL=info
+      # - NEXXA_JWT_SECRET=          # Opcional (mín. 32 chars); si se omite se autogenera y guarda en nexxa.db
+      # - NEXXA_CORS_ORIGINS=        # Opcional (orígenes separados por coma, ej. http://localhost:5173)

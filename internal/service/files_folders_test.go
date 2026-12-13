@@ -1,0 +1,521 @@
+package service
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/exikun00/Nexxa/internal/database"
+	"github.com/exikun00/Nexxa/internal/domain"
+	"github.com/exikun00/Nexxa/internal/repository"
+	"github.com/exikun00/Nexxa/internal/security"
+	"github.com/exikun00/Nexxa/internal/storage"
+)
+
+type filesTestEnv struct {
+	db      *database.DB
+	blobs   *storage.BlobStore
+	files   *FileService
+	trash   *TrashService
+	janitor *Janitor
+	ownerID string
+}
+
+func newFilesTestEnv(t *testing.T) *filesTestEnv {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	blobs, err := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	userRepo := repository.NewUserRepository(db)
+	sessionRepo := repository.NewSessionRepository(db)
+	folderRepo := repository.NewFolderRepository(db)
+	fileRepo := repository.NewFileRepository(db)
+	trashRepo := repository.NewTrashRepository(db)
+
+	now := time.Now().UTC()
+	owner := domain.User{
+		ID:                 "owner-1",
+		Username:           "angel",
+		PasswordHash:       "dummy-hash",
+		MustChangePassword: false,
+		ThemeColor:         domain.ThemePeriwinkle,
+		ThemeMode:          domain.ThemeModeLight,
+		CreatedAt:          now,
+		UpdatedAt:          now,
+	}
+	if err := userRepo.Create(ctx, owner); err != nil {
+		t.Fatalf("create owner: %v", err)
+	}
+
+	fileSvc := NewFileService(folderRepo, fileRepo, blobs, 10*1024*1024, 1*1024*1024)
+	trashSvc := NewTrashService(trashRepo, blobs, 30, 1*1024*1024)
+	janitor := NewJanitor(trashSvc, sessionRepo, blobs, nil)
+	_ = security.DefaultAccessTokenTTL
+
+	return &filesTestEnv{
+		db:      db,
+		blobs:   blobs,
+		files:   fileSvc,
+		trash:   trashSvc,
+		janitor: janitor,
+		ownerID: owner.ID,
+	}
+}
+
+func TestFoldersBreadcrumbsCollisionAndCyclePrevention(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	root, err := env.files.CreateFolder(ctx, env.ownerID, "Documentos", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder root: %v", err)
+	}
+	// Duplicate case-insensitive name in same parent must fail with 409.
+	if _, err := env.files.CreateFolder(ctx, env.ownerID, "documentos", nil); err == nil {
+		t.Fatalf("expected 409 NAME_CONFLICT for duplicate folder")
+	}
+
+	child, err := env.files.CreateFolder(ctx, env.ownerID, "Proyectos", &root.ID)
+	if err != nil {
+		t.Fatalf("CreateFolder child: %v", err)
+	}
+	grand, err := env.files.CreateFolder(ctx, env.ownerID, "Nexxa", &child.ID)
+	if err != nil {
+		t.Fatalf("CreateFolder grandchild: %v", err)
+	}
+
+	detail, err := env.files.GetFolder(ctx, env.ownerID, grand.ID)
+	if err != nil {
+		t.Fatalf("GetFolder: %v", err)
+	}
+	if len(detail.Breadcrumbs) != 3 || detail.Breadcrumbs[0].Name != "Documentos" || detail.Breadcrumbs[2].Name != "Nexxa" {
+		t.Fatalf("unexpected breadcrumbs: %+v", detail.Breadcrumbs)
+	}
+
+	// Moving root into its own grandchild must fail with 400 INVALID_MOVE_CYCLE.
+	_, err = env.files.UpdateFolder(ctx, env.ownerID, root.ID, UpdateFolderInput{ParentID: &grand.ID})
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeInvalidMoveCycle {
+		t.Fatalf("expected INVALID_MOVE_CYCLE on move, got: %v", err)
+	}
+
+	// Copying root into its own grandchild must also fail with INVALID_MOVE_CYCLE.
+	_, err = env.files.CopyFolder(ctx, env.ownerID, root.ID, &grand.ID, true)
+	if !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeInvalidMoveCycle {
+		t.Fatalf("expected INVALID_MOVE_CYCLE on copy, got: %v", err)
+	}
+}
+
+func TestPlainTextEditVsBinaryStrictRejectionAndCopy(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	// Upload real PNG binary.
+	pngBytes := []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+	}
+	pngFile, err := env.files.UploadFile(ctx, env.ownerID, nil, "foto.png", bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("UploadFile png: %v", err)
+	}
+	if pngFile.IsPlainText || !pngFile.IsPreviewable {
+		t.Fatalf("png flags unexpected: plain=%v preview=%v", pngFile.IsPlainText, pngFile.IsPreviewable)
+	}
+
+	// Reading or modifying a binary file MUST return 415 BINARY_FILE_NOT_EDITABLE.
+	var appErr *domain.AppError
+	if _, _, err := env.files.GetTextContent(ctx, env.ownerID, pngFile.ID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on GetTextContent(binary), got: %v", err)
+	}
+	if _, err := env.files.UpdateTextContent(ctx, env.ownerID, pngFile.ID, "hacked", nil); !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeBinaryFileNotEditable {
+		t.Fatalf("expected 415 BINARY_FILE_NOT_EDITABLE on UpdateTextContent(binary), got: %v", err)
+	}
+
+	// PNG renamed as fake .txt is also detected as binary and rejected from editing.
+	fakeTxt, err := env.files.UploadFile(ctx, env.ownerID, nil, "falso.txt", bytes.NewReader(pngBytes))
+	if err != nil {
+		t.Fatalf("UploadFile fake txt: %v", err)
+	}
+	if fakeTxt.IsPlainText {
+		t.Fatalf("PNG bytes disguised as .txt must NOT be marked IsPlainText")
+	}
+	if _, err := env.files.UpdateTextContent(ctx, env.ownerID, fakeTxt.ID, "overwrite", nil); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 editing disguised binary, got: %v", err)
+	}
+
+	// Create and edit plain-text file.
+	txt, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "carta.txt", "Hola Ángel")
+	if err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+	oldBlobID := txt.BlobID
+
+	// Optimistic concurrency conflict check.
+	staleTime := txt.UpdatedAt.Add(-time.Hour)
+	if _, err := env.files.UpdateTextContent(ctx, env.ownerID, txt.ID, "nuevo", &staleTime); !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeConflictModified {
+		t.Fatalf("expected 409 CONFLICT_MODIFIED, got: %v", err)
+	}
+
+	// Valid update swaps blob and deletes old blob from disk.
+	updated, err := env.files.UpdateTextContent(ctx, env.ownerID, txt.ID, "Hola Ángel actualizado", &txt.UpdatedAt)
+	if err != nil {
+		t.Fatalf("UpdateTextContent: %v", err)
+	}
+	if env.blobs.Exists(oldBlobID) {
+		t.Errorf("old blob %s should have been deleted after content update", oldBlobID)
+	}
+
+	// Copy in same folder auto-renames and creates independent blob.
+	cp1, err := env.files.CopyFile(ctx, env.ownerID, updated.ID, nil, false)
+	if err != nil {
+		t.Fatalf("CopyFile 1: %v", err)
+	}
+	if cp1.Name != "carta (copia).txt" {
+		t.Errorf("cp1.Name = %q, want 'carta (copia).txt'", cp1.Name)
+	}
+	cp2, err := env.files.CopyFile(ctx, env.ownerID, updated.ID, nil, false)
+	if err != nil {
+		t.Fatalf("CopyFile 2: %v", err)
+	}
+	if cp2.Name != "carta (copia 2).txt" {
+		t.Errorf("cp2.Name = %q, want 'carta (copia 2).txt'", cp2.Name)
+	}
+
+	// Editing original must NOT change copy content.
+	if _, err := env.files.UpdateTextContent(ctx, env.ownerID, updated.ID, "Original cambiado", nil); err != nil {
+		t.Fatalf("UpdateTextContent original: %v", err)
+	}
+	_, cp1Body, err := env.files.GetTextContent(ctx, env.ownerID, cp1.ID)
+	if err != nil || cp1Body != "Hola Ángel actualizado" {
+		t.Errorf("copy content should be independent: got %q (err=%v)", cp1Body, err)
+	}
+}
+
+func TestSoftDeleteRestoreFTSAndJanitorPurge(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	folder, err := env.files.CreateFolder(ctx, env.ownerID, "Trabajo", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	sub, err := env.files.CreateFolder(ctx, env.ownerID, "Informes", &folder.ID)
+	if err != nil {
+		t.Fatalf("CreateFolder sub: %v", err)
+	}
+	doc, err := env.files.CreateTextFile(ctx, env.ownerID, &sub.ID, "resumen.txt", "Contenido confidencial de Ángel")
+	if err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+
+	countFTS := func(id string) int {
+		var n int
+		_ = env.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE entity_id = ?`, id).Scan(&n)
+		return n
+	}
+	if countFTS(doc.ID) != 1 {
+		t.Fatalf("expected doc to be indexed in search_index")
+	}
+
+	// Soft-delete folder -> subtree disappears from FTS5 and appears in Trash.
+	if err := env.files.DeleteFolder(ctx, env.ownerID, folder.ID); err != nil {
+		t.Fatalf("DeleteFolder: %v", err)
+	}
+	if countFTS(doc.ID) != 0 {
+		t.Fatalf("expected trashed file to be removed from search_index")
+	}
+	trashItems, err := env.trash.List(ctx, env.ownerID)
+	if err != nil || len(trashItems) != 1 || trashItems[0].ItemID != folder.ID {
+		t.Fatalf("unexpected trash list: %+v (err=%v)", trashItems, err)
+	}
+
+	// Restore folder -> subtree and FTS5 entry are back!
+	if err := env.trash.Restore(ctx, env.ownerID, "folder", folder.ID); err != nil {
+		t.Fatalf("Restore folder: %v", err)
+	}
+	if countFTS(doc.ID) != 1 {
+		t.Fatalf("expected restored file to be re-indexed in search_index")
+	}
+
+	// Test Janitor 30-day automatic purge: keep 10-day-old item, purge 31-day-old item + physical blob.
+	oldDoc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "viejo.txt", "expirado")
+	if err != nil {
+		t.Fatalf("CreateTextFile oldDoc: %v", err)
+	}
+	recentDoc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "reciente.txt", "aún en papelera")
+	if err != nil {
+		t.Fatalf("CreateTextFile recentDoc: %v", err)
+	}
+
+	if err := env.files.DeleteFile(ctx, env.ownerID, oldDoc.ID); err != nil {
+		t.Fatalf("DeleteFile oldDoc: %v", err)
+	}
+	if err := env.files.DeleteFile(ctx, env.ownerID, recentDoc.ID); err != nil {
+		t.Fatalf("DeleteFile recentDoc: %v", err)
+	}
+
+	// Backdate deleted_at in DB to simulate 31 days vs 10 days ago.
+	oldTs := domain.FormatTime(time.Now().UTC().Add(-31 * 24 * time.Hour))
+	recentTs := domain.FormatTime(time.Now().UTC().Add(-10 * 24 * time.Hour))
+	_, _ = env.db.Writer().ExecContext(ctx, `UPDATE files SET deleted_at = ? WHERE id = ?`, oldTs, oldDoc.ID)
+	_, _ = env.db.Writer().ExecContext(ctx, `UPDATE files SET deleted_at = ? WHERE id = ?`, recentTs, recentDoc.ID)
+
+	env.janitor.RunOnce(ctx)
+
+	if env.blobs.Exists(oldDoc.BlobID) {
+		t.Errorf("expected 31-day-old trashed blob to be physically purged")
+	}
+	if !env.blobs.Exists(recentDoc.BlobID) {
+		t.Errorf("expected 10-day-old trashed blob to remain intact")
+	}
+}
+
+func TestSHA256DeduplicationAndReferenceCountedDeletion(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	payload := []byte("contenido-identico-para-deduplicacion-sha256")
+
+	// 1. Upload two files with identical content -> must share the exact same physical blob (SHA-256 CAS)
+	f1, err := env.files.UploadFile(ctx, env.ownerID, nil, "a.bin", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("UploadFile a.bin: %v", err)
+	}
+	f2, err := env.files.UploadFile(ctx, env.ownerID, nil, "b.bin", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("UploadFile b.bin: %v", err)
+	}
+	if f1.BlobID != f2.BlobID {
+		t.Fatalf("expected deduplicated BlobID: f1=%s f2=%s", f1.BlobID, f2.BlobID)
+	}
+	if f1.BlobID != f1.SHA256 {
+		t.Fatalf("expected CAS BlobID == SHA256, got blob=%s sha=%s", f1.BlobID, f1.SHA256)
+	}
+
+	// 2. Copy file -> shares the same physical blob without duplicating disk bytes
+	f3, err := env.files.CopyFile(ctx, env.ownerID, f1.ID, nil, false)
+	if err != nil {
+		t.Fatalf("CopyFile f1: %v", err)
+	}
+	if f3.BlobID != f1.BlobID {
+		t.Fatalf("expected copied file to share BlobID: copy=%s orig=%s", f3.BlobID, f1.BlobID)
+	}
+
+	// 3. Soft-delete and permanently purge f1 -> physical blob MUST remain because f2 & f3 still reference it
+	if err := env.files.DeleteFile(ctx, env.ownerID, f1.ID); err != nil {
+		t.Fatalf("DeleteFile f1: %v", err)
+	}
+	if err := env.trash.PurgeItem(ctx, env.ownerID, "file", f1.ID); err != nil {
+		t.Fatalf("PurgeItem f1: %v", err)
+	}
+	if !env.blobs.Exists(f1.BlobID) {
+		t.Fatalf("physical blob %s was deleted while f2 and f3 still reference it!", f1.BlobID)
+	}
+
+	// 4. Purge f2 -> physical blob MUST still remain because f3 references it
+	if err := env.files.DeleteFile(ctx, env.ownerID, f2.ID); err != nil {
+		t.Fatalf("DeleteFile f2: %v", err)
+	}
+	if err := env.trash.PurgeItem(ctx, env.ownerID, "file", f2.ID); err != nil {
+		t.Fatalf("PurgeItem f2: %v", err)
+	}
+	if !env.blobs.Exists(f1.BlobID) {
+		t.Fatalf("physical blob %s was deleted while f3 still references it!", f1.BlobID)
+	}
+
+	// 5. Purge last remaining reference f3 -> physical blob MUST now be deleted from disk
+	if err := env.files.DeleteFile(ctx, env.ownerID, f3.ID); err != nil {
+		t.Fatalf("DeleteFile f3: %v", err)
+	}
+	if err := env.trash.PurgeItem(ctx, env.ownerID, "file", f3.ID); err != nil {
+		t.Fatalf("PurgeItem f3: %v", err)
+	}
+	if env.blobs.Exists(f1.BlobID) {
+		t.Fatalf("physical blob %s should have been deleted once reference count reached 0", f1.BlobID)
+	}
+}
+
+func TestTrashRestoreAllOrderingCollisionsFTSAndSSE(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	hub := NewEventHub()
+	defer hub.Close()
+	env.trash.SetEventHub(hub)
+
+	noteSvc := NewNoteService(repository.NewNoteRepository(env.db))
+
+	// 1. Empty trash -> RestoreAll returns zero counts cleanly without error.
+	emptyRes, err := env.trash.RestoreAll(ctx, env.ownerID)
+	if err != nil {
+		t.Fatalf("RestoreAll on empty trash: %v", err)
+	}
+	if emptyRes.RestoredCount != 0 || emptyRes.FoldersCount != 0 || emptyRes.FilesCount != 0 || emptyRes.NotesCount != 0 {
+		t.Fatalf("expected all-zero empty RestoreAll result, got %+v", emptyRes)
+	}
+
+	// 2. Build nested folders + files + notes.
+	// Independently trash child folder and child file BEFORE trashing parent folder
+	// to verify parent-first ordering restores children back into their original parent!
+	parent, err := env.files.CreateFolder(ctx, env.ownerID, "Proyectos", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder parent: %v", err)
+	}
+	childDir, err := env.files.CreateFolder(ctx, env.ownerID, "Subcarpeta", &parent.ID)
+	if err != nil {
+		t.Fatalf("CreateFolder childDir: %v", err)
+	}
+	childFile, err := env.files.CreateTextFile(ctx, env.ownerID, &parent.ID, "hijo.txt", "Contenido del archivo hijo buscable")
+	if err != nil {
+		t.Fatalf("CreateTextFile childFile: %v", err)
+	}
+	cascadedFile, err := env.files.CreateTextFile(ctx, env.ownerID, &parent.ID, "cascada.txt", "Archivo cascada dentro de carpeta padre")
+	if err != nil {
+		t.Fatalf("CreateTextFile cascadedFile: %v", err)
+	}
+	rootFile, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "notas.txt", "Archivo raiz con colision")
+	if err != nil {
+		t.Fatalf("CreateTextFile rootFile: %v", err)
+	}
+	note, err := noteSvc.Create(ctx, env.ownerID, CreateNoteInput{
+		Title:   "Recordatorio",
+		Content: "Texto indexado en FTS5 para restauracion masiva",
+		Tags:    []string{"trabajo"},
+	})
+	if err != nil {
+		t.Fatalf("Create note: %v", err)
+	}
+
+	// Soft-delete children first, then parent, then root file and note.
+	if err := env.files.DeleteFolder(ctx, env.ownerID, childDir.ID); err != nil {
+		t.Fatalf("DeleteFolder childDir: %v", err)
+	}
+	if err := env.files.DeleteFile(ctx, env.ownerID, childFile.ID); err != nil {
+		t.Fatalf("DeleteFile childFile: %v", err)
+	}
+	if err := env.files.DeleteFolder(ctx, env.ownerID, parent.ID); err != nil {
+		t.Fatalf("DeleteFolder parent: %v", err)
+	}
+	if err := env.files.DeleteFile(ctx, env.ownerID, rootFile.ID); err != nil {
+		t.Fatalf("DeleteFile rootFile: %v", err)
+	}
+	if err := noteSvc.Delete(ctx, env.ownerID, note.ID); err != nil {
+		t.Fatalf("Delete note: %v", err)
+	}
+
+	// Create active colliding folder & file at root before RestoreAll.
+	if _, err := env.files.CreateFolder(ctx, env.ownerID, "Proyectos", nil); err != nil {
+		t.Fatalf("CreateFolder colliding: %v", err)
+	}
+	if _, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "notas.txt", "nuevo activo"); err != nil {
+		t.Fatalf("CreateTextFile colliding: %v", err)
+	}
+
+	evCh, unsub := hub.SubscribeUser(env.ownerID, "sess-1", "fam-1")
+	defer unsub()
+
+	res, err := env.trash.RestoreAll(WithOriginSessionID(ctx, "sess-1"), env.ownerID)
+	if err != nil {
+		t.Fatalf("RestoreAll mixed: %v", err)
+	}
+	// Top-level trashed items: 2 folders (parent, childDir), 2 files (childFile, rootFile), 1 note.
+	if res.FoldersCount != 2 || res.FilesCount != 2 || res.NotesCount != 1 || res.RestoredCount != 5 {
+		t.Fatalf("unexpected RestoreAll counts: %+v", res)
+	}
+
+	// Trash must now be completely empty.
+	remaining, err := env.trash.List(ctx, env.ownerID)
+	if err != nil {
+		t.Fatalf("trash.List after RestoreAll: %v", err)
+	}
+	if len(remaining) != 0 {
+		t.Fatalf("expected empty trash after RestoreAll, got %d items", len(remaining))
+	}
+
+	// Parent folder collided at root and was auto-renamed with (restaurado).
+	restoredParent, err := env.files.GetFolder(ctx, env.ownerID, parent.ID)
+	if err != nil {
+		t.Fatalf("GetFolder restored parent: %v", err)
+	}
+	if restoredParent.Folder.Name != "Proyectos (restaurado)" {
+		t.Errorf("restored parent name = %q, want 'Proyectos (restaurado)'", restoredParent.Folder.Name)
+	}
+
+	// childDir and childFile must be restored back inside parent (not root) because parent restored first!
+	restoredChildDir, err := env.files.GetFolder(ctx, env.ownerID, childDir.ID)
+	if err != nil {
+		t.Fatalf("GetFolder restored childDir: %v", err)
+	}
+	if restoredChildDir.Folder.ParentID == nil || *restoredChildDir.Folder.ParentID != parent.ID {
+		t.Errorf("restored childDir parent = %v, want %s", restoredChildDir.Folder.ParentID, parent.ID)
+	}
+	restoredChildFile, err := env.files.GetFile(ctx, env.ownerID, childFile.ID)
+	if err != nil {
+		t.Fatalf("GetFile restored childFile: %v", err)
+	}
+	if restoredChildFile.FolderID == nil || *restoredChildFile.FolderID != parent.ID {
+		t.Errorf("restored childFile folder = %v, want %s", restoredChildFile.FolderID, parent.ID)
+	}
+
+	// Root file collided and was auto-renamed cleanly.
+	restoredRootFile, err := env.files.GetFile(ctx, env.ownerID, rootFile.ID)
+	if err != nil {
+		t.Fatalf("GetFile restored rootFile: %v", err)
+	}
+	if restoredRootFile.Name != "notas (restaurado).txt" {
+		t.Errorf("restored rootFile name = %q, want 'notas (restaurado).txt'", restoredRootFile.Name)
+	}
+
+	// Cascaded file inside parent folder must also be active and indexed in FTS5.
+	if _, err := env.files.GetFile(ctx, env.ownerID, cascadedFile.ID); err != nil {
+		t.Fatalf("GetFile cascadedFile after RestoreAll: %v", err)
+	}
+	if _, err := noteSvc.Get(ctx, env.ownerID, note.ID); err != nil {
+		t.Fatalf("Get restored note: %v", err)
+	}
+
+	for _, entityID := range []string{childFile.ID, cascadedFile.ID, rootFile.ID, note.ID} {
+		var n int
+		if err := env.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE entity_id = ?`, entityID).Scan(&n); err != nil || n != 1 {
+			t.Errorf("entity %s FTS5 count = %d (err=%v), want 1", entityID, n, err)
+		}
+	}
+
+	// Verify SSE events were published for all 3 restored categories.
+	gotEvents := map[string]bool{}
+	for {
+		select {
+		case ev := <-evCh:
+			gotEvents[ev.Type] = true
+		default:
+			goto doneSSE
+		}
+	}
+doneSSE:
+	for _, wantType := range []string{"folder.restored", "file.restored", "note.restored"} {
+		if !gotEvents[wantType] {
+			t.Errorf("missing SSE event %q after RestoreAll (got %v)", wantType, gotEvents)
+		}
+	}
+}

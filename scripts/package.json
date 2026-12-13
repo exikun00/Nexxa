@@ -1,0 +1,19 @@
+{
+  "name": "nexxa-brand-scripts",
+  "private": true,
+  "license": "MIT",
+  "author": {
+    "name": "exikun00",
+    "email": "frankcedano64@gmail.com",
+    "url": "https://github.com/exikun00/Nexxa"
+  },
+  "homepage": "https://github.com/exikun00/Nexxa",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/exikun00/Nexxa.git"
+  },
+  "type": "module",
+  "dependencies": {
+    "@resvg/resvg-js": "^2.6.2"
+  }
+}
