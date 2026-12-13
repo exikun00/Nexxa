@@ -148,27 +148,76 @@ which ffmpeg pdftoppm mutool
 
 ## Ejecución con Docker
 
-### Usando la imagen precompilada (GHCR)
+### Usando la imagen precompilada (GHCR — recomendado para desplegar)
 
-Cada release publica imágenes multi-arquitectura (`linux/amd64` y `linux/arm64`) en GitHub Container Registry:
+Cada release publica imágenes multi-arquitectura (`linux/amd64` y `linux/arm64`) en **GitHub Container Registry** (`ghcr.io/exikun00/nexxa`), sin necesidad de clonar el código ni compilar en el servidor:
+
+| Variante | Tags disponibles | Incluye |
+| :--- | :--- | :--- |
+| **Estándar (ligera)** | `latest`, `v1.0.0`, `1.0.0`, `1.0`, `1` | Binario Nexxa + generador puro en Go (miniaturas de imágenes, SVG y texto). |
+| **Media (completa)** | `latest-media`, `v1.0.0-media`, `1.0.0-media`, `1.0-media`, `1-media` | Todo lo anterior + `ffmpeg` y `pdftoppm` (`poppler-utils`) para miniaturas de video y PDF. |
+
+#### Despliegue rápido con `docker run`
 
 ```bash
-# Imagen ligera por defecto (generador puro en Go)
+# Opción A: imagen ligera (recomendada si no necesitas miniaturas de video/PDF)
 docker run -d \
   --name nexxa \
+  --restart unless-stopped \
   -p 8080:8080 \
   -v "$(pwd)/nexxa-data:/data" \
   ghcr.io/exikun00/nexxa:latest
 
-# Variante con ffmpeg y pdftoppm incluidos (miniaturas de video y PDF)
+# Opción B: imagen completa con miniaturas de video y PDF
 docker run -d \
   --name nexxa \
+  --restart unless-stopped \
   -p 8080:8080 \
   -v "$(pwd)/nexxa-data:/data" \
   ghcr.io/exikun00/nexxa:latest-media
+
+# Ver la contraseña temporal del primer arranque
+docker logs nexxa
 ```
 
-### Con Docker Compose
+#### Despliegue con Docker Compose usando la imagen de GHCR
+
+Crea un archivo `docker-compose.yml` en tu servidor (no hace falta clonar el repositorio):
+
+```yaml
+services:
+  nexxa:
+    image: ghcr.io/exikun00/nexxa:latest # o ghcr.io/exikun00/nexxa:latest-media
+    container_name: nexxa
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./nexxa-data:/data
+    environment:
+      - NEXXA_HOST=0.0.0.0
+      - NEXXA_PORT=8080
+      - NEXXA_DATA_DIR=/data
+      # - NEXXA_MAX_STORAGE_GB=15
+      # - NEXXA_MAX_UPLOAD_MB=512
+      # - NEXXA_TRUST_PROXY=true      # Activar detrás de Cloudflare Tunnel / Nginx / Caddy
+      # - NEXXA_COOKIE_SECURE=auto
+```
+
+Luego levanta y administra el servidor con:
+
+```bash
+# Descargar imagen e iniciar en segundo plano
+docker compose up -d
+
+# Ver logs del primer arranque (contraseña temporal de admin)
+docker compose logs nexxa
+
+# Actualizar a una nueva versión más adelante
+docker compose pull && docker compose up -d
+```
+
+### Compilar localmente con Docker Compose (desde el código fuente)
 
 ```bash
 # Construir imagen y levantar el contenedor en segundo plano
