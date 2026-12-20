@@ -633,9 +633,12 @@ func TestMoveFolderAndFileIntoTrashedDestinationRejectedAtomically(t *testing.T)
 
 	// Direct repository call with a trashed destination folder must also reject with 404.
 	fileRepo := repository.NewFileRepository(env.db)
-	docCopy := doc
-	docCopy.FolderID = &dstFolder.ID
-	if _, err := fileRepo.UpdateMetadataWithIndex(ctx, docCopy, nil); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+	if _, err := fileRepo.UpdateMetadataWithIndex(ctx, repository.FileMetadataUpdateParams{
+		ID:        doc.ID,
+		OwnerID:   env.ownerID,
+		FolderID:  &dstFolder.ID,
+		UpdatedAt: time.Now().UTC(),
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
 		t.Fatalf("expected 404 from UpdateMetadataWithIndex with trashed folder, got: %v", err)
 	}
 }
@@ -788,5 +791,243 @@ func TestMissingBlobFailsExplicitlyOnRenameCopyAndRestore(t *testing.T) {
 	}
 	if _, ok := getFTSBody(healthyNote.ID); ok {
 		t.Fatalf("healthyNote must NOT be indexed in FTS5 after RestoreAll rollback")
+	}
+}
+
+func TestConcurrentFileRenameAndMovePreservesBothChangesAndFTS(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	dstFolder, err := env.files.CreateFolder(ctx, env.ownerID, "DestinoConcurrente", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder dst: %v", err)
+	}
+
+	const rounds = 25
+	for round := 0; round < rounds; round++ {
+		origName := fmt.Sprintf("doc-%d.txt", round)
+		bodyText := fmt.Sprintf("# Encabezado %d\nContenidoFtsConcurrente%d", round, round)
+		doc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, origName, bodyText)
+		if err != nil {
+			t.Fatalf("round %d CreateTextFile: %v", round, err)
+		}
+
+		newName := fmt.Sprintf("doc-%d-renombrado.md", round)
+		start := make(chan struct{})
+		var (
+			wg        sync.WaitGroup
+			errRename error
+			errMove   error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errRename = env.files.UpdateFile(ctx, env.ownerID, doc.ID, UpdateFileInput{
+				Name: &newName,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errMove = env.files.UpdateFile(ctx, env.ownerID, doc.ID, UpdateFileInput{
+				FolderID: &dstFolder.ID,
+			})
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if errRename != nil || errMove != nil {
+			t.Fatalf("round %d expected both rename and move to succeed: errRename=%v errMove=%v", round, errRename, errMove)
+		}
+
+		finalFile, err := env.files.GetFile(ctx, env.ownerID, doc.ID)
+		if err != nil {
+			t.Fatalf("round %d GetFile: %v", round, err)
+		}
+		if finalFile.Name != newName {
+			t.Fatalf("round %d lost rename: got %q, want %q", round, finalFile.Name, newName)
+		}
+		if finalFile.FolderID == nil || *finalFile.FolderID != dstFolder.ID {
+			t.Fatalf("round %d lost move: got folder=%v, want %s", round, finalFile.FolderID, dstFolder.ID)
+		}
+		if finalFile.MimeType != "text/markdown; charset=utf-8" || !finalFile.IsPlainText {
+			t.Fatalf("round %d expected reclassified text/markdown plain text, got mime=%q plain=%v", round, finalFile.MimeType, finalFile.IsPlainText)
+		}
+		if finalFile.Version != 3 {
+			t.Fatalf("round %d version = %d, want 3", round, finalFile.Version)
+		}
+
+		var ftsTitle, ftsBody string
+		if err := env.db.Reader().QueryRowContext(
+			ctx,
+			`SELECT s.title, s.body FROM search_index_map m JOIN search_index s ON s.rowid = m.fts_rowid WHERE m.entity_id = ?`,
+			doc.ID,
+		).Scan(&ftsTitle, &ftsBody); err != nil {
+			t.Fatalf("round %d query FTS5: %v", round, err)
+		}
+		if ftsTitle != newName || ftsBody != bodyText {
+			t.Fatalf("round %d FTS5 desync: title=%q body=%q", round, ftsTitle, ftsBody)
+		}
+	}
+}
+
+func TestSoftDeleteAndShareRevocationAtomicRollback(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	shareRepo := repository.NewShareRepository(env.db)
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	shareSvc := NewShareService(shareRepo, repository.NewFileRepository(env.db), repository.NewFolderRepository(env.db), repository.NewUserRepository(env.db), env.blobs, hasher, tm)
+
+	hub := NewEventHub()
+	defer hub.Close()
+	env.files.SetEventHub(hub)
+
+	// Prepare file with share link and folder subtree with share links on root, subfolder, and nested file.
+	doc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "atomico.txt", "contenido atomico")
+	if err != nil {
+		t.Fatalf("CreateTextFile doc: %v", err)
+	}
+	fileShare, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{
+		TargetType: domain.ShareTargetFile,
+		TargetID:   doc.ID,
+	})
+	if err != nil {
+		t.Fatalf("Create fileShare: %v", err)
+	}
+
+	rootDir, err := env.files.CreateFolder(ctx, env.ownerID, "CarpetaAtomica", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder root: %v", err)
+	}
+	subDir, err := env.files.CreateFolder(ctx, env.ownerID, "SubAtomica", &rootDir.ID)
+	if err != nil {
+		t.Fatalf("CreateFolder sub: %v", err)
+	}
+	nestedFile, err := env.files.CreateTextFile(ctx, env.ownerID, &subDir.ID, "nested.txt", "contenido anidado")
+	if err != nil {
+		t.Fatalf("CreateTextFile nested: %v", err)
+	}
+	rootShare, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{TargetType: domain.ShareTargetFolder, TargetID: rootDir.ID})
+	if err != nil {
+		t.Fatalf("Create rootShare: %v", err)
+	}
+	subShare, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{TargetType: domain.ShareTargetFolder, TargetID: subDir.ID})
+	if err != nil {
+		t.Fatalf("Create subShare: %v", err)
+	}
+	nestedShare, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{TargetType: domain.ShareTargetFile, TargetID: nestedFile.ID})
+	if err != nil {
+		t.Fatalf("Create nestedShare: %v", err)
+	}
+
+	subCh := func(tok string) <-chan RealtimeEvent {
+		ch, unsub, err := hub.SubscribePublicShare(tok, env.ownerID, "127.0.0.1")
+		if err != nil {
+			t.Fatalf("SubscribePublicShare(%s): %v", tok, err)
+		}
+		t.Cleanup(unsub)
+		return ch
+	}
+	chFile := subCh(fileShare.Token)
+	chRoot := subCh(rootShare.Token)
+	chSub := subCh(subShare.Token)
+	chNested := subCh(nestedShare.Token)
+
+	// Force share_links DELETE to abort mid-transaction.
+	if _, err := env.db.Writer().ExecContext(
+		ctx,
+		`CREATE TRIGGER fail_share_delete
+		 BEFORE DELETE ON share_links
+		 BEGIN
+		   SELECT RAISE(ABORT, 'simulated share_links delete failure');
+		 END;`,
+	); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	// 1. DeleteFile must fail and roll back completely (file active, FTS intact, share intact, no SSE).
+	if err := env.files.DeleteFile(ctx, env.ownerID, doc.ID); err == nil {
+		t.Fatalf("expected DeleteFile to fail when share_links delete aborts")
+	}
+	if _, err := env.files.GetFile(ctx, env.ownerID, doc.ID); err != nil {
+		t.Fatalf("doc must remain active after atomic rollback: %v", err)
+	}
+	var ftsCount int
+	if err := env.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE entity_id = ?`, doc.ID).Scan(&ftsCount); err != nil || ftsCount != 1 {
+		t.Fatalf("doc FTS entry must remain intact after rollback: count=%d err=%v", ftsCount, err)
+	}
+	if _, err := shareRepo.GetByToken(ctx, fileShare.Token); err != nil {
+		t.Fatalf("fileShare must remain intact after rollback: %v", err)
+	}
+
+	// 2. DeleteFolder must fail and roll back completely (folders & nested file active, FTS & all shares intact).
+	if err := env.files.DeleteFolder(ctx, env.ownerID, rootDir.ID); err == nil {
+		t.Fatalf("expected DeleteFolder to fail when share_links delete aborts")
+	}
+	if _, err := env.files.GetFolder(ctx, env.ownerID, rootDir.ID); err != nil {
+		t.Fatalf("rootDir must remain active after atomic rollback: %v", err)
+	}
+	if _, err := env.files.GetFolder(ctx, env.ownerID, subDir.ID); err != nil {
+		t.Fatalf("subDir must remain active after atomic rollback: %v", err)
+	}
+	if _, err := env.files.GetFile(ctx, env.ownerID, nestedFile.ID); err != nil {
+		t.Fatalf("nestedFile must remain active after atomic rollback: %v", err)
+	}
+	if err := env.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE entity_id = ?`, nestedFile.ID).Scan(&ftsCount); err != nil || ftsCount != 1 {
+		t.Fatalf("nestedFile FTS entry must remain intact after rollback: count=%d err=%v", ftsCount, err)
+	}
+	for _, tok := range []string{rootShare.Token, subShare.Token, nestedShare.Token} {
+		if _, err := shareRepo.GetByToken(ctx, tok); err != nil {
+			t.Fatalf("share %s must remain intact after rollback: %v", tok, err)
+		}
+	}
+
+	// Ensure NO share.revoked SSE event leaked during rolled-back deletes.
+	for name, ch := range map[string]<-chan RealtimeEvent{
+		"file": chFile, "root": chRoot, "sub": chSub, "nested": chNested,
+	} {
+		select {
+		case ev := <-ch:
+			t.Fatalf("channel %s unexpectedly received event %+v after rollback", name, ev)
+		default:
+		}
+	}
+
+	// Drop the trigger -> both soft-deletes succeed atomically and publish share.revoked for all tokens.
+	if _, err := env.db.Writer().ExecContext(ctx, `DROP TRIGGER fail_share_delete`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	if err := env.files.DeleteFile(ctx, env.ownerID, doc.ID); err != nil {
+		t.Fatalf("DeleteFile after dropping trigger: %v", err)
+	}
+	if err := env.files.DeleteFolder(ctx, env.ownerID, rootDir.ID); err != nil {
+		t.Fatalf("DeleteFolder after dropping trigger: %v", err)
+	}
+
+	for name, tok := range map[string]string{
+		"file": fileShare.Token, "root": rootShare.Token, "sub": subShare.Token, "nested": nestedShare.Token,
+	} {
+		if _, err := shareRepo.GetByToken(ctx, tok); err == nil {
+			t.Fatalf("share %s (%s) should have been deleted atomically", name, tok)
+		}
+	}
+	for name, ch := range map[string]<-chan RealtimeEvent{
+		"file": chFile, "root": chRoot, "sub": chSub, "nested": chNested,
+	} {
+		select {
+		case ev := <-ch:
+			if ev.Type != "share.revoked" {
+				t.Fatalf("channel %s got event %q, want share.revoked", name, ev.Type)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("channel %s timed out waiting for share.revoked", name)
+		}
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -192,57 +191,43 @@ func (s *NoteService) ListTags(ctx context.Context, ownerID string) ([]repositor
 	return s.notes.ListTags(ctx, ownerID)
 }
 
-// Update modifies a note with atomic integer optimistic concurrency and conditional FTS5 re-indexing.
+// Update modifies a note atomically inside the Writer transaction with optional optimistic concurrency
+// and conditional FTS5 re-indexing computed against the live row.
 func (s *NoteService) Update(ctx context.Context, ownerID, noteID string, in UpdateNoteInput) (domain.Note, error) {
-	existing, err := s.Get(ctx, ownerID, noteID)
-	if err != nil {
-		return domain.Note{}, err
+	params := repository.NoteUpdateParams{
+		ID:                noteID,
+		OwnerID:           ownerID,
+		IsPinned:          in.IsPinned,
+		UpdatedAt:         s.nowFn().UTC(),
+		ExpectedVersion:   in.ExpectedVersion,
+		ExpectedUpdatedAt: in.ExpectedUpdatedAt,
 	}
-
-	reindexFTS := false
 
 	if in.Title != nil {
 		title, err := validateNoteTitle(*in.Title)
 		if err != nil {
 			return domain.Note{}, err
 		}
-		if title != existing.Title {
-			reindexFTS = true
-		}
-		existing.Title = title
-		existing.TitleNormalized = textnorm.Normalize(title)
+		params.Title = &title
 	}
 	if in.Content != nil {
 		if err := s.validateNoteContent(*in.Content); err != nil {
 			return domain.Note{}, err
 		}
-		if *in.Content != existing.Content {
-			reindexFTS = true
-		}
-		existing.Content = *in.Content
-		existing.Excerpt = makeExcerpt(*in.Content, noteExcerptRunes)
-	}
-	if in.IsPinned != nil {
-		existing.IsPinned = *in.IsPinned
+		content := *in.Content
+		excerpt := makeExcerpt(content, noteExcerptRunes)
+		params.Content = &content
+		params.Excerpt = &excerpt
 	}
 	if in.Tags != nil {
 		tags, err := normalizeTags(*in.Tags)
 		if err != nil {
 			return domain.Note{}, err
 		}
-		if !slices.Equal(tags, existing.Tags) {
-			reindexFTS = true
-		}
-		existing.Tags = tags
+		params.Tags = &tags
 	}
 
-	existing.UpdatedAt = s.nowFn().UTC()
-	updated, err := s.notes.UpdateWithIndex(ctx, repository.NoteUpdateParams{
-		Note:              existing,
-		ExpectedVersion:   in.ExpectedVersion,
-		ExpectedUpdatedAt: in.ExpectedUpdatedAt,
-		ReindexFTS:        reindexFTS,
-	})
+	updated, err := s.notes.UpdateWithIndex(ctx, params)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.Note{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Nota no encontrada.")

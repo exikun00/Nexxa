@@ -230,9 +230,17 @@ func replaceAllSessionsWithNewTx(ctx context.Context, tx *sql.Tx, userID string,
 }
 
 // RevokeByID revokes a single session owned by userID and immediately invalidates any grace window
-// pointing to it. Returns true if an active row was revoked.
+// pointing to it atomically inside a single Writer transaction. Returns true if an active row was revoked.
 func (r *SessionRepository) RevokeByID(ctx context.Context, userID, sessionID string) (bool, error) {
-	res, err := r.db.Writer().ExecContext(
+	tx, err := r.db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("begin revoke session tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE sessions SET is_revoked = 1, rotated_at = NULL WHERE id = ? AND user_id = ? AND is_revoked = 0`,
 		sessionID,
@@ -246,12 +254,18 @@ func (r *SessionRepository) RevokeByID(ctx context.Context, userID, sessionID st
 		return false, err
 	}
 	if rows > 0 {
-		_, _ = r.db.Writer().ExecContext(
+		if _, err := tx.ExecContext(
 			ctx,
 			`UPDATE sessions SET rotated_at = NULL WHERE user_id = ? AND replaced_by_session_id = ? AND rotated_at IS NOT NULL`,
 			userID,
 			sessionID,
-		)
+		); err != nil {
+			return false, fmt.Errorf("clear predecessor grace window for session %s: %w", sessionID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("commit revoke session tx: %w", err)
 	}
 	return rows > 0, nil
 }

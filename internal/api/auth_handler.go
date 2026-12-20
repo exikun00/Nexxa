@@ -374,7 +374,11 @@ func (h *authHandler) writeAuthTokenResponse(w http.ResponseWriter, r *http.Requ
 				SameSite: http.SameSiteLaxMode,
 			})
 		}
-	} else if res.RefreshToken != "" {
+	} else {
+		if res.RefreshToken == "" {
+			WriteError(w, domain.NewError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo emitir el refresh token de sesión."))
+			return
+		}
 		tok := res.RefreshToken
 		payload.RefreshToken = &tok
 	}

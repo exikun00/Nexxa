@@ -14,6 +14,7 @@ const (
 	ErrCodeTokenReuseDetected       = "TOKEN_REUSE_DETECTED"
 	ErrCodePasswordChangeRequired   = "PASSWORD_CHANGE_REQUIRED"
 	ErrCodeNotFound                 = "NOT_FOUND"
+	ErrCodeConflict                 = "CONFLICT"
 	ErrCodeNameConflict             = "NAME_CONFLICT"
 	ErrCodeConflictModified         = "CONFLICT_MODIFIED"
 	ErrCodeShareExpired             = "SHARE_EXPIRED"

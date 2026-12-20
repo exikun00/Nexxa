@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -26,12 +27,18 @@ type NoteListFilter struct {
 	Offset    int
 }
 
-// NoteUpdateParams configures an atomic optimistic-locked note update.
+// NoteUpdateParams configures an atomic partial note patch with optional optimistic locking.
 type NoteUpdateParams struct {
-	Note              domain.Note
+	ID                string
+	OwnerID           string
+	Title             *string
+	Content           *string
+	Excerpt           *string
+	IsPinned          *bool
+	Tags              *[]string
+	UpdatedAt         time.Time
 	ExpectedVersion   *int
 	ExpectedUpdatedAt *time.Time
-	ReindexFTS        bool
 }
 
 // TagCount represents a note tag and how many active notes use it.
@@ -235,8 +242,9 @@ func (r *NoteRepository) ListTags(ctx context.Context, ownerID string) ([]TagCou
 	return items, rows.Err()
 }
 
-// UpdateWithIndex updates a note atomically inside the Writer transaction using integer version
-// optimistic locking (WHERE id = ? AND version = ?), skipping FTS5 re-indexing when ReindexFTS is false.
+// UpdateWithIndex reads the fresh note row inside the Writer transaction, validates optional
+// optimistic concurrency tokens, merges only the provided fields onto the current row, computes
+// whether FTS5 re-indexing is required against that live row, and persists both atomically.
 func (r *NoteRepository) UpdateWithIndex(ctx context.Context, params NoteUpdateParams) (domain.Note, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
@@ -248,7 +256,7 @@ func (r *NoteRepository) UpdateWithIndex(ctx context.Context, params NoteUpdateP
 		ctx,
 		`SELECT id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at, deleted_at
 		 FROM notes WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
-		params.Note.ID, params.Note.OwnerID,
+		params.ID, params.OwnerID,
 	))
 	if err != nil {
 		return domain.Note{}, err
@@ -274,7 +282,46 @@ func (r *NoteRepository) UpdateWithIndex(ctx context.Context, params NoteUpdateP
 		return domain.Note{}, conflictErr()
 	}
 
-	n := params.Note
+	n := cur
+	reindexFTS := false
+
+	if params.Title != nil {
+		if *params.Title != cur.Title {
+			reindexFTS = true
+		}
+		n.Title = *params.Title
+		n.TitleNormalized = textnorm.Normalize(*params.Title)
+	}
+	if params.Content != nil {
+		if *params.Content != cur.Content {
+			reindexFTS = true
+		}
+		n.Content = *params.Content
+		if params.Excerpt != nil {
+			n.Excerpt = *params.Excerpt
+		}
+	} else if params.Excerpt != nil {
+		n.Excerpt = *params.Excerpt
+	}
+	if params.IsPinned != nil {
+		n.IsPinned = *params.IsPinned
+	}
+	if params.Tags != nil {
+		tags := *params.Tags
+		if tags == nil {
+			tags = []string{}
+		}
+		if !slices.Equal(tags, cur.Tags) {
+			reindexFTS = true
+		}
+		n.Tags = tags
+	}
+	updatedAt := params.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	n.UpdatedAt = updatedAt
+
 	pinned := 0
 	if n.IsPinned {
 		pinned = 1
@@ -305,16 +352,26 @@ func (r *NoteRepository) UpdateWithIndex(ctx context.Context, params NoteUpdateP
 		return domain.Note{}, conflictErr()
 	}
 
-	if params.ReindexFTS {
+	if reindexFTS {
 		if err := UpsertSearchIndexTx(ctx, tx, n.ID, "note", n.Title, n.Content, strings.Join(n.Tags, " ")); err != nil {
 			return domain.Note{}, err
 		}
 	}
 
+	updated, err := scanNoteFrom(tx.QueryRowContext(
+		ctx,
+		`SELECT id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at, deleted_at
+		 FROM notes WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+		n.ID, n.OwnerID,
+	))
+	if err != nil {
+		return domain.Note{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return domain.Note{}, err
 	}
-	return r.GetByID(ctx, n.OwnerID, n.ID)
+	return updated, nil
 }
 
 // BackfillEmptyExcerpts computes and persists excerpts for any existing notes missing one.

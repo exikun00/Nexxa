@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/exikun00/Nexxa/internal/database"
 	"github.com/exikun00/Nexxa/internal/domain"
 	"github.com/exikun00/Nexxa/internal/storage"
+	"github.com/exikun00/Nexxa/internal/textnorm"
 )
 
 // FileListFilter configures filtering, sorting, and pagination for listing files.
@@ -216,28 +218,101 @@ func (r *FileRepository) List(ctx context.Context, ownerID string, filter FileLi
 	return items, total, rows.Err()
 }
 
-// UpdateMetadataWithIndex updates file name, folder_id, mime_type, is_plain_text, increments version,
-// validates that any non-nil destination folder_id is active inside the same Writer transaction,
-// and refreshes the FTS5 entry (replacing body if replaceBody is non-nil).
-func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, f domain.File, replaceBody *string) (domain.File, error) {
+// FileMetadataUpdateParams configures an atomic partial file rename/move inside a Writer transaction.
+type FileMetadataUpdateParams struct {
+	ID         string
+	OwnerID    string
+	Name       *string
+	FolderID   *string
+	MoveToRoot bool
+	UpdatedAt  time.Time
+	// ReclassifyOnExtChange is called inside the Writer transaction when Name changes the file extension.
+	// It receives the live file row (with current BlobID and SizeBytes) and the new validated name,
+	// returning the recomputed MIME type, plain-text flag, and FTS5 index body.
+	ReclassifyOnExtChange func(cur domain.File, newName string) (mimeType string, isPlainText bool, indexBody string, err error)
+}
+
+// FileMetadataUpdateResult returns the updated file along with pre-update state for event/thumbnail decisions.
+type FileMetadataUpdateResult struct {
+	Previous   domain.File
+	Updated    domain.File
+	ExtChanged bool
+}
+
+// UpdateMetadataWithIndex reads the live file row inside the Writer transaction, merges only the
+// fields explicitly provided in params, validates any non-nil destination folder_id is active,
+// recalculates MIME/plain-text/FTS5 when the extension changes, and persists atomically.
+func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, params FileMetadataUpdateParams) (FileMetadataUpdateResult, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
-		return domain.File{}, fmt.Errorf("begin update file meta tx: %w", err)
+		return FileMetadataUpdateResult{}, fmt.Errorf("begin update file meta tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if f.FolderID != nil {
-		active, err := isFolderActiveTx(ctx, tx, f.OwnerID, *f.FolderID)
-		if err != nil {
-			return domain.File{}, fmt.Errorf("check destination folder active: %w", err)
-		}
-		if !active {
-			return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
-		}
+	curRow := tx.QueryRowContext(
+		ctx,
+		`SELECT f.id, f.owner_id, f.folder_id, f.name, f.name_normalized, f.blob_id, f.mime_type, f.size_bytes, f.sha256,
+		        f.is_plain_text, f.version, f.created_at, f.updated_at, f.deleted_at, f.trashed_by_folder_id,
+		        CASE WHEN ft.file_id IS NOT NULL THEN 1 ELSE 0 END,
+		        COALESCE(ft.version, 0)
+		 FROM files f
+		 LEFT JOIN file_thumbnails ft ON ft.file_id = f.id AND ft.status = 'ready'
+		 WHERE f.id = ? AND f.owner_id = ? AND f.deleted_at IS NULL`,
+		params.ID, params.OwnerID,
+	)
+	cur, err := scanFileWithThumb(curRow)
+	if err != nil {
+		return FileMetadataUpdateResult{}, err
 	}
 
+	next := cur
+	var (
+		extChanged  bool
+		replaceBody *string
+	)
+	if params.Name != nil {
+		oldExt := strings.ToLower(filepath.Ext(cur.Name))
+		newExt := strings.ToLower(filepath.Ext(*params.Name))
+		if oldExt != newExt {
+			extChanged = true
+		}
+		next.Name = *params.Name
+		next.NameNormalized = textnorm.Normalize(*params.Name)
+	}
+
+	if extChanged && params.ReclassifyOnExtChange != nil {
+		mimeType, isPlain, body, err := params.ReclassifyOnExtChange(cur, next.Name)
+		if err != nil {
+			return FileMetadataUpdateResult{}, err
+		}
+		next.MimeType = mimeType
+		next.IsPlainText = isPlain
+		next.IsPreviewable = storage.IsPreviewableMIME(mimeType)
+		replaceBody = &body
+	}
+
+	if params.MoveToRoot {
+		next.FolderID = nil
+	} else if params.FolderID != nil {
+		targetID := *params.FolderID
+		active, err := isFolderActiveTx(ctx, tx, params.OwnerID, targetID)
+		if err != nil {
+			return FileMetadataUpdateResult{}, fmt.Errorf("check destination folder active: %w", err)
+		}
+		if !active {
+			return FileMetadataUpdateResult{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
+		}
+		next.FolderID = &targetID
+	}
+
+	updatedAt := params.UpdatedAt
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	next.UpdatedAt = updatedAt
+
 	plain := 0
-	if f.IsPlainText {
+	if next.IsPlainText {
 		plain = 1
 	}
 
@@ -247,36 +322,36 @@ func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, f domain.F
 		 SET name = ?, name_normalized = ?, folder_id = ?, mime_type = ?, is_plain_text = ?,
 		     version = version + 1, updated_at = ?
 		 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
-		f.Name, f.NameNormalized, nullableString(f.FolderID), f.MimeType, plain,
-		domain.FormatTime(f.UpdatedAt),
-		f.ID, f.OwnerID,
+		next.Name, next.NameNormalized, nullableString(next.FolderID), next.MimeType, plain,
+		domain.FormatTime(next.UpdatedAt),
+		next.ID, next.OwnerID,
 	)
 	if err != nil {
 		if isUniqueConstraintErr(err) {
-			return domain.File{}, domain.NewError(http.StatusConflict, domain.ErrCodeNameConflict, "Ya existe un archivo con ese nombre en la carpeta destino.")
+			return FileMetadataUpdateResult{}, domain.NewError(http.StatusConflict, domain.ErrCodeNameConflict, "Ya existe un archivo con ese nombre en la carpeta destino.")
 		}
-		return domain.File{}, fmt.Errorf("update file metadata: %w", err)
+		return FileMetadataUpdateResult{}, fmt.Errorf("update file metadata: %w", err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return domain.File{}, err
+		return FileMetadataUpdateResult{}, err
 	}
 	if rows == 0 {
-		return domain.File{}, sql.ErrNoRows
+		return FileMetadataUpdateResult{}, sql.ErrNoRows
 	}
 
-	var indexBody string
 	if replaceBody != nil {
-		indexBody = *replaceBody
-	} else {
-		existingBody, err := GetSearchBodyTx(ctx, tx, f.ID)
-		if err != nil {
-			return domain.File{}, err
+		if err := UpsertSearchIndexTx(ctx, tx, next.ID, "file", next.Name, *replaceBody, ""); err != nil {
+			return FileMetadataUpdateResult{}, err
 		}
-		indexBody = existingBody
-	}
-	if err := UpsertSearchIndexTx(ctx, tx, f.ID, "file", f.Name, indexBody, ""); err != nil {
-		return domain.File{}, err
+	} else if next.Name != cur.Name {
+		existingBody, err := GetSearchBodyTx(ctx, tx, next.ID)
+		if err != nil {
+			return FileMetadataUpdateResult{}, err
+		}
+		if err := UpsertSearchIndexTx(ctx, tx, next.ID, "file", next.Name, existingBody, ""); err != nil {
+			return FileMetadataUpdateResult{}, err
+		}
 	}
 
 	row := tx.QueryRowContext(
@@ -288,17 +363,21 @@ func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, f domain.F
 		 FROM files f
 		 LEFT JOIN file_thumbnails ft ON ft.file_id = f.id AND ft.status = 'ready'
 		 WHERE f.id = ? AND f.owner_id = ? AND f.deleted_at IS NULL`,
-		f.ID, f.OwnerID,
+		next.ID, next.OwnerID,
 	)
 	updated, err := scanFileWithThumb(row)
 	if err != nil {
-		return domain.File{}, err
+		return FileMetadataUpdateResult{}, err
 	}
 
 	if err := tx.Commit(); err != nil {
-		return domain.File{}, err
+		return FileMetadataUpdateResult{}, err
 	}
-	return updated, nil
+	return FileMetadataUpdateResult{
+		Previous:   cur,
+		Updated:    updated,
+		ExtChanged: extChanged,
+	}, nil
 }
 
 // UpdateContentWithIndex atomically swaps a plain-text file's blob metadata, increments version,
@@ -404,11 +483,12 @@ func (r *FileRepository) UpdateContentWithIndex(
 	return updated, curBlobID, nil
 }
 
-// SoftDelete moves a single file into the Trash and removes it from FTS5.
-func (r *FileRepository) SoftDelete(ctx context.Context, ownerID, fileID string, deletedAt time.Time) error {
+// SoftDelete moves a single file into the Trash, removes it from FTS5, and permanently deletes
+// any associated share_links inside the same Writer transaction, returning the revoked tokens.
+func (r *FileRepository) SoftDelete(ctx context.Context, ownerID, fileID string, deletedAt time.Time) ([]string, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin soft delete file tx: %w", err)
+		return nil, fmt.Errorf("begin soft delete file tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -419,21 +499,56 @@ func (r *FileRepository) SoftDelete(ctx context.Context, ownerID, fileID string,
 		ts, ts, fileID, ownerID,
 	)
 	if err != nil {
-		return fmt.Errorf("soft delete file: %w", err)
+		return nil, fmt.Errorf("soft delete file: %w", err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if rows == 0 {
-		return sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
 
 	if err := DeleteSearchIndexTx(ctx, tx, fileID); err != nil {
-		return err
+		return nil, err
 	}
 
-	return tx.Commit()
+	srows, err := tx.QueryContext(
+		ctx,
+		`SELECT token FROM share_links WHERE owner_id = ? AND target_type = 'file' AND target_id = ?`,
+		ownerID, fileID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query share links for soft-deleted file: %w", err)
+	}
+	var revokedTokens []string
+	for srows.Next() {
+		var tok string
+		if err := srows.Scan(&tok); err != nil {
+			srows.Close()
+			return nil, err
+		}
+		revokedTokens = append(revokedTokens, tok)
+	}
+	if err := srows.Close(); err != nil {
+		return nil, err
+	}
+	if err := srows.Err(); err != nil {
+		return nil, err
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`DELETE FROM share_links WHERE owner_id = ? AND target_type = 'file' AND target_id = ?`,
+		ownerID, fileID,
+	); err != nil {
+		return nil, fmt.Errorf("delete share links for soft-deleted file: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return revokedTokens, nil
 }
 
 // FindExistingBlobBySHA256 returns an existing blob_id referencing identical SHA-256 content

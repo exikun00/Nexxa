@@ -486,11 +486,12 @@ func (r *FolderRepository) ListSubtreeActive(ctx context.Context, ownerID, rootF
 }
 
 // SoftDeleteSubtree marks rootFolderID and all currently active descendant folders & files as trashed,
-// and removes all affected files from search_index within a single transaction.
-func (r *FolderRepository) SoftDeleteSubtree(ctx context.Context, ownerID, rootFolderID string, deletedAt time.Time) error {
+// removes all affected files from search_index, and permanently deletes all share_links targeting any
+// folder or file in that subtree within a single Writer transaction, returning the revoked tokens.
+func (r *FolderRepository) SoftDeleteSubtree(ctx context.Context, ownerID, rootFolderID string, deletedAt time.Time) ([]string, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("begin soft delete folder tx: %w", err)
+		return nil, fmt.Errorf("begin soft delete folder tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
@@ -509,23 +510,25 @@ func (r *FolderRepository) SoftDeleteSubtree(ctx context.Context, ownerID, rootF
 		rootFolderID, ownerID, ownerID,
 	)
 	if err != nil {
-		return fmt.Errorf("collect subtree folder ids: %w", err)
+		return nil, fmt.Errorf("collect subtree folder ids: %w", err)
 	}
 	var folderIDs []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return err
+			return nil, err
 		}
 		folderIDs = append(folderIDs, id)
 	}
-	rows.Close()
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if len(folderIDs) == 0 {
-		return sql.ErrNoRows
+		return nil, sql.ErrNoRows
 	}
 
 	ts := domain.FormatTime(deletedAt)
@@ -536,7 +539,7 @@ func (r *FolderRepository) SoftDeleteSubtree(ctx context.Context, ownerID, rootF
 		`UPDATE folders SET deleted_at = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
 		ts, ts, rootFolderID, ownerID,
 	); err != nil {
-		return fmt.Errorf("soft delete root folder: %w", err)
+		return nil, fmt.Errorf("soft delete root folder: %w", err)
 	}
 
 	// Mark descendant folders with trashed_by_folder_id = rootFolderID.
@@ -550,7 +553,7 @@ func (r *FolderRepository) SoftDeleteSubtree(ctx context.Context, ownerID, rootF
 			 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
 			ts, rootFolderID, ts, fid, ownerID,
 		); err != nil {
-			return fmt.Errorf("soft delete descendant folder %s: %w", fid, err)
+			return nil, fmt.Errorf("soft delete descendant folder %s: %w", fid, err)
 		}
 	}
 
@@ -563,19 +566,21 @@ func (r *FolderRepository) SoftDeleteSubtree(ctx context.Context, ownerID, rootF
 			fid, ownerID,
 		)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for frows.Next() {
 			var id string
 			if err := frows.Scan(&id); err != nil {
 				frows.Close()
-				return err
+				return nil, err
 			}
 			fileIDs = append(fileIDs, id)
 		}
-		frows.Close()
+		if err := frows.Close(); err != nil {
+			return nil, err
+		}
 		if err := frows.Err(); err != nil {
-			return err
+			return nil, err
 		}
 
 		if _, err := tx.ExecContext(
@@ -584,15 +589,70 @@ func (r *FolderRepository) SoftDeleteSubtree(ctx context.Context, ownerID, rootF
 			 WHERE folder_id = ? AND owner_id = ? AND deleted_at IS NULL`,
 			ts, rootFolderID, ts, fid, ownerID,
 		); err != nil {
-			return fmt.Errorf("soft delete files in folder %s: %w", fid, err)
+			return nil, fmt.Errorf("soft delete files in folder %s: %w", fid, err)
 		}
 	}
 
 	if err := DeleteSearchIndexTx(ctx, tx, fileIDs...); err != nil {
-		return err
+		return nil, err
 	}
 
-	return tx.Commit()
+	// Select and delete all share links targeting any folder or file in the subtree atomically.
+	srows, err := tx.QueryContext(
+		ctx,
+		`WITH RECURSIVE sub(id, depth) AS (
+			SELECT id, 0 FROM folders WHERE id = ? AND owner_id = ?
+			UNION ALL
+			SELECT f.id, s.depth + 1
+			FROM folders f
+			JOIN sub s ON f.parent_id = s.id
+			WHERE f.owner_id = ? AND s.depth < 128
+		)
+		SELECT id, token FROM share_links
+		WHERE owner_id = ?
+		  AND (
+			(target_type = 'folder' AND target_id IN (SELECT id FROM sub))
+			OR (target_type = 'file' AND target_id IN (
+				SELECT id FROM files
+				WHERE owner_id = ?
+				  AND (folder_id IN (SELECT id FROM sub) OR trashed_by_folder_id = ?)
+			))
+		  )`,
+		rootFolderID, ownerID, ownerID, ownerID, ownerID, rootFolderID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query shares for soft-deleted folder subtree: %w", err)
+	}
+	var (
+		shareIDs      []string
+		revokedTokens []string
+	)
+	for srows.Next() {
+		var sid, tok string
+		if err := srows.Scan(&sid, &tok); err != nil {
+			srows.Close()
+			return nil, err
+		}
+		shareIDs = append(shareIDs, sid)
+		revokedTokens = append(revokedTokens, tok)
+	}
+	if err := srows.Close(); err != nil {
+		return nil, err
+	}
+	if err := srows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, sid := range shareIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM share_links WHERE id = ? AND owner_id = ?`, sid, ownerID); err != nil {
+			return nil, fmt.Errorf("delete share link %s for soft-deleted folder subtree: %w", sid, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return revokedTokens, nil
 }
 
 func scanFolder(row *sql.Row) (domain.Folder, error) {

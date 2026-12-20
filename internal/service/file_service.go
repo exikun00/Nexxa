@@ -480,23 +480,16 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 }
 
 // DeleteFolder soft-deletes a folder and all active descendants into the Trash,
-// revoking any active public share links in that subtree and notifying SSE listeners.
+// revoking any active public share links in that subtree atomically within the same Writer tx
+// and notifying SSE listeners after commit.
 func (s *FileService) DeleteFolder(ctx context.Context, ownerID, folderID string) error {
 	now := s.nowFn().UTC()
-	err := s.folders.SoftDeleteSubtree(ctx, ownerID, folderID, now)
+	revokedTokens, err := s.folders.SoftDeleteSubtree(ctx, ownerID, folderID, now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta no encontrada.")
 	}
 	if err != nil {
 		return err
-	}
-
-	var revokedTokens []string
-	if s.shares != nil {
-		revokedTokens, err = s.shares.RevokeByFolderSubtree(ctx, ownerID, folderID)
-		if err != nil {
-			return err
-		}
 	}
 
 	if s.hub != nil {
@@ -731,85 +724,59 @@ func (s *FileService) ListFiles(ctx context.Context, ownerID string, filter repo
 	return s.files.List(ctx, ownerID, filter)
 }
 
-// UpdateFile renames and/or moves a file between folders.
+// UpdateFile renames and/or moves a file atomically inside a Writer transaction.
 // When the filename extension changes, recalculates mime_type, is_plain_text, is_previewable,
 // updates the FTS5 index, and schedules thumbnail regeneration.
 func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in UpdateFileInput) (domain.File, error) {
-	existing, err := s.files.GetByID(ctx, ownerID, fileID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Archivo no encontrado.")
-		}
-		return domain.File{}, err
-	}
-
-	var (
-		extChanged      bool
-		categoryChanged bool
-		hadThumbnail    = existing.HasThumbnail
-		oldCategory     = classifyStorageCategory(existing.Name, existing.MimeType, existing.IsPlainText)
-		replaceBody     *string
-	)
+	var cleanName *string
 	if in.Name != nil {
 		clean, err := storage.ValidateItemName(*in.Name)
 		if err != nil {
 			return domain.File{}, err
 		}
-		oldExt := strings.ToLower(filepath.Ext(existing.Name))
-		newExt := strings.ToLower(filepath.Ext(clean))
-		if oldExt != newExt {
-			extChanged = true
-		}
-		existing.Name = clean
-		existing.NameNormalized = textnorm.Normalize(clean)
+		cleanName = &clean
 	}
 
-	if extChanged {
-		bf, oerr := s.blobs.Open(existing.BlobID)
-		if oerr != nil {
-			return domain.File{}, oerr
-		}
-		sample := make([]byte, 8*1024)
-		sampleLen, readErr := io.ReadFull(bf, sample)
-		closeErr := bf.Close()
-		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-			return domain.File{}, readErr
-		}
-		if closeErr != nil {
-			return domain.File{}, closeErr
-		}
-		sample = sample[:sampleLen]
-		isComplete := existing.SizeBytes <= int64(sampleLen)
-		mimeType, isPlain := storage.DetectMIMEAndPlainText(existing.Name, sample, isComplete)
-
-		body := ""
-		if isPlain && existing.SizeBytes <= s.maxTextEditBytes {
-			fullData, rerr := s.blobs.ReadAll(existing.BlobID, s.maxTextEditBytes)
-			if rerr != nil {
-				return domain.File{}, rerr
+	res, err := s.files.UpdateMetadataWithIndex(ctx, repository.FileMetadataUpdateParams{
+		ID:         fileID,
+		OwnerID:    ownerID,
+		Name:       cleanName,
+		FolderID:   in.FolderID,
+		MoveToRoot: in.MoveToRoot,
+		UpdatedAt:  s.nowFn().UTC(),
+		ReclassifyOnExtChange: func(cur domain.File, newName string) (string, bool, string, error) {
+			bf, oerr := s.blobs.Open(cur.BlobID)
+			if oerr != nil {
+				return "", false, "", oerr
 			}
-			if verr := storage.ValidatePlainTextPayload(existing.Name, fullData); verr != nil {
-				isPlain = false
-			} else {
-				body = string(fullData)
+			sample := make([]byte, 8*1024)
+			sampleLen, readErr := io.ReadFull(bf, sample)
+			closeErr := bf.Close()
+			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return "", false, "", readErr
 			}
-		}
-		existing.MimeType = mimeType
-		existing.IsPlainText = isPlain
-		existing.IsPreviewable = storage.IsPreviewableMIME(mimeType)
-		replaceBody = &body
-		categoryChanged = classifyStorageCategory(existing.Name, existing.MimeType, existing.IsPlainText) != oldCategory
-	}
+			if closeErr != nil {
+				return "", false, "", closeErr
+			}
+			sample = sample[:sampleLen]
+			isComplete := cur.SizeBytes <= int64(sampleLen)
+			mimeType, isPlain := storage.DetectMIMEAndPlainText(newName, sample, isComplete)
 
-	if in.MoveToRoot {
-		existing.FolderID = nil
-	} else if in.FolderID != nil {
-		targetID := *in.FolderID
-		existing.FolderID = &targetID
-	}
-
-	existing.UpdatedAt = s.nowFn().UTC()
-	updated, err := s.files.UpdateMetadataWithIndex(ctx, existing, replaceBody)
+			body := ""
+			if isPlain && cur.SizeBytes <= s.maxTextEditBytes {
+				fullData, rerr := s.blobs.ReadAll(cur.BlobID, s.maxTextEditBytes)
+				if rerr != nil {
+					return "", false, "", rerr
+				}
+				if verr := storage.ValidatePlainTextPayload(newName, fullData); verr != nil {
+					isPlain = false
+				} else {
+					body = string(fullData)
+				}
+			}
+			return mimeType, isPlain, body, nil
+		},
+	})
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Archivo no encontrado.")
@@ -817,7 +784,8 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 		return domain.File{}, err
 	}
 
-	if extChanged {
+	updated := res.Updated
+	if res.ExtChanged {
 		s.enqueueThumbnail(updated)
 	}
 	if s.hub != nil {
@@ -828,7 +796,9 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 			"item":              updated,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
 		})
-		if extChanged && (categoryChanged || hadThumbnail) {
+		oldCategory := classifyStorageCategory(res.Previous.Name, res.Previous.MimeType, res.Previous.IsPlainText)
+		newCategory := classifyStorageCategory(updated.Name, updated.MimeType, updated.IsPlainText)
+		if res.ExtChanged && (newCategory != oldCategory || res.Previous.HasThumbnail) {
 			s.hub.PublishUser(ownerID, "storage.updated", map[string]any{})
 		}
 	}
@@ -1217,23 +1187,16 @@ func (s *FileService) listZipEntriesForFile(f domain.File) (ZipEntriesResult, er
 }
 
 // DeleteFile soft-deletes a file into the Trash, removes it from FTS5,
-// revokes any active public share links for that file, and notifies SSE listeners.
+// revokes any active public share links for that file atomically within the same Writer tx,
+// and notifies SSE listeners after commit.
 func (s *FileService) DeleteFile(ctx context.Context, ownerID, fileID string) error {
 	now := s.nowFn().UTC()
-	err := s.files.SoftDelete(ctx, ownerID, fileID, now)
+	revokedTokens, err := s.files.SoftDelete(ctx, ownerID, fileID, now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Archivo no encontrado.")
 	}
 	if err != nil {
 		return err
-	}
-
-	var revokedTokens []string
-	if s.shares != nil {
-		revokedTokens, err = s.shares.RevokeByTarget(ctx, ownerID, domain.ShareTargetFile, fileID, now)
-		if err != nil {
-			return err
-		}
 	}
 
 	if s.hub != nil {

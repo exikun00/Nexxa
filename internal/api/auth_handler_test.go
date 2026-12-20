@@ -503,3 +503,90 @@ func TestMultiTabConcurrentCookieRefreshPreservesCookieAndHonorsImmediateLogout(
 		}
 	}
 }
+
+func TestMobileConcurrentRefreshReturns409AndKeepsFamilyHealthy(t *testing.T) {
+	router, tempPass := setupAuthTestRouter(t, 30)
+
+	loginRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "admin",
+		"password":    tempPass,
+		"client_type": "mobile",
+		"device_name": "Pixel 9 Pro",
+	}, "")
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("mobile login status = %d, body = %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp authTokenResponse
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginResp); err != nil || loginResp.RefreshToken == nil || *loginResp.RefreshToken == "" {
+		t.Fatalf("expected non-empty mobile refresh_token, body=%s", loginRec.Body.String())
+	}
+
+	// Simulate two concurrent mobile refresh requests presenting the same refresh_token.
+	start := make(chan struct{})
+	recs := make([]*httptest.ResponseRecorder, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			recs[idx] = doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", map[string]any{
+				"refresh_token": *loginResp.RefreshToken,
+			}, "")
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var (
+		okResp      *authTokenResponse
+		conflictCnt int
+	)
+	for i, rec := range recs {
+		if len(rec.Result().Cookies()) != 0 {
+			t.Fatalf("mobile refresh[%d] must not set cookies, got: %+v", i, rec.Result().Cookies())
+		}
+		switch rec.Code {
+		case http.StatusOK:
+			var resp authTokenResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal ok refresh[%d]: %v", i, err)
+			}
+			if resp.AccessToken == "" || resp.RefreshToken == nil || *resp.RefreshToken == "" || *resp.RefreshToken == *loginResp.RefreshToken {
+				t.Fatalf("mobile ok refresh[%d] missing rotated refresh_token: %s", i, rec.Body.String())
+			}
+			okResp = &resp
+		case http.StatusConflict:
+			var env ErrorEnvelope
+			if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+				t.Fatalf("unmarshal conflict refresh[%d]: %v", i, err)
+			}
+			if env.Error.Code != domain.ErrCodeConflict {
+				t.Fatalf("conflict refresh[%d] error code = %q, want %q", i, env.Error.Code, domain.ErrCodeConflict)
+			}
+			conflictCnt++
+		default:
+			t.Fatalf("unexpected status on concurrent mobile refresh[%d]: %d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+
+	if okResp == nil || conflictCnt != 1 {
+		t.Fatalf("expected 1 OK and 1 409 CONFLICT, got ok=%v conflictCnt=%d", okResp != nil, conflictCnt)
+	}
+
+	// Verify the winning mobile token still works on /auth/me and can refresh cleanly again.
+	meRec := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, okResp.AccessToken)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("/auth/me with winning mobile access_token status = %d, want 200 (body=%s)", meRec.Code, meRec.Body.String())
+	}
+	nextRef := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", map[string]any{
+		"refresh_token": *okResp.RefreshToken,
+	}, "")
+	if nextRef.Code != http.StatusOK {
+		t.Fatalf("subsequent mobile refresh with winning token status = %d, want 200 (body=%s)", nextRef.Code, nextRef.Body.String())
+	}
+	var nextResp authTokenResponse
+	if err := json.Unmarshal(nextRef.Body.Bytes(), &nextResp); err != nil || nextResp.RefreshToken == nil || *nextResp.RefreshToken == "" {
+		t.Fatalf("expected rotated refresh_token on subsequent mobile refresh, body=%s", nextRef.Body.String())
+	}
+}

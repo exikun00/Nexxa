@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -143,6 +145,87 @@ func TestNoteExcerptStripsMarkdownSyntax(t *testing.T) {
 	for _, expected := range []string{"Título Principal", "Hola mundo", "cursiva", "tachado", "código", "enlace", "etiqueta", "Tarea lista", "Una cita importante"} {
 		if !strings.Contains(excerpt, expected) {
 			t.Errorf("excerpt missing expected plain text %q: %q", expected, excerpt)
+		}
+	}
+}
+
+func TestConcurrentNotePartialPatchPreservesBothFieldsAndFTS(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	noteSvc := NewNoteService(repository.NewNoteRepository(env.db))
+
+	const rounds = 25
+	for round := 0; round < rounds; round++ {
+		note, err := noteSvc.Create(ctx, env.ownerID, CreateNoteInput{
+			Title:    fmt.Sprintf("Nota concurrente %d", round),
+			Content:  "Contenido inicial borrador",
+			IsPinned: false,
+			Tags:     []string{"inicial"},
+		})
+		if err != nil {
+			t.Fatalf("round %d Create: %v", round, err)
+		}
+
+		wantContent := fmt.Sprintf("Contenido actualizado ronda %d tokenUnicoNota%d", round, round)
+		wantPinned := true
+
+		start := make(chan struct{})
+		var (
+			wg         sync.WaitGroup
+			errPin     error
+			errContent error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errPin = noteSvc.Update(ctx, env.ownerID, note.ID, UpdateNoteInput{
+				IsPinned: &wantPinned,
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errContent = noteSvc.Update(ctx, env.ownerID, note.ID, UpdateNoteInput{
+				Content: &wantContent,
+			})
+		}()
+
+		close(start)
+		wg.Wait()
+
+		if errPin != nil || errContent != nil {
+			t.Fatalf("round %d expected both partial PATCHes to succeed, got errPin=%v errContent=%v", round, errPin, errContent)
+		}
+
+		finalNote, err := noteSvc.Get(ctx, env.ownerID, note.ID)
+		if err != nil {
+			t.Fatalf("round %d Get: %v", round, err)
+		}
+		if !finalNote.IsPinned {
+			t.Fatalf("round %d lost is_pinned update: finalNote=%+v", round, finalNote)
+		}
+		if finalNote.Content != wantContent {
+			t.Fatalf("round %d lost content update: got %q, want %q", round, finalNote.Content, wantContent)
+		}
+		if !strings.Contains(finalNote.Excerpt, fmt.Sprintf("tokenUnicoNota%d", round)) {
+			t.Fatalf("round %d excerpt out of sync with content: %q", round, finalNote.Excerpt)
+		}
+		if finalNote.Version != 3 {
+			t.Fatalf("round %d version = %d, want 3", round, finalNote.Version)
+		}
+
+		// Verify FTS5 search_index stayed synchronized with the updated content.
+		var ftsBody string
+		if err := env.db.Reader().QueryRowContext(
+			ctx,
+			`SELECT s.body FROM search_index_map m JOIN search_index s ON s.rowid = m.fts_rowid WHERE m.entity_id = ?`,
+			note.ID,
+		).Scan(&ftsBody); err != nil {
+			t.Fatalf("round %d query search_index body: %v", round, err)
+		}
+		if ftsBody != wantContent {
+			t.Fatalf("round %d FTS5 body desynced: got %q, want %q", round, ftsBody, wantContent)
 		}
 	}
 }

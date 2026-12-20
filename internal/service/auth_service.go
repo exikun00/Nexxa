@@ -349,7 +349,9 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken, ipAddress st
 	}
 
 	if now.After(sess.ExpiresAt) {
-		_, _ = s.sessions.RevokeByID(ctx, sess.UserID, sess.ID)
+		if _, rerr := s.sessions.RevokeByID(ctx, sess.UserID, sess.ID); rerr != nil {
+			return AuthResult{}, rerr
+		}
 		return AuthResult{}, domain.NewError(
 			http.StatusUnauthorized,
 			domain.ErrCodeUnauthorized,
@@ -427,6 +429,14 @@ func (s *AuthService) handleRevokedRefresh(ctx context.Context, sess domain.Sess
 			successor.FamilyID == sess.FamilyID &&
 			!successor.IsRevoked &&
 			successor.ExpiresAt.After(now) {
+			if sess.ClientType != domain.ClientTypeWeb {
+				return AuthResult{}, domain.NewError(
+					http.StatusConflict,
+					domain.ErrCodeConflict,
+					"La sesión ya está siendo rotada de forma concurrente; reintenta usando el refresh token más reciente.",
+				)
+			}
+
 			user, userErr := s.users.GetByID(ctx, sess.UserID)
 			if userErr != nil {
 				if errors.Is(userErr, sql.ErrNoRows) {
@@ -455,7 +465,9 @@ func (s *AuthService) handleRevokedRefresh(ctx context.Context, sess domain.Sess
 }
 
 func (s *AuthService) revokeFamilyForReuse(ctx context.Context, sess domain.Session) (AuthResult, error) {
-	_ = s.sessions.RevokeFamily(ctx, sess.FamilyID)
+	if err := s.sessions.RevokeFamily(ctx, sess.FamilyID); err != nil {
+		return AuthResult{}, err
+	}
 	s.hub.NotifyFamilyRevoked(sess.UserID, sess.FamilyID, "token_reuse_detected")
 	return AuthResult{}, domain.NewError(
 		http.StatusUnauthorized,
@@ -466,14 +478,18 @@ func (s *AuthService) revokeFamilyForReuse(ctx context.Context, sess domain.Sess
 
 // Logout revokes the current session (and its browser family, including any recently rotated successor).
 func (s *AuthService) Logout(ctx context.Context, userID, sessionID string) error {
-	if sess, err := s.sessions.GetByID(ctx, sessionID); err == nil && sess.UserID == userID && sess.FamilyID != "" {
+	sess, err := s.sessions.GetByID(ctx, sessionID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if err == nil && sess.UserID == userID && sess.FamilyID != "" {
 		if err := s.sessions.RevokeFamily(ctx, sess.FamilyID); err != nil {
 			return err
 		}
 		s.hub.NotifyFamilyRevoked(userID, sess.FamilyID, "logout")
 		return nil
 	}
-	_, err := s.sessions.RevokeByID(ctx, userID, sessionID)
+	_, err = s.sessions.RevokeByID(ctx, userID, sessionID)
 	if err == nil {
 		s.hub.NotifySessionRevoked(sessionID, "logout")
 	}
@@ -787,7 +803,10 @@ func (s *AuthService) ListSessions(ctx context.Context, userID, currentSessionID
 
 // RevokeSession revokes a specific active session owned by userID.
 func (s *AuthService) RevokeSession(ctx context.Context, userID, sessionID string) error {
-	familyID, _ := s.GetSessionFamilyID(ctx, userID, sessionID)
+	familyID, err := s.GetSessionFamilyID(ctx, userID, sessionID)
+	if err != nil {
+		return err
+	}
 	revoked, err := s.sessions.RevokeByID(ctx, userID, sessionID)
 	if err != nil {
 		return err

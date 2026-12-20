@@ -664,3 +664,215 @@ func TestUpdateCredentialsAtomicRollbackAndSessionRevocation(t *testing.T) {
 		t.Fatalf("expected exactly 1 active current session, got %+v (err=%v)", sessions, err)
 	}
 }
+
+func TestSessionRevokeByIDAtomicRollbackAndErrorPropagation(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	userRepo := repository.NewUserRepository(db)
+	sessionRepo := repository.NewSessionRepository(db)
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	svc := NewAuthService(userRepo, sessionRepo, hasher, tm)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	loginRes, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeWeb,
+		DeviceName: "Browser",
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	c1, err := tm.ParseAccessToken(loginRes.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken s1: %v", err)
+	}
+
+	rotRes, err := svc.Refresh(ctx, loginRes.RefreshToken, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Refresh s1->s2: %v", err)
+	}
+	c2, err := tm.ParseAccessToken(rotRes.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken s2: %v", err)
+	}
+
+	// Abort ONLY the second UPDATE inside RevokeByID (clearing rotated_at on predecessor s1).
+	if _, err := db.Writer().ExecContext(
+		ctx,
+		`CREATE TRIGGER fail_clear_predecessor_grace
+		 BEFORE UPDATE ON sessions
+		 WHEN OLD.replaced_by_session_id IS NOT NULL AND OLD.rotated_at IS NOT NULL AND NEW.rotated_at IS NULL
+		 BEGIN
+		   SELECT RAISE(ABORT, 'simulated second update failure');
+		 END;`,
+	); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	revoked, err := sessionRepo.RevokeByID(ctx, loginRes.User.ID, c2.SessionID)
+	if err == nil {
+		t.Fatalf("expected RevokeByID to propagate second UPDATE error, got revoked=%v err=nil", revoked)
+	}
+
+	if _, err := db.Writer().ExecContext(ctx, `DROP TRIGGER fail_clear_predecessor_grace`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	// Because both UPDATEs run in ONE Writer transaction, s2 MUST still be active and s1.RotatedAt intact.
+	s2AfterFail, err := sessionRepo.GetByID(ctx, c2.SessionID)
+	if err != nil {
+		t.Fatalf("GetByID s2: %v", err)
+	}
+	if s2AfterFail.IsRevoked {
+		t.Fatalf("s2 must NOT be revoked after second UPDATE rolled back")
+	}
+	s1AfterFail, err := sessionRepo.GetByID(ctx, c1.SessionID)
+	if err != nil {
+		t.Fatalf("GetByID s1: %v", err)
+	}
+	if s1AfterFail.RotatedAt == nil {
+		t.Fatalf("s1.RotatedAt must remain intact after rollback")
+	}
+
+	// Now RevokeByID succeeds atomically: s2 is revoked and s1.RotatedAt is cleared.
+	revoked, err = sessionRepo.RevokeByID(ctx, loginRes.User.ID, c2.SessionID)
+	if err != nil || !revoked {
+		t.Fatalf("RevokeByID after dropping trigger: revoked=%v err=%v", revoked, err)
+	}
+	s2Final, err := sessionRepo.GetByID(ctx, c2.SessionID)
+	if err != nil || !s2Final.IsRevoked {
+		t.Fatalf("expected s2 revoked, got %+v err=%v", s2Final, err)
+	}
+	s1Final, err := sessionRepo.GetByID(ctx, c1.SessionID)
+	if err != nil || s1Final.RotatedAt != nil {
+		t.Fatalf("expected s1.RotatedAt == nil after revocation, got %+v err=%v", s1Final, err)
+	}
+}
+
+func TestConcurrentMobileRefreshReturns409WithoutRevokingFamily(t *testing.T) {
+	ctx := context.Background()
+	svc, tm := newTestAuthService(t)
+
+	var clockMu sync.Mutex
+	currentNow := time.Now().UTC()
+	svc.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentNow
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		currentNow = ts
+		clockMu.Unlock()
+	}
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	loginRes, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeMobile,
+		DeviceName: "Pixel 9",
+		IPAddress:  "10.0.0.7",
+	})
+	if err != nil {
+		t.Fatalf("Login mobile: %v", err)
+	}
+
+	// Simulate 2 concurrent mobile refresh calls using the same refresh token.
+	start := make(chan struct{})
+	type outcome struct {
+		res AuthResult
+		err error
+	}
+	outcomes := make([]outcome, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			res, err := svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.7")
+			outcomes[idx] = outcome{res: res, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var (
+		winner   *AuthResult
+		conflict *domain.AppError
+	)
+	for i := range outcomes {
+		if outcomes[i].err == nil {
+			res := outcomes[i].res
+			winner = &res
+			continue
+		}
+		var appErr *domain.AppError
+		if errors.As(outcomes[i].err, &appErr) && appErr.HTTPStatus == http.StatusConflict && appErr.Code == domain.ErrCodeConflict {
+			conflict = appErr
+		} else {
+			t.Fatalf("concurrent mobile Refresh[%d] returned unexpected error: %v", i, outcomes[i].err)
+		}
+	}
+	if winner == nil || conflict == nil {
+		t.Fatalf("expected 1 winner and 1 409 CONFLICT, got outcomes=%+v", outcomes)
+	}
+	if winner.SkipRefreshCookie || winner.RefreshToken == "" || winner.RefreshToken == loginRes.RefreshToken {
+		t.Fatalf("mobile winner must receive a rotated non-empty refresh token, got %+v", *winner)
+	}
+
+	// Session family MUST remain intact: winner's session is active and can rotate again.
+	winnerClaims, err := tm.ParseAccessToken(winner.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken winner: %v", err)
+	}
+	if active, err := svc.IsSessionActive(ctx, loginRes.User.ID, winnerClaims.SessionID); err != nil || !active {
+		t.Fatalf("winner mobile session must remain active after concurrent 409, got active=%v err=%v", active, err)
+	}
+
+	// Another stale retry still within 10s grace window returns 409 CONFLICT without revoking family.
+	setNow(currentNow.Add(5 * time.Second))
+	_, err = svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.7")
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusConflict || appErr.Code != domain.ErrCodeConflict {
+		t.Fatalf("expected 409 CONFLICT within mobile grace window, got: %v", err)
+	}
+
+	// Winner's token still rotates cleanly (s2 -> s3).
+	rot3, err := svc.Refresh(ctx, winner.RefreshToken, "10.0.0.7")
+	if err != nil || rot3.RefreshToken == "" {
+		t.Fatalf("subsequent mobile refresh with winner token failed: res=%+v err=%v", rot3, err)
+	}
+
+	// Outside grace window (11s after s2->s3), replaying s2 MUST revoke the entire family with TOKEN_REUSE_DETECTED.
+	setNow(currentNow.Add(RefreshRotationGraceWindow + time.Second))
+	_, err = svc.Refresh(ctx, winner.RefreshToken, "10.0.0.99")
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusUnauthorized || appErr.Code != domain.ErrCodeTokenReuseDetected {
+		t.Fatalf("expected 401 TOKEN_REUSE_DETECTED outside mobile grace window, got: %v", err)
+	}
+	if _, err = svc.Refresh(ctx, rot3.RefreshToken, "10.0.0.7"); !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
+		t.Fatalf("expected entire mobile family revoked after late replay, got: %v", err)
+	}
+}
