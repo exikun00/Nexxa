@@ -8,7 +8,17 @@ services:
     image: nexxa:local
     container_name: nexxa
     restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
     ports:
+      # En producción detrás de un reverse proxy TLS (Nginx/Caddy/Traefik),
+      # publica solo en loopback para no exponer HTTP sin cifrar directamente:
+      # - "127.0.0.1:8080:8080"
       - "8080:8080"
     volumes:
       - ./nexxa-data:/data

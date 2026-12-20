@@ -25,6 +25,9 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 
 // NewRateLimiterWithMaxEntries creates a rate limiter bounded to at most maxEntries distinct keys.
 func NewRateLimiterWithMaxEntries(limit int, window time.Duration, maxEntries int) *RateLimiter {
+	if limit < 1 {
+		limit = 1
+	}
 	if maxEntries <= 0 {
 		maxEntries = defaultRateLimiterMaxEntries
 	}
@@ -42,6 +45,11 @@ func (r *RateLimiter) Allow(key string) (allowed bool, retryAfter time.Duration)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	limit := r.limit
+	if limit < 1 {
+		limit = 1
+	}
+
 	now := r.nowFn()
 	cutoff := now.Add(-r.window)
 
@@ -53,10 +61,13 @@ func (r *RateLimiter) Allow(key string) (allowed bool, retryAfter time.Duration)
 		}
 	}
 
-	if len(kept) >= r.limit {
+	if len(kept) >= limit {
 		r.entries[key] = kept
-		oldest := kept[0]
-		wait := oldest.Add(r.window).Sub(now)
+		wait := r.window
+		if len(kept) > 0 {
+			oldest := kept[0]
+			wait = oldest.Add(r.window).Sub(now)
+		}
 		if wait < time.Second {
 			wait = time.Second
 		}
@@ -98,10 +109,18 @@ func (r *RateLimiter) evictExpiredLocked(cutoff time.Time) {
 }
 
 func (r *RateLimiter) evictOldestLocked() {
+	limit := r.limit
+	if limit < 1 {
+		limit = 1
+	}
 	var (
-		oldestKey string
-		oldestTS  time.Time
-		found     bool
+		oldestUnblockedKey string
+		oldestUnblockedTS  time.Time
+		foundUnblocked     bool
+
+		oldestBlockedKey string
+		oldestBlockedTS  time.Time
+		foundBlocked     bool
 	)
 	for k, list := range r.entries {
 		if len(list) == 0 {
@@ -109,13 +128,25 @@ func (r *RateLimiter) evictOldestLocked() {
 			return
 		}
 		last := list[len(list)-1]
-		if !found || last.Before(oldestTS) {
-			oldestKey = k
-			oldestTS = last
-			found = true
+		if len(list) < limit {
+			if !foundUnblocked || last.Before(oldestUnblockedTS) {
+				oldestUnblockedKey = k
+				oldestUnblockedTS = last
+				foundUnblocked = true
+			}
+		} else {
+			if !foundBlocked || last.Before(oldestBlockedTS) {
+				oldestBlockedKey = k
+				oldestBlockedTS = last
+				foundBlocked = true
+			}
 		}
 	}
-	if found {
-		delete(r.entries, oldestKey)
+	if foundUnblocked {
+		delete(r.entries, oldestUnblockedKey)
+		return
+	}
+	if foundBlocked {
+		delete(r.entries, oldestBlockedKey)
 	}
 }

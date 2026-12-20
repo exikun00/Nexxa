@@ -162,7 +162,7 @@ func (s *ShareService) Create(ctx context.Context, ownerID string, in CreateShar
 				fmt.Sprintf("La contraseña del enlace debe tener entre %d y %d caracteres.", minSharePasswordLen, maxSharePasswordLen),
 			)
 		}
-		h, err := s.hasher.Hash(*in.Password)
+		h, err := s.hasher.HashContext(ctx, *in.Password)
 		if err != nil {
 			return ShareLinkView{}, err
 		}
@@ -279,7 +279,7 @@ func (s *ShareService) Update(ctx context.Context, ownerID, shareID string, in U
 				fmt.Sprintf("La contraseña del enlace debe tener entre %d y %d caracteres.", minSharePasswordLen, maxSharePasswordLen),
 			)
 		}
-		h, err := s.hasher.Hash(*in.Password)
+		h, err := s.hasher.HashContext(ctx, *in.Password)
 		if err != nil {
 			return ShareLinkView{}, err
 		}
@@ -424,8 +424,18 @@ func (s *ShareService) UnlockPublic(ctx context.Context, token, password string)
 	var passwordHash string
 	if link.PasswordHash != nil {
 		passwordHash = *link.PasswordHash
-		ok, err := s.hasher.Verify(password, passwordHash)
-		if err != nil || !ok {
+		ok, err := s.hasher.VerifyContext(ctx, password, passwordHash)
+		if err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return UnlockShareResult{}, err
+			}
+			return UnlockShareResult{}, domain.NewError(
+				http.StatusUnauthorized,
+				domain.ErrCodeInvalidCredentials,
+				"Contraseña incorrecta.",
+			)
+		}
+		if !ok {
 			return UnlockShareResult{}, domain.NewError(
 				http.StatusUnauthorized,
 				domain.ErrCodeInvalidCredentials,

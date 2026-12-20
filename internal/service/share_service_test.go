@@ -823,3 +823,30 @@ func TestShareServiceStrictValidationBlobPrecheckZIPStoreAndDBErrors(t *testing.
 		t.Fatalf("Update MUST propagate real SQLite error instead of falling back to '(eliminado)'")
 	}
 }
+
+func TestShareServicePasswordContextCancellation(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	shareSvc := newShareTestSvc(t, env)
+
+	doc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "ctx.txt", "data")
+	if err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+	pass := "SecretPass#1"
+	link, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{
+		TargetType: domain.ShareTargetFile,
+		TargetID:   doc.ID,
+		Password:   &pass,
+	})
+	if err != nil {
+		t.Fatalf("Create share: %v", err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	if _, err := shareSvc.UnlockPublic(canceledCtx, link.Token, pass); !errors.Is(err, context.Canceled) {
+		t.Fatalf("UnlockPublic with cancelled ctx err = %v, want context.Canceled", err)
+	}
+}

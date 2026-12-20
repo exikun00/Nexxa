@@ -174,15 +174,26 @@ func TestClientIPResolverSpoofingAndMultiHop(t *testing.T) {
 			wantTrusted: true,
 		},
 		{
-			name:       "fallback to X-Real-IP when XFF and CF-Connecting-IP unusable",
+			name:       "fallback to X-Real-IP when XFF absent and CF-Connecting-IP unusable",
 			resolver:   defaultTrusted,
 			remoteAddr: "127.0.0.1:12345",
 			headers: map[string][]string{
-				"X-Forwarded-For":  {"garbage-value"},
 				"CF-Connecting-IP": {"not-an-ip"},
 				"X-Real-IP":        {"::ffff:198.51.100.25"},
 			},
 			wantIP:      "198.51.100.25",
+			wantTrusted: true,
+		},
+		{
+			name:       "malformed XFF does not fall back to spoofed CF-Connecting-IP or X-Real-IP",
+			resolver:   defaultTrusted,
+			remoteAddr: "127.0.0.1:12345",
+			headers: map[string][]string{
+				"X-Forwarded-For":  {"garbage-value"},
+				"CF-Connecting-IP": {"198.51.100.20"},
+				"X-Real-IP":        {"::ffff:198.51.100.25"},
+			},
+			wantIP:      "127.0.0.1",
 			wantTrusted: true,
 		},
 		{

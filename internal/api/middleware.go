@@ -1,12 +1,17 @@
 package api
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5/middleware"
+
+	"github.com/exikun00/Nexxa/internal/domain"
 )
 
 const defaultContentSecurityPolicy = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
@@ -99,10 +104,10 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Add("Vary", "Origin")
 			origin := r.Header.Get("Origin")
 			if origin != "" && slices.Contains(allowedOrigins, origin) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Vary", "Origin")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Share-Unlock-Token")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
@@ -114,4 +119,118 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+type recovererResponseWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (rw *recovererResponseWriter) WriteHeader(code int) {
+	rw.wroteHeader = true
+	rw.ResponseWriter.WriteHeader(code)
+}
+
+func (rw *recovererResponseWriter) Write(p []byte) (int, error) {
+	rw.wroteHeader = true
+	return rw.ResponseWriter.Write(p)
+}
+
+func (rw *recovererResponseWriter) Unwrap() http.ResponseWriter {
+	return rw.ResponseWriter
+}
+
+type recovererFlusherResponseWriter struct {
+	*recovererResponseWriter
+	flusher http.Flusher
+}
+
+func (rw *recovererFlusherResponseWriter) Flush() {
+	rw.wroteHeader = true
+	rw.flusher.Flush()
+}
+
+// JSONRecoverer catches panics, logs structured details including request_id, method, path,
+// and stack trace, and writes a uniform JSON ErrorEnvelope 500 response if headers were not yet sent.
+func JSONRecoverer(logger *slog.Logger) func(http.Handler) http.Handler {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			base := &recovererResponseWriter{ResponseWriter: w}
+			var wrapped http.ResponseWriter = base
+			if f, ok := w.(http.Flusher); ok {
+				wrapped = &recovererFlusherResponseWriter{
+					recovererResponseWriter: base,
+					flusher:                 f,
+				}
+			}
+
+			defer func() {
+				if rvr := recover(); rvr != nil {
+					if rvr == http.ErrAbortHandler {
+						panic(rvr)
+					}
+					logger.Error("http_panic_recovered",
+						"request_id", middleware.GetReqID(r.Context()),
+						"method", r.Method,
+						"path", r.URL.Path,
+						"panic", fmt.Sprint(rvr),
+						"stack", string(debug.Stack()),
+					)
+					if !base.wroteHeader {
+						WriteJSON(wrapped, http.StatusInternalServerError, ErrorEnvelope{
+							Error: ErrorBody{
+								Code:    domain.ErrCodeInternalError,
+								Message: "Error interno del servidor.",
+							},
+						})
+					}
+				}
+			}()
+
+			next.ServeHTTP(wrapped, r)
+		})
+	}
+}
+
+const defaultJSONReadDeadline = 15 * time.Second
+
+// RequestReadDeadline applies a defensive read deadline to non-streaming body requests
+// (skipping SSE streams and multipart uploads) when supported by the ResponseWriter,
+// and clears the deadline before returning so keep-alive connections are unaffected.
+func RequestReadDeadline(timeout time.Duration) func(http.Handler) http.Handler {
+	if timeout <= 0 {
+		timeout = defaultJSONReadDeadline
+	}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if shouldApplyJSONReadDeadline(r) {
+				rc := http.NewResponseController(w)
+				if err := rc.SetReadDeadline(time.Now().Add(timeout)); err == nil {
+					defer func() {
+						_ = rc.SetReadDeadline(time.Time{})
+					}()
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func shouldApplyJSONReadDeadline(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+	default:
+		return false
+	}
+	if r.URL.Path == "/api/v1/files/upload" {
+		return false
+	}
+	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	if strings.HasPrefix(ct, "multipart/") {
+		return false
+	}
+	return true
 }

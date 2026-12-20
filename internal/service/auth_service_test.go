@@ -876,3 +876,242 @@ func TestConcurrentMobileRefreshReturns409WithoutRevokingFamily(t *testing.T) {
 		t.Fatalf("expected entire mobile family revoked after late replay, got: %v", err)
 	}
 }
+
+func TestRevokeSessionAcrossConcurrentRotation(t *testing.T) {
+	ctx := context.Background()
+	svc, tm := newTestAuthService(t)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	// Device A logs in (S1) and rotates to S2.
+	loginA, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeWeb,
+		DeviceName: "Device A",
+		IPAddress:  "10.0.0.10",
+	})
+	if err != nil {
+		t.Fatalf("Login A: %v", err)
+	}
+	claimsA1, err := tm.ParseAccessToken(loginA.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken A1: %v", err)
+	}
+	famA, err := svc.GetSessionFamilyID(ctx, loginA.User.ID, claimsA1.SessionID)
+	if err != nil || famA == "" {
+		t.Fatalf("GetSessionFamilyID A1 = (%q, %v)", famA, err)
+	}
+
+	rotA2, err := svc.Refresh(ctx, loginA.RefreshToken, "10.0.0.10")
+	if err != nil {
+		t.Fatalf("Refresh A1->A2: %v", err)
+	}
+	claimsA2, err := tm.ParseAccessToken(rotA2.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken A2: %v", err)
+	}
+
+	// Device B logs in independently (different family) and must stay active.
+	loginB, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeWeb,
+		DeviceName: "Device B",
+		IPAddress:  "10.0.0.20",
+	})
+	if err != nil {
+		t.Fatalf("Login B: %v", err)
+	}
+	claimsB, err := tm.ParseAccessToken(loginB.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken B: %v", err)
+	}
+
+	// Subscribe Device A's successor S2 on EventHub.
+	chA2, unsubA2 := svc.EventHub().SubscribeUser(loginA.User.ID, claimsA2.SessionID, famA)
+	defer unsubA2()
+
+	// Admin revokes Device A using the stale session ID S1 (just rotated to S2).
+	if err := svc.RevokeSession(ctx, loginA.User.ID, claimsA1.SessionID); err != nil {
+		t.Fatalf("RevokeSession(stale S1) unexpectedly failed: %v", err)
+	}
+
+	// Successor S2 MUST be revoked immediately (not left alive!).
+	if active, err := svc.IsSessionActive(ctx, loginA.User.ID, claimsA2.SessionID); err != nil || active {
+		t.Fatalf("expected successor S2 to be revoked, got active=%v err=%v", active, err)
+	}
+	if active, err := svc.IsSessionActive(ctx, loginA.User.ID, claimsA1.SessionID); err != nil || active {
+		t.Fatalf("expected predecessor S1 grace window cleared, got active=%v err=%v", active, err)
+	}
+
+	// Device A's SSE listener on S2 must receive session.revoked.
+	select {
+	case ev := <-chA2:
+		if ev.Type != "session.revoked" {
+			t.Fatalf("expected session.revoked on S2 stream, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected session.revoked SSE notification on rotated successor S2")
+	}
+
+	// Device B MUST remain active.
+	if active, err := svc.IsSessionActive(ctx, loginB.User.ID, claimsB.SessionID); err != nil || !active {
+		t.Fatalf("expected unrelated Device B to stay active, got active=%v err=%v", active, err)
+	}
+
+	// Revoking S1 a second time now returns 404 since the whole family is already revoked.
+	var appErr *domain.AppError
+	if err := svc.RevokeSession(ctx, loginA.User.ID, claimsA1.SessionID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 on second RevokeSession, got %v", err)
+	}
+}
+
+func TestRevokeOtherSessionsFromGraceWindowPreservesSuccessor(t *testing.T) {
+	ctx := context.Background()
+	svc, tm := newTestAuthService(t)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	// Current browser logs in (S1), then Tab 2 rotates S1 -> S2 while Tab 1 still holds S1 in grace window.
+	loginCur, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeWeb,
+		DeviceName: "Current Browser",
+		IPAddress:  "10.0.0.10",
+	})
+	if err != nil {
+		t.Fatalf("Login Current: %v", err)
+	}
+	claimsS1, _ := tm.ParseAccessToken(loginCur.AccessToken)
+	famCur, _ := svc.GetSessionFamilyID(ctx, loginCur.User.ID, claimsS1.SessionID)
+
+	rotS2, err := svc.Refresh(ctx, loginCur.RefreshToken, "10.0.0.10")
+	if err != nil {
+		t.Fatalf("Refresh S1->S2: %v", err)
+	}
+	claimsS2, _ := tm.ParseAccessToken(rotS2.AccessToken)
+
+	// Other device logs in (distinct family).
+	loginOther, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeMobile,
+		DeviceName: "Other Phone",
+		IPAddress:  "10.0.0.99",
+	})
+	if err != nil {
+		t.Fatalf("Login Other: %v", err)
+	}
+	claimsOther, _ := tm.ParseAccessToken(loginOther.AccessToken)
+	famOther, _ := svc.GetSessionFamilyID(ctx, loginOther.User.ID, claimsOther.SessionID)
+
+	chS2, unsubS2 := svc.EventHub().SubscribeUser(loginCur.User.ID, claimsS2.SessionID, famCur)
+	defer unsubS2()
+	chOther, unsubOther := svc.EventHub().SubscribeUser(loginOther.User.ID, claimsOther.SessionID, famOther)
+	defer unsubOther()
+
+	// Tab 1 (still holding stale S1 in 15s grace window) calls RevokeOtherSessions.
+	if err := svc.RevokeOtherSessions(ctx, loginCur.User.ID, claimsS1.SessionID); err != nil {
+		t.Fatalf("RevokeOtherSessions from grace-window S1 failed: %v", err)
+	}
+
+	// Successor S2 in the SAME family MUST remain active and NOT receive session.revoked!
+	if active, err := svc.IsSessionActive(ctx, loginCur.User.ID, claimsS2.SessionID); err != nil || !active {
+		t.Fatalf("expected current browser successor S2 to stay active, got active=%v err=%v", active, err)
+	}
+	select {
+	case ev := <-chS2:
+		t.Fatalf("current browser successor S2 must NOT receive session.revoked, got %+v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// Other device MUST be revoked and receive session.revoked via SSE.
+	if active, err := svc.IsSessionActive(ctx, loginOther.User.ID, claimsOther.SessionID); err != nil || active {
+		t.Fatalf("expected other device session to be revoked, got active=%v err=%v", active, err)
+	}
+	select {
+	case ev := <-chOther:
+		if ev.Type != "session.revoked" {
+			t.Fatalf("expected session.revoked on other device stream, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("expected session.revoked SSE notification on other device")
+	}
+}
+
+func TestUserRepositoryUsernameConflict409(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	userRepo := repository.NewUserRepository(db)
+	now := time.Now().UTC()
+
+	u1 := domain.User{
+		ID:           "user-1",
+		Username:     "alice",
+		PasswordHash: "hash1",
+		ThemeColor:   domain.ThemePeriwinkle,
+		ThemeMode:    domain.ThemeModeLight,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	u2 := domain.User{
+		ID:           "user-2",
+		Username:     "bob",
+		PasswordHash: "hash2",
+		ThemeColor:   domain.ThemePeriwinkle,
+		ThemeMode:    domain.ThemeModeLight,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := userRepo.Create(ctx, u1); err != nil {
+		t.Fatalf("Create u1: %v", err)
+	}
+	if err := userRepo.Create(ctx, u2); err != nil {
+		t.Fatalf("Create u2: %v", err)
+	}
+
+	var appErr *domain.AppError
+	// 1. Create with duplicate username (case-insensitive) -> 409 CONFLICT.
+	dup := u1
+	dup.ID = "user-3"
+	dup.Username = "ALICE"
+	if err := userRepo.Create(ctx, dup); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusConflict || appErr.Code != domain.ErrCodeConflict {
+		t.Fatalf("Create duplicate username err = %v, want 409 CONFLICT", err)
+	}
+
+	// 2. UpdateCredentials to existing username -> 409 CONFLICT.
+	if _, err := userRepo.UpdateCredentials(ctx, u2.ID, "alice", "hash2new", false, now); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusConflict || appErr.Code != domain.ErrCodeConflict {
+		t.Fatalf("UpdateCredentials duplicate username err = %v, want 409 CONFLICT", err)
+	}
+
+	// 3. UpdateCredentialsAndReplaceSessions to existing username -> 409 CONFLICT.
+	newSess := domain.Session{
+		ID:               "sess-new",
+		UserID:           u2.ID,
+		FamilyID:         "fam-new",
+		RefreshTokenHash: "tokhash-new",
+		ClientType:       domain.ClientTypeWeb,
+		ExpiresAt:        now.Add(time.Hour),
+		LastUsedAt:       now,
+		CreatedAt:        now,
+	}
+	if _, err := userRepo.UpdateCredentialsAndReplaceSessions(ctx, u2.ID, "ALICE", "hash2new", false, now, newSess); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusConflict || appErr.Code != domain.ErrCodeConflict {
+		t.Fatalf("UpdateCredentialsAndReplaceSessions duplicate username err = %v, want 409 CONFLICT", err)
+	}
+}

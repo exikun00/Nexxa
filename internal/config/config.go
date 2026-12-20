@@ -36,6 +36,7 @@ const (
 	bytesPerGiB = 1024 * 1024 * 1024
 	maxGiBValue = float64(math.MaxInt64) / float64(bytesPerGiB)
 	maxMiBValue = float64(math.MaxInt64) / float64(bytesPerMiB)
+	maxInt64MiB = math.MaxInt64 / bytesPerMiB
 )
 
 var supportedLocales = map[string]bool{
@@ -244,11 +245,11 @@ func (c Config) Validate() error {
 	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
 		return errors.New("jwt-secret must be at least 32 bytes when explicitly configured")
 	}
-	if c.MaxUploadMB <= 0 {
-		return fmt.Errorf("max-upload-mb must be greater than 0, got %d", c.MaxUploadMB)
+	if c.MaxUploadMB <= 0 || c.MaxUploadMB > maxInt64MiB {
+		return fmt.Errorf("max-upload-mb must be between 1 and %d, got %d", maxInt64MiB, c.MaxUploadMB)
 	}
-	if c.MaxTextEditMB <= 0 {
-		return fmt.Errorf("max-text-edit-mb must be greater than 0, got %d", c.MaxTextEditMB)
+	if c.MaxTextEditMB <= 0 || c.MaxTextEditMB > maxInt64MiB {
+		return fmt.Errorf("max-text-edit-mb must be between 1 and %d, got %d", maxInt64MiB, c.MaxTextEditMB)
 	}
 	if math.IsNaN(c.MaxStorageGB) || math.IsInf(c.MaxStorageGB, 0) || c.MaxStorageGB < 0 || c.MaxStorageGB > maxGiBValue {
 		return fmt.Errorf("max-storage-gb must be >= 0, got %v", c.MaxStorageGB)

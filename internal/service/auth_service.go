@@ -211,7 +211,7 @@ func (s *AuthService) BootstrapAdmin(ctx context.Context) (created bool, tempPas
 		return false, "", err
 	}
 
-	hash, err := s.hasher.Hash(tempPassword)
+	hash, err := s.hasher.HashContext(ctx, tempPassword)
 	if err != nil {
 		return false, "", err
 	}
@@ -256,7 +256,9 @@ func (s *AuthService) Login(ctx context.Context, in LoginInput) (AuthResult, err
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			if s.hasher != nil && s.dummyPasswordHash != "" {
-				_, _ = s.hasher.Verify(in.Password, s.dummyPasswordHash)
+				if _, verr := s.hasher.VerifyContext(ctx, in.Password, s.dummyPasswordHash); verr != nil && ctx.Err() != nil {
+					return AuthResult{}, verr
+				}
 			}
 			return AuthResult{}, domain.NewError(
 				http.StatusUnauthorized,
@@ -267,8 +269,18 @@ func (s *AuthService) Login(ctx context.Context, in LoginInput) (AuthResult, err
 		return AuthResult{}, err
 	}
 
-	ok, err := s.hasher.Verify(in.Password, user.PasswordHash)
-	if err != nil || !ok {
+	ok, err := s.hasher.VerifyContext(ctx, in.Password, user.PasswordHash)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return AuthResult{}, err
+		}
+		return AuthResult{}, domain.NewError(
+			http.StatusUnauthorized,
+			domain.ErrCodeInvalidCredentials,
+			"Usuario o contraseña incorrectos.",
+		)
+	}
+	if !ok {
 		return AuthResult{}, domain.NewError(
 			http.StatusUnauthorized,
 			domain.ErrCodeInvalidCredentials,
@@ -531,8 +543,18 @@ func (s *AuthService) UpdateCredentials(
 		return AuthResult{}, err
 	}
 
-	ok, err := s.hasher.Verify(in.CurrentPassword, user.PasswordHash)
-	if err != nil || !ok {
+	ok, err := s.hasher.VerifyContext(ctx, in.CurrentPassword, user.PasswordHash)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return AuthResult{}, err
+		}
+		return AuthResult{}, domain.NewError(
+			http.StatusUnauthorized,
+			domain.ErrCodeInvalidCredentials,
+			"La contraseña actual es incorrecta.",
+		)
+	}
+	if !ok {
 		return AuthResult{}, domain.NewError(
 			http.StatusUnauthorized,
 			domain.ErrCodeInvalidCredentials,
@@ -587,7 +609,7 @@ func (s *AuthService) UpdateCredentials(
 				fmt.Sprintf("La contraseña debe tener entre %d y %d caracteres.", minPasswordLength, maxPasswordLength),
 			)
 		}
-		finalHash, err = s.hasher.Hash(newPassword)
+		finalHash, err = s.hasher.HashContext(ctx, newPassword)
 		if err != nil {
 			return AuthResult{}, err
 		}
@@ -801,13 +823,9 @@ func (s *AuthService) ListSessions(ctx context.Context, userID, currentSessionID
 	return views, nil
 }
 
-// RevokeSession revokes a specific active session owned by userID.
+// RevokeSession revokes a specific active session (and its entire session family if recently rotated) owned by userID.
 func (s *AuthService) RevokeSession(ctx context.Context, userID, sessionID string) error {
-	familyID, err := s.GetSessionFamilyID(ctx, userID, sessionID)
-	if err != nil {
-		return err
-	}
-	revoked, err := s.sessions.RevokeByID(ctx, userID, sessionID)
+	revoked, familyID, err := s.sessions.RevokeByIDOrFamily(ctx, userID, sessionID)
 	if err != nil {
 		return err
 	}
@@ -822,8 +840,19 @@ func (s *AuthService) RevokeSession(ctx context.Context, userID, sessionID strin
 	return nil
 }
 
-// RevokeOtherSessions revokes all active sessions except currentSessionID.
+// RevokeOtherSessions revokes all active sessions except the current session's family.
 func (s *AuthService) RevokeOtherSessions(ctx context.Context, userID, currentSessionID string) error {
+	familyID, err := s.GetSessionFamilyID(ctx, userID, currentSessionID)
+	if err != nil {
+		return err
+	}
+	if familyID != "" {
+		if err := s.sessions.RevokeAllExceptFamily(ctx, userID, familyID); err != nil {
+			return err
+		}
+		s.hub.NotifyUserSessionsRevokedExceptFamily(userID, familyID, "session_revoked")
+		return nil
+	}
 	if err := s.sessions.RevokeAllExcept(ctx, userID, currentSessionID); err != nil {
 		return err
 	}

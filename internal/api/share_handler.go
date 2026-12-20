@@ -265,6 +265,9 @@ func (h *shareHandler) handlePublicShareEvents(w http.ResponseWriter, r *http.Re
 }
 
 func (h *shareHandler) handleUnlockPublicShare(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
 	var req unlockShareRequest
 	if err := decodeJSON(r, &req); err != nil {
 		WriteError(w, err)
@@ -292,6 +295,9 @@ func (h *shareHandler) handleUnlockPublicShare(w http.ResponseWriter, r *http.Re
 }
 
 func (h *shareHandler) handleDownloadPublicShare(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
 	if r.Method != http.MethodGet {
 		WriteError(w, domain.NewError(
 			http.StatusMethodNotAllowed,

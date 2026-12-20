@@ -110,6 +110,10 @@ func (h *EventHub) SubscribeUser(userID, sessionID, familyID string) (<-chan Rea
 	}
 	if count >= maxUserSSEStreams && oldest != nil {
 		delete(h.userSubs, oldest)
+		deliverPriority(oldest.ch, RealtimeEvent{
+			Type: "stream.evicted",
+			Data: map[string]string{"reason": "too_many_connections"},
+		})
 		close(oldest.ch)
 	}
 
@@ -270,6 +274,31 @@ func (h *EventHub) NotifyUserSessionsRevokedExcept(userID, keepSessionID, reason
 	}
 	for sub := range h.userSubs {
 		if sub.userID == userID && sub.sessionID != keepSessionID {
+			deliverPriority(sub.ch, ev)
+		}
+	}
+}
+
+// NotifyUserSessionsRevokedExceptFamily notifies all listeners for userID whose familyID != keepFamilyID.
+func (h *EventHub) NotifyUserSessionsRevokedExceptFamily(userID, keepFamilyID, reason string) {
+	if h == nil || userID == "" {
+		return
+	}
+	if reason == "" {
+		reason = "session_revoked"
+	}
+	ev := RealtimeEvent{
+		Type: "session.revoked",
+		Data: map[string]string{"reason": reason},
+	}
+
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	if h.closed {
+		return
+	}
+	for sub := range h.userSubs {
+		if sub.userID == userID && (keepFamilyID == "" || sub.familyID != keepFamilyID) {
 			deliverPriority(sub.ch, ev)
 		}
 	}

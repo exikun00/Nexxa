@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/exikun00/Nexxa/internal/database"
 	"github.com/exikun00/Nexxa/internal/domain"
@@ -588,5 +591,297 @@ func TestMobileConcurrentRefreshReturns409AndKeepsFamilyHealthy(t *testing.T) {
 	var nextResp authTokenResponse
 	if err := json.Unmarshal(nextRef.Body.Bytes(), &nextResp); err != nil || nextResp.RefreshToken == nil || *nextResp.RefreshToken == "" {
 		t.Fatalf("expected rotated refresh_token on subsequent mobile refresh, body=%s", nextRef.Body.String())
+	}
+}
+
+func TestRefreshEndpointRateLimit(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+	_, _, _ = authSvc.BootstrapAdmin(ctx)
+
+	router := NewRouter(ServerConfig{
+		Version:        "1.0.0-test",
+		CookieSecure:   "false",
+		Logger:         discardLogger(),
+		DB:             db,
+		AuthService:    authSvc,
+		TokenManager:   tm,
+		RefreshLimiter: security.NewRateLimiter(3, time.Minute),
+	})
+
+	for i := 0; i < 3; i++ {
+		rec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", map[string]any{
+			"refresh_token": "invalid-token",
+		}, "")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("refresh attempt %d status = %d, want 401", i+1, rec.Code)
+		}
+	}
+
+	blocked := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", map[string]any{
+		"refresh_token": "invalid-token",
+	}, "")
+	if blocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("4th refresh attempt status = %d, want 429 (body=%s)", blocked.Code, blocked.Body.String())
+	}
+	if blocked.Header().Get("Retry-After") == "" {
+		t.Errorf("expected Retry-After header on 429 response")
+	}
+}
+
+func TestJSONRecovererReturnsStructuredErrorEnvelope(t *testing.T) {
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	r := chi.NewRouter()
+	r.Use(middleware.RequestID)
+	r.Use(RequestLogger(logger))
+	r.Use(JSONRecoverer(logger))
+	r.Get("/boom", func(http.ResponseWriter, *http.Request) {
+		panic("unexpected nil pointer boom")
+	})
+	r.Get("/abort", func(http.ResponseWriter, *http.Request) {
+		panic(http.ErrAbortHandler)
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/boom", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want 500", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var env ErrorEnvelope
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal ErrorEnvelope: %v (body=%s)", err, rec.Body.String())
+	}
+	if env.Error.Code != domain.ErrCodeInternalError {
+		t.Fatalf("error code = %q, want %q", env.Error.Code, domain.ErrCodeInternalError)
+	}
+	logs := logBuf.String()
+	for _, want := range []string{"http_panic_recovered", "unexpected nil pointer boom", "request_id=", "path=/boom", "stack="} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("expected structured panic log to contain %q, got:\n%s", want, logs)
+		}
+	}
+
+	// http.ErrAbortHandler must be re-panicked per net/http contract.
+	var repanicked any
+	func() {
+		defer func() {
+			repanicked = recover()
+		}()
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort", nil))
+	}()
+	if repanicked != http.ErrAbortHandler {
+		t.Fatalf("expected http.ErrAbortHandler to re-panic, got %v", repanicked)
+	}
+}
+
+func TestCORSVaryOriginAlwaysSet(t *testing.T) {
+	router := NewRouter(ServerConfig{
+		Version:     "1.0.0-test",
+		Logger:      discardLogger(),
+		CORSOrigins: []string{"https://allowed.example"},
+	})
+
+	// Request without Origin header still receives Vary: Origin.
+	recNoOrigin := doJSONReq(t, router, http.MethodGet, "/api/v1/health", nil, "")
+	if recNoOrigin.Code != http.StatusOK {
+		t.Fatalf("health without origin status = %d", recNoOrigin.Code)
+	}
+	if !strings.Contains(strings.Join(recNoOrigin.Header().Values("Vary"), ","), "Origin") {
+		t.Fatalf("expected Vary: Origin even without Origin header, got %v", recNoOrigin.Header().Values("Vary"))
+	}
+
+	// Request with disallowed Origin also receives Vary: Origin and no ACAO.
+	reqDisallowed := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	reqDisallowed.Header.Set("Origin", "https://evil.example")
+	recDisallowed := httptest.NewRecorder()
+	router.ServeHTTP(recDisallowed, reqDisallowed)
+	if !strings.Contains(strings.Join(recDisallowed.Header().Values("Vary"), ","), "Origin") {
+		t.Fatalf("expected Vary: Origin on disallowed Origin, got %v", recDisallowed.Header().Values("Vary"))
+	}
+	if got := recDisallowed.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("disallowed Origin must not receive ACAO, got %q", got)
+	}
+
+	// Request with allowed Origin receives ACAO and Vary: Origin.
+	reqAllowed := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	reqAllowed.Header.Set("Origin", "https://allowed.example")
+	recAllowed := httptest.NewRecorder()
+	router.ServeHTTP(recAllowed, reqAllowed)
+	if got := recAllowed.Header().Get("Access-Control-Allow-Origin"); got != "https://allowed.example" {
+		t.Fatalf("allowed Origin ACAO = %q, want https://allowed.example", got)
+	}
+	if !strings.Contains(strings.Join(recAllowed.Header().Values("Vary"), ","), "Origin") {
+		t.Fatalf("expected Vary: Origin on allowed Origin, got %v", recAllowed.Header().Values("Vary"))
+	}
+}
+
+func TestRequestReadDeadlineOnSlowJSONBody(t *testing.T) {
+	r := chi.NewRouter()
+	r.Use(RequestLogger(discardLogger()))
+	r.Use(JSONRecoverer(discardLogger()))
+	r.Use(RequestReadDeadline(80 * time.Millisecond))
+	r.Post("/slow-json", func(w http.ResponseWriter, req *http.Request) {
+		var dst map[string]any
+		if err := decodeJSON(req, &dst); err != nil {
+			WriteError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, dst)
+	})
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	// Pipe a body that stalls past the 80ms read deadline -> handler returns 400 promptly.
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	go func() {
+		_, _ = pw.Write([]byte(`{"hello":`))
+		// Intentionally stall without closing pw.
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/slow-json", pr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("slow-json request failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("slow-json status = %d, want 400", resp.StatusCode)
+	}
+
+	// Fast JSON request succeeds cleanly on the same server.
+	fastResp, err := client.Post(ts.URL+"/slow-json", "application/json", strings.NewReader(`{"ok":true}`))
+	if err != nil {
+		t.Fatalf("fast-json request failed: %v", err)
+	}
+	defer fastResp.Body.Close()
+	if fastResp.StatusCode != http.StatusOK {
+		t.Fatalf("fast-json status = %d, want 200", fastResp.StatusCode)
+	}
+}
+
+func TestServeUserSSEEmitsStreamEvicted(t *testing.T) {
+	router, tempPass := setupAuthTestRouter(t, 20)
+
+	loginRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "admin",
+		"password":    tempPass,
+		"client_type": "web",
+	}, "")
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d", loginRec.Code)
+	}
+	var loginResp authTokenResponse
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	openSSE := func() (*http.Response, *bufio.Reader, context.CancelFunc) {
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer "+loginResp.AccessToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			cancel()
+			t.Fatalf("connect SSE: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			cancel()
+			t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+		}
+		reader := bufio.NewReader(resp.Body)
+		// Drain initial "event: connected" frame.
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				cancel()
+				t.Fatalf("read initial connected frame: %v", err)
+			}
+			if line == "\n" {
+				break
+			}
+		}
+		return resp, reader, cancel
+	}
+
+	firstResp, firstReader, firstCancel := openSSE()
+	defer func() {
+		firstCancel()
+		_ = firstResp.Body.Close()
+	}()
+
+	var cleanups []func()
+	defer func() {
+		for _, fn := range cleanups {
+			fn()
+		}
+	}()
+
+	// Open 16 more SSE streams (total 17) to evict the 1st stream.
+	for i := 0; i < 16; i++ {
+		resp, _, cancel := openSSE()
+		cleanups = append(cleanups, func() {
+			cancel()
+			_ = resp.Body.Close()
+		})
+	}
+
+	// The 1st stream must receive event: stream.evicted with reason=too_many_connections and then EOF cleanly.
+	var frame strings.Builder
+	readDone := make(chan error, 1)
+	go func() {
+		for {
+			line, err := firstReader.ReadString('\n')
+			if line != "" {
+				frame.WriteString(line)
+			}
+			if err != nil {
+				readDone <- err
+				return
+			}
+		}
+	}()
+
+	select {
+	case err := <-readDone:
+		if err != io.EOF {
+			t.Fatalf("expected clean EOF after stream.evicted, got err=%v frame=%q", err, frame.String())
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for evicted SSE stream to close; received so far: %q", frame.String())
+	}
+
+	got := frame.String()
+	if !strings.Contains(got, "event: stream.evicted") || !strings.Contains(got, `"too_many_connections"`) {
+		t.Fatalf("expected stream.evicted event with too_many_connections, got:\n%s", got)
 	}
 }

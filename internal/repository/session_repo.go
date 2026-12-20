@@ -270,6 +270,81 @@ func (r *SessionRepository) RevokeByID(ctx context.Context, userID, sessionID st
 	return rows > 0, nil
 }
 
+// RevokeByIDOrFamily revokes sessionID and, if it belongs to a session family, atomically revokes
+// every active or grace-window session in that family owned by userID so concurrent rotations
+// (S1 -> S2) cannot survive revocation. Returns (revoked, familyID, err).
+func (r *SessionRepository) RevokeByIDOrFamily(ctx context.Context, userID, sessionID string) (bool, string, error) {
+	tx, err := r.db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return false, "", fmt.Errorf("begin revoke session or family tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var familyID string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT family_id FROM sessions WHERE id = ? AND user_id = ?`,
+		sessionID,
+		userID,
+	).Scan(&familyID)
+	if err != nil {
+		if err == sql.ErrNoRows {
+			return false, "", nil
+		}
+		return false, "", fmt.Errorf("lookup session %s for revoke: %w", sessionID, err)
+	}
+
+	var rows int64
+	if familyID != "" {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE sessions
+			 SET is_revoked = 1, rotated_at = NULL
+			 WHERE user_id = ? AND family_id = ? AND (is_revoked = 0 OR rotated_at IS NOT NULL)`,
+			userID,
+			familyID,
+		)
+		if err != nil {
+			return false, "", fmt.Errorf("revoke session family %s: %w", familyID, err)
+		}
+		rows, err = res.RowsAffected()
+		if err != nil {
+			return false, "", err
+		}
+	} else {
+		res, err := tx.ExecContext(
+			ctx,
+			`UPDATE sessions SET is_revoked = 1, rotated_at = NULL WHERE id = ? AND user_id = ? AND is_revoked = 0`,
+			sessionID,
+			userID,
+		)
+		if err != nil {
+			return false, "", fmt.Errorf("revoke session %s: %w", sessionID, err)
+		}
+		rows, err = res.RowsAffected()
+		if err != nil {
+			return false, "", err
+		}
+		if rows > 0 {
+			if _, err := tx.ExecContext(
+				ctx,
+				`UPDATE sessions SET rotated_at = NULL WHERE user_id = ? AND replaced_by_session_id = ? AND rotated_at IS NOT NULL`,
+				userID,
+				sessionID,
+			); err != nil {
+				return false, "", fmt.Errorf("clear predecessor grace window for session %s: %w", sessionID, err)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, "", fmt.Errorf("commit revoke session or family tx: %w", err)
+	}
+	return rows > 0, familyID, nil
+}
+
 // RevokeFamily revokes every session belonging to familyID and clears rotated_at so any grace window
 // ends immediately (used on refresh-token reuse detection and family logout).
 func (r *SessionRepository) RevokeFamily(ctx context.Context, familyID string) error {
@@ -279,6 +354,20 @@ func (r *SessionRepository) RevokeFamily(ctx context.Context, familyID string) e
 		familyID,
 	); err != nil {
 		return fmt.Errorf("revoke session family %s: %w", familyID, err)
+	}
+	return nil
+}
+
+// RevokeAllExceptFamily revokes all active and grace-window sessions for userID outside keepFamilyID,
+// preserving the entire current browser family (including any concurrently rotated successor).
+func (r *SessionRepository) RevokeAllExceptFamily(ctx context.Context, userID, keepFamilyID string) error {
+	if _, err := r.db.Writer().ExecContext(
+		ctx,
+		`UPDATE sessions SET is_revoked = 1, rotated_at = NULL WHERE user_id = ? AND family_id != ? AND (is_revoked = 0 OR rotated_at IS NOT NULL)`,
+		userID,
+		keepFamilyID,
+	); err != nil {
+		return fmt.Errorf("revoke other session families: %w", err)
 	}
 	return nil
 }

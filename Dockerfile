@@ -58,4 +58,5 @@ EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD wget -qO- "http://127.0.0.1:${NEXXA_PORT:-8080}/api/v1/health" >/dev/null 2>&1 || wget -qO- "http://[::1]:${NEXXA_PORT:-8080}/api/v1/health" >/dev/null 2>&1 || exit 1
 
-ENTRYPOINT ["/usr/local/bin/nexxa", "--data-dir", "/data"]
+ENV NEXXA_DATA_DIR=/data
+ENTRYPOINT ["/usr/local/bin/nexxa"]

@@ -43,10 +43,12 @@ type ServerConfig struct {
 	ThumbnailManager   *thumbnails.Manager
 	EventHub           *service.EventHub
 	TokenManager       *security.TokenManager
-	LoginLimiter        *security.RateLimiter
-	CredentialsLimiter  *security.RateLimiter
-	ShareUnlockLimiter  *security.RateLimiter
-	DownloadTicketStore *security.DownloadTicketStore
+	LoginLimiter          *security.RateLimiter
+	RefreshLimiter        *security.RateLimiter
+	CredentialsLimiter    *security.RateLimiter
+	ShareUnlockIPLimiter  *security.RateLimiter
+	ShareUnlockLimiter    *security.RateLimiter
+	DownloadTicketStore   *security.DownloadTicketStore
 }
 
 // HealthResponse is the payload returned by GET /api/v1/health.
@@ -91,7 +93,8 @@ func NewRouter(cfg ServerConfig) chi.Router {
 	r.Use(middleware.RequestID)
 	r.Use(ClientIPMiddleware(ipResolver))
 	r.Use(RequestLogger(cfg.Logger))
-	r.Use(middleware.Recoverer)
+	r.Use(JSONRecoverer(cfg.Logger))
+	r.Use(RequestReadDeadline(defaultJSONReadDeadline))
 	r.Use(SecurityHeaders)
 	if len(cfg.CORSOrigins) > 0 {
 		r.Use(CORS(cfg.CORSOrigins))
@@ -123,6 +126,10 @@ func NewRouter(cfg ServerConfig) chi.Router {
 
 		// Public share endpoints (no user auth required)
 		if cfg.ShareService != nil {
+			unlockIPLimiter := cfg.ShareUnlockIPLimiter
+			if unlockIPLimiter == nil {
+				unlockIPLimiter = security.NewRateLimiter(20, time.Minute)
+			}
 			unlockLimiter := cfg.ShareUnlockLimiter
 			if unlockLimiter == nil {
 				unlockLimiter = security.NewRateLimiter(5, time.Minute)
@@ -136,9 +143,14 @@ func NewRouter(cfg ServerConfig) chi.Router {
 			}
 			r.Get("/public/shares/{token}", sh.handleInspectPublicShare)
 			r.Get("/public/shares/{token}/events", sh.handlePublicShareEvents)
-			r.With(RateLimitMiddleware(unlockLimiter, func(r *http.Request) string {
-				return "share_unlock:" + rateLimitIPKey(clientIP(r)) + ":" + chi.URLParam(r, "token")
-			})).Post("/public/shares/{token}/unlock", sh.handleUnlockPublicShare)
+			r.With(
+				RateLimitMiddleware(unlockIPLimiter, func(r *http.Request) string {
+					return "share_unlock_ip:" + rateLimitIPKey(clientIP(r))
+				}),
+				RateLimitMiddleware(unlockLimiter, func(r *http.Request) string {
+					return "share_unlock:" + rateLimitIPKey(clientIP(r)) + ":" + chi.URLParam(r, "token")
+				}),
+			).Post("/public/shares/{token}/unlock", sh.handleUnlockPublicShare)
 			r.Get("/public/shares/{token}/download", sh.handleDownloadPublicShare)
 		}
 
@@ -146,6 +158,10 @@ func NewRouter(cfg ServerConfig) chi.Router {
 			loginLimiter := cfg.LoginLimiter
 			if loginLimiter == nil {
 				loginLimiter = security.NewRateLimiter(5, time.Minute)
+			}
+			refreshLimiter := cfg.RefreshLimiter
+			if refreshLimiter == nil {
+				refreshLimiter = security.NewRateLimiter(30, time.Minute)
 			}
 
 			ah := &authHandler{
@@ -158,7 +174,9 @@ func NewRouter(cfg ServerConfig) chi.Router {
 			r.With(RateLimitMiddleware(loginLimiter, func(r *http.Request) string {
 				return "login:" + rateLimitIPKey(clientIP(r))
 			})).Post("/auth/login", ah.handleLogin)
-			r.Post("/auth/refresh", ah.handleRefresh)
+			r.With(RateLimitMiddleware(refreshLimiter, func(r *http.Request) string {
+				return "refresh:" + rateLimitIPKey(clientIP(r))
+			})).Post("/auth/refresh", ah.handleRefresh)
 
 			credentialsLimiter := cfg.CredentialsLimiter
 			if credentialsLimiter == nil {

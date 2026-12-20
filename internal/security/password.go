@@ -1,6 +1,7 @@
 package security
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -52,12 +53,26 @@ func NewPasswordHasher(params Argon2Params) *PasswordHasher {
 	}
 }
 
-func (h *PasswordHasher) acquire() func() {
-	if h.sem == nil {
-		return func() {}
+func (h *PasswordHasher) acquireContext(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	h.sem <- struct{}{}
-	return func() { <-h.sem }
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if h.sem == nil {
+		return func() {}, nil
+	}
+	select {
+	case h.sem <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-h.sem
+			return nil, err
+		}
+		return func() { <-h.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // DefaultPasswordHasher creates a PasswordHasher with production-safe defaults.
@@ -67,6 +82,11 @@ func DefaultPasswordHasher() *PasswordHasher {
 
 // Hash derives a PHC-formatted Argon2id hash with a fresh cryptographically random salt.
 func (h *PasswordHasher) Hash(plain string) (string, error) {
+	return h.HashContext(context.Background(), plain)
+}
+
+// HashContext derives a PHC-formatted Argon2id hash, respecting ctx cancellation while waiting for a concurrency slot.
+func (h *PasswordHasher) HashContext(ctx context.Context, plain string) (string, error) {
 	if plain == "" {
 		return "", errors.New("password must not be empty")
 	}
@@ -75,7 +95,10 @@ func (h *PasswordHasher) Hash(plain string) (string, error) {
 		return "", fmt.Errorf("generate argon2 salt: %w", err)
 	}
 
-	release := h.acquire()
+	release, err := h.acquireContext(ctx)
+	if err != nil {
+		return "", err
+	}
 	key := argon2.IDKey([]byte(plain), salt, h.params.Time, h.params.Memory, h.params.Threads, h.params.KeyLen)
 	release()
 
@@ -95,12 +118,21 @@ func (h *PasswordHasher) Hash(plain string) (string, error) {
 
 // Verify checks a plaintext password against a PHC-formatted Argon2id hash in constant time.
 func (h *PasswordHasher) Verify(plain, encoded string) (bool, error) {
+	return h.VerifyContext(context.Background(), plain, encoded)
+}
+
+// VerifyContext checks a plaintext password against a PHC-formatted Argon2id hash in constant time,
+// respecting ctx cancellation while waiting for a concurrency slot.
+func (h *PasswordHasher) VerifyContext(ctx context.Context, plain, encoded string) (bool, error) {
 	params, salt, expectedKey, err := decodeArgon2Hash(encoded)
 	if err != nil {
 		return false, err
 	}
 
-	release := h.acquire()
+	release, err := h.acquireContext(ctx)
+	if err != nil {
+		return false, err
+	}
 	derived := argon2.IDKey([]byte(plain), salt, params.Time, params.Memory, params.Threads, params.KeyLen)
 	release()
 	if len(derived) != len(expectedKey) {

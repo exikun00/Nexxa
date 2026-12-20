@@ -110,8 +110,12 @@ func (res *ClientIPResolver) Resolve(r *http.Request) (ip string, fromTrustedPro
 		return peerIP, false
 	}
 
-	if xffAddr, found := res.extractFromXFF(r.Header.Values("X-Forwarded-For")); found {
-		return xffAddr.String(), true
+	xffValues := r.Header.Values("X-Forwarded-For")
+	if hasNonEmptyHeaderValue(xffValues) {
+		if xffAddr, found := res.extractFromXFF(xffValues); found {
+			return xffAddr.String(), true
+		}
+		return peerIP, true
 	}
 
 	if cfAddr, ok := parseLastHeaderIP(r.Header.Values("CF-Connecting-IP")); ok {
@@ -123,6 +127,15 @@ func (res *ClientIPResolver) Resolve(r *http.Request) (ip string, fromTrustedPro
 	}
 
 	return peerIP, true
+}
+
+func hasNonEmptyHeaderValue(values []string) bool {
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func (res *ClientIPResolver) isTrusted(addr netip.Addr) bool {

@@ -1,6 +1,8 @@
 package security
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -251,4 +253,107 @@ func TestPasswordHasherConcurrencyCap(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestRateLimiterZeroOrNegativeLimitNoPanic(t *testing.T) {
+	for _, lim := range []int{0, -1, -100} {
+		rl := NewRateLimiter(lim, time.Minute)
+		now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+		rl.nowFn = func() time.Time { return now }
+
+		ok, retryAfter := rl.Allow("ip-1")
+		if !ok || retryAfter != 0 {
+			t.Fatalf("limit=%d first Allow = (%v, %v), want (true, 0)", lim, ok, retryAfter)
+		}
+		ok, retryAfter = rl.Allow("ip-1")
+		if ok || retryAfter < time.Second {
+			t.Fatalf("limit=%d second Allow = (%v, %v), want (false, >=1s)", lim, ok, retryAfter)
+		}
+	}
+
+	// Even a directly constructed struct with limit <= 0 must not panic.
+	raw := &RateLimiter{
+		limit:      0,
+		window:     time.Minute,
+		maxEntries: 10,
+		nowFn:      time.Now,
+		entries:    make(map[string][]time.Time),
+	}
+	if ok, _ := raw.Allow("ip-raw"); !ok {
+		t.Fatalf("expected first Allow on raw limiter with limit=0 to normalize to 1")
+	}
+	if ok, retryAfter := raw.Allow("ip-raw"); ok || retryAfter < time.Second {
+		t.Fatalf("expected second Allow on raw limiter to be denied without panic, got (%v, %v)", ok, retryAfter)
+	}
+}
+
+func TestRateLimiterBlockedKeyNotEvictedByKeyFlood(t *testing.T) {
+	rl := NewRateLimiterWithMaxEntries(5, time.Minute, defaultRateLimiterMaxEntries)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	rl.nowFn = func() time.Time { return now }
+
+	targetKey := "share_unlock:198.51.100.10:real-token"
+	for i := 0; i < 5; i++ {
+		if ok, _ := rl.Allow(targetKey); !ok {
+			t.Fatalf("attempt %d on targetKey should be allowed", i+1)
+		}
+	}
+	if ok, _ := rl.Allow(targetKey); ok {
+		t.Fatalf("targetKey should now be blocked")
+	}
+
+	// Flood 10,000+ distinct random tokens from the same IP.
+	for i := 0; i < defaultRateLimiterMaxEntries+500; i++ {
+		now = now.Add(time.Microsecond)
+		_, _ = rl.Allow(fmt.Sprintf("share_unlock:198.51.100.10:junk-%d", i))
+	}
+
+	if rl.Len() > defaultRateLimiterMaxEntries {
+		t.Fatalf("RateLimiter grew beyond maxEntries: %d > %d", rl.Len(), defaultRateLimiterMaxEntries)
+	}
+
+	// Real targetKey MUST STILL BE BLOCKED — key rotation flood must not evict blocked entries.
+	if ok, retryAfter := rl.Allow(targetKey); ok || retryAfter < time.Second {
+		t.Fatalf("blocked targetKey was evicted by 10,000-token flood: Allow = (%v, %v)", ok, retryAfter)
+	}
+}
+
+func TestPasswordHasherContextCancellation(t *testing.T) {
+	hasher := NewPasswordHasher(Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	validHash, err := hasher.Hash("CancelTest#123")
+	if err != nil {
+		t.Fatalf("Hash: %v", err)
+	}
+
+	// Pre-cancelled context must fail immediately for both HashContext and VerifyContext.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	if _, err := hasher.HashContext(canceledCtx, "CancelTest#123"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("HashContext with cancelled ctx err = %v, want context.Canceled", err)
+	}
+	if _, err := hasher.VerifyContext(canceledCtx, "CancelTest#123", validHash); !errors.Is(err, context.Canceled) {
+		t.Fatalf("VerifyContext with cancelled ctx err = %v, want context.Canceled", err)
+	}
+
+	// Saturate all semaphore slots and verify a waiting caller returns promptly when ctx expires.
+	for i := 0; i < cap(hasher.sem); i++ {
+		hasher.sem <- struct{}{}
+	}
+	defer func() {
+		for i := 0; i < cap(hasher.sem); i++ {
+			<-hasher.sem
+		}
+	}()
+
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer waitCancel()
+	if _, err := hasher.VerifyContext(waitCtx, "CancelTest#123", validHash); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("VerifyContext while saturated err = %v, want context.DeadlineExceeded", err)
+	}
+	waitCtx2, waitCancel2 := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer waitCancel2()
+	if _, err := hasher.HashContext(waitCtx2, "CancelTest#123"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("HashContext while saturated err = %v, want context.DeadlineExceeded", err)
+	}
 }

@@ -379,12 +379,27 @@ doneSlow:
 		}
 	}()
 	select {
-	case _, open := <-firstCh:
-		if open {
-			t.Errorf("expected oldest stream to be closed when exceeding maxUserSSEStreams")
+	case ev, open := <-firstCh:
+		if !open {
+			t.Fatalf("expected stream.evicted event before oldest stream closed")
+		}
+		if ev.Type != "stream.evicted" {
+			t.Fatalf("evicted stream event type = %q, want stream.evicted", ev.Type)
+		}
+		data, _ := ev.Data.(map[string]string)
+		if data["reason"] != "too_many_connections" {
+			t.Fatalf("evicted stream reason = %q, want too_many_connections", data["reason"])
 		}
 	case <-time.After(time.Second):
 		t.Fatalf("oldest stream was not evicted on cap overflow")
+	}
+	select {
+	case _, open := <-firstCh:
+		if open {
+			t.Errorf("expected oldest stream to be closed right after stream.evicted")
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("oldest stream was not closed after stream.evicted")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/exikun00/Nexxa/internal/database"
@@ -75,6 +76,9 @@ func (r *UserRepository) Create(ctx context.Context, u domain.User) error {
 		domain.FormatTime(u.UpdatedAt),
 	)
 	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return domain.NewError(http.StatusConflict, domain.ErrCodeConflict, "Ese nombre de usuario ya está en uso.")
+		}
 		return fmt.Errorf("create user: %w", err)
 	}
 	return nil
@@ -147,6 +151,9 @@ func (r *UserRepository) UpdateCredentials(
 		id,
 	)
 	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return domain.User{}, domain.NewError(http.StatusConflict, domain.ErrCodeConflict, "Ese nombre de usuario ya está en uso.")
+		}
 		return domain.User{}, fmt.Errorf("update user credentials: %w", err)
 	}
 	rows, err := res.RowsAffected()
@@ -190,6 +197,9 @@ func (r *UserRepository) UpdateCredentialsAndReplaceSessions(
 		id,
 	)
 	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return domain.User{}, domain.NewError(http.StatusConflict, domain.ErrCodeConflict, "Ese nombre de usuario ya está en uso.")
+		}
 		return domain.User{}, fmt.Errorf("update user credentials: %w", err)
 	}
 	rows, err := res.RowsAffected()

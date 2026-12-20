@@ -236,7 +236,7 @@ func (h *authHandler) serveUserSSE(w http.ResponseWriter, r *http.Request, legac
 				return
 			}
 			flusher.Flush()
-			if ev.Type == "session.revoked" {
+			if ev.Type == "session.revoked" || ev.Type == "stream.evicted" {
 				return
 			}
 		case <-ticker.C:

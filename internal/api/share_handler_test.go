@@ -452,3 +452,114 @@ func TestPublicShareHTTPRangeHardeningCookieUnlockAndPasswordInvalidation(t *tes
 		t.Fatalf("expected 404 for previously shared link after trash+restore, got %d", afterRestoreInsp.Code)
 	}
 }
+
+func TestPublicShareDownloadAndUnlockAntiCacheHeaders(t *testing.T) {
+	router, token := setupShareAPITest(t, 20)
+
+	// Create a file and a folder with a file inside.
+	fRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/text", map[string]any{
+		"name":    "secret.txt",
+		"content": "confidential-share-content",
+	}, token)
+	if fRec.Code != http.StatusCreated {
+		t.Fatalf("create file status = %d", fRec.Code)
+	}
+	var file domain.File
+	_ = json.Unmarshal(fRec.Body.Bytes(), &file)
+
+	dirRec := doJSONReq(t, router, http.MethodPost, "/api/v1/folders", map[string]any{"name": "SecretDir"}, token)
+	var folder domain.Folder
+	_ = json.Unmarshal(dirRec.Body.Bytes(), &folder)
+	_ = doJSONReq(t, router, http.MethodPost, "/api/v1/files/text", map[string]any{
+		"folder_id": folder.ID,
+		"name":      "inside.txt",
+		"content":   "inside-content",
+	}, token)
+
+	// Password-protected file share.
+	fileShareRec := doJSONReq(t, router, http.MethodPost, "/api/v1/shares", map[string]any{
+		"target_type": "file",
+		"target_id":   file.ID,
+		"password":    "Secret#1",
+	}, token)
+	var fileShare service.ShareLinkView
+	_ = json.Unmarshal(fileShareRec.Body.Bytes(), &fileShare)
+
+	// Open folder share.
+	folderShareRec := doJSONReq(t, router, http.MethodPost, "/api/v1/shares", map[string]any{
+		"target_type": "folder",
+		"target_id":   folder.ID,
+	}, token)
+	var folderShare service.ShareLinkView
+	_ = json.Unmarshal(folderShareRec.Body.Bytes(), &folderShare)
+
+	assertHeaders := func(name string, rec *httptest.ResponseRecorder) {
+		t.Helper()
+		if got := rec.Header().Get("Cache-Control"); got != "private, no-store" {
+			t.Errorf("%s Cache-Control = %q, want %q", name, got, "private, no-store")
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Errorf("%s Referrer-Policy = %q, want %q", name, got, "no-referrer")
+		}
+	}
+
+	// 1. Unlock response carries anti-cache & no-referrer headers.
+	unlockRec := doJSONReq(t, router, http.MethodPost, "/api/v1/public/shares/"+fileShare.Token+"/unlock", map[string]any{
+		"password": "Secret#1",
+	}, "")
+	if unlockRec.Code != http.StatusOK {
+		t.Fatalf("unlock status = %d", unlockRec.Code)
+	}
+	assertHeaders("unlock", unlockRec)
+
+	var unlockRes service.UnlockShareResult
+	_ = json.Unmarshal(unlockRec.Body.Bytes(), &unlockRes)
+
+	// 2. File download via ?unlock= query parameter carries anti-cache & no-referrer headers.
+	dlQueryReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+fileShare.Token+"/download?unlock="+unlockRes.UnlockToken, nil)
+	dlQueryRec := httptest.NewRecorder()
+	router.ServeHTTP(dlQueryRec, dlQueryReq)
+	if dlQueryRec.Code != http.StatusOK {
+		t.Fatalf("file download (?unlock=) status = %d", dlQueryRec.Code)
+	}
+	assertHeaders("file download ?unlock=", dlQueryRec)
+
+	// 3. File download via X-Share-Unlock-Token header carries anti-cache & no-referrer headers.
+	dlHdrReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+fileShare.Token+"/download", nil)
+	dlHdrReq.Header.Set("X-Share-Unlock-Token", unlockRes.UnlockToken)
+	dlHdrRec := httptest.NewRecorder()
+	router.ServeHTTP(dlHdrRec, dlHdrReq)
+	if dlHdrRec.Code != http.StatusOK {
+		t.Fatalf("file download (header) status = %d", dlHdrRec.Code)
+	}
+	assertHeaders("file download header", dlHdrRec)
+
+	// 4. Folder ZIP download carries anti-cache & no-referrer headers.
+	dlFolderRec := doJSONReq(t, router, http.MethodGet, "/api/v1/public/shares/"+folderShare.Token+"/download", nil, "")
+	if dlFolderRec.Code != http.StatusOK {
+		t.Fatalf("folder download status = %d", dlFolderRec.Code)
+	}
+	assertHeaders("folder download", dlFolderRec)
+}
+
+func TestPublicShareUnlockCascadeIPAndTokenRateLimit(t *testing.T) {
+	router, _ := setupShareAPITest(t, 5)
+
+	// Send 20 unlock requests from the same IP targeting 20 DIFFERENT random tokens.
+	// The default per-IP cascade limiter (20 req/min) must allow 20 and block the 21st.
+	for i := 0; i < 20; i++ {
+		rec := doJSONReq(t, router, http.MethodPost, "/api/v1/public/shares/random-tok-"+string(rune('a'+i))+"/unlock", map[string]any{
+			"password": "guess",
+		}, "")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("random token %d status = %d, want 404", i+1, rec.Code)
+		}
+	}
+
+	blocked := doJSONReq(t, router, http.MethodPost, "/api/v1/public/shares/random-tok-overflow/unlock", map[string]any{
+		"password": "guess",
+	}, "")
+	if blocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("21st unlock across random tokens from same IP status = %d, want 429 (body=%s)", blocked.Code, blocked.Body.String())
+	}
+}
