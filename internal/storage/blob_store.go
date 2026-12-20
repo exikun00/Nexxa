@@ -98,12 +98,20 @@ func (b *StagedBlob) IsValidUTF8Stream() (bool, error) {
 	}
 	defer f.Close()
 
+	valid, err := isValidUTF8Stream(f)
+	if err != nil {
+		return false, fmt.Errorf("read staged blob: %w", err)
+	}
+	return valid, nil
+}
+
+func isValidUTF8Stream(r io.Reader) (bool, error) {
 	const chunkSize = 32 * 1024
 	buf := make([]byte, chunkSize+3)
 	carryLen := 0
 
 	for {
-		n, readErr := f.Read(buf[carryLen : carryLen+chunkSize])
+		n, readErr := r.Read(buf[carryLen : carryLen+chunkSize])
 		data := buf[:carryLen+n]
 
 		if len(data) > 0 && bytes.IndexByte(data, 0) != -1 {
@@ -117,7 +125,7 @@ func (b *StagedBlob) IsValidUTF8Stream() (bool, error) {
 			return true, nil
 		}
 		if readErr != nil {
-			return false, fmt.Errorf("read staged blob: %w", readErr)
+			return false, readErr
 		}
 
 		split := len(data)
@@ -301,6 +309,22 @@ func (s *BlobStore) ReadAll(blobID string, maxBytes int64) ([]byte, error) {
 		)
 	}
 	return data, nil
+}
+
+// IsValidUTF8Stream validates in streaming fashion (32 KiB chunks) that the stored blob
+// contains no NUL bytes and is valid UTF-8 without loading the file into memory.
+func (s *BlobStore) IsValidUTF8Stream(blobID string) (bool, error) {
+	f, err := s.Open(blobID)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	valid, err := isValidUTF8Stream(f)
+	if err != nil {
+		return false, fmt.Errorf("read blob %s: %w", blobID, err)
+	}
+	return valid, nil
 }
 
 // Delete removes a blob from disk. Missing files are ignored.

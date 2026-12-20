@@ -394,22 +394,14 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 		})
 	}
 
-	// Read plain-text index bodies outside the global blob lifecycle lock.
+	// Build cloned file metadata without loading all plain-text bodies into RAM at once;
+	// CreateSubtreeAtomic streams each plain-text body on demand via readPlainText.
 	clonedFiles := make([]repository.SubtreeFileClone, 0, len(srcFiles))
 	for _, sf := range srcFiles {
 		var targetFID *string
 		if sf.FolderID != nil {
 			mapped := idMap[*sf.FolderID]
 			targetFID = &mapped
-		}
-
-		indexBody := ""
-		if sf.IsPlainText && sf.SizeBytes <= s.maxTextEditBytes {
-			data, rerr := s.blobs.ReadAll(sf.BlobID, s.maxTextEditBytes)
-			if rerr != nil {
-				return domain.Folder{}, rerr
-			}
-			indexBody = string(data)
 		}
 
 		clonedFiles = append(clonedFiles, repository.SubtreeFileClone{
@@ -429,8 +421,18 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 				CreatedAt:      now,
 				UpdatedAt:      now,
 			},
-			IndexBody: indexBody,
 		})
+	}
+
+	readPlainText := func(fi domain.File) (string, error) {
+		if !fi.IsPlainText || fi.SizeBytes > s.maxTextEditBytes {
+			return "", nil
+		}
+		data, rerr := s.blobs.ReadAll(fi.BlobID, s.maxTextEditBytes)
+		if rerr != nil {
+			return "", rerr
+		}
+		return string(data), nil
 	}
 
 	s.blobs.Lock()
@@ -450,7 +452,7 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 		clonedFolders[0].Name = rootName
 		clonedFolders[0].NameNormalized = textnorm.Normalize(rootName)
 
-		createErr = s.folders.CreateSubtreeAtomic(ctx, clonedFolders, clonedFiles)
+		createErr = s.folders.CreateSubtreeAtomic(ctx, clonedFolders, clonedFiles, folderID, readPlainText)
 		if createErr == nil {
 			break
 		}
@@ -774,15 +776,25 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 			mimeType, isPlain := storage.DetectMIMEAndPlainText(newName, sample, isComplete)
 
 			body := ""
-			if isPlain && cur.SizeBytes <= s.maxTextEditBytes {
-				fullData, rerr := s.blobs.ReadAll(cur.BlobID, s.maxTextEditBytes)
-				if rerr != nil {
-					return "", false, "", rerr
-				}
-				if verr := storage.ValidatePlainTextPayload(newName, fullData); verr != nil {
-					isPlain = false
+			if isPlain {
+				if cur.SizeBytes <= s.maxTextEditBytes {
+					fullData, rerr := s.blobs.ReadAll(cur.BlobID, s.maxTextEditBytes)
+					if rerr != nil {
+						return "", false, "", rerr
+					}
+					if verr := storage.ValidatePlainTextPayload(newName, fullData); verr != nil {
+						isPlain = false
+					} else {
+						body = string(fullData)
+					}
 				} else {
-					body = string(fullData)
+					validUTF8, verr := s.blobs.IsValidUTF8Stream(cur.BlobID)
+					if verr != nil {
+						return "", false, "", verr
+					}
+					if !validUTF8 {
+						isPlain = false
+					}
 				}
 			}
 			return mimeType, isPlain, body, nil
@@ -982,10 +994,27 @@ func (s *FileService) UpdateTextContentVersioned(
 
 	s.blobs.Lock()
 
+	curFile, ferr := s.files.GetByID(ctx, ownerID, fileID)
+	if ferr != nil {
+		s.blobs.Unlock()
+		if errors.Is(ferr, sql.ErrNoRows) {
+			return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Archivo no encontrado.")
+		}
+		return domain.File{}, ferr
+	}
+	if !curFile.IsPlainText {
+		s.blobs.Unlock()
+		return domain.File{}, domain.NewError(
+			http.StatusUnsupportedMediaType,
+			domain.ErrCodeBinaryFileNotEditable,
+			"Los archivos binarios no pueden ser modificados en el editor de texto.",
+		)
+	}
+
 	var reclaimableBytes int64
-	if f.BlobID != "" {
-		if refs, rerr := s.files.CountBlobReferences(ctx, f.BlobID); rerr == nil && refs == 1 {
-			if sz, ok := s.blobs.StatSize(f.BlobID); ok {
+	if curFile.BlobID != "" && curFile.BlobID != staged.SHA256 {
+		if refs, rerr := s.files.CountBlobReferences(ctx, curFile.BlobID); rerr == nil && refs == 1 {
+			if sz, ok := s.blobs.StatSize(curFile.BlobID); ok {
 				reclaimableBytes = sz
 			}
 		}

@@ -39,13 +39,24 @@ func NewFileRepository(db *database.DB) *FileRepository {
 	return &FileRepository{db: db}
 }
 
-// CreateWithIndex inserts a file record and its FTS5 search_index entry in the same transaction.
+// CreateWithIndex inserts a file record and its FTS5 search_index entry in the same transaction,
+// atomically verifying destination folder liveness when f.FolderID != nil.
 func (r *FileRepository) CreateWithIndex(ctx context.Context, f domain.File, indexBody string) error {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin create file tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if f.FolderID != nil {
+		active, err := isFolderActiveTx(ctx, tx, f.OwnerID, *f.FolderID)
+		if err != nil {
+			return fmt.Errorf("check destination folder active: %w", err)
+		}
+		if !active {
+			return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
+		}
+	}
 
 	plain := 0
 	if f.IsPlainText {
@@ -472,14 +483,26 @@ func (r *FileRepository) UpdateContentWithIndex(
 		return domain.File{}, "", err
 	}
 
+	row := tx.QueryRowContext(
+		ctx,
+		`SELECT f.id, f.owner_id, f.folder_id, f.name, f.name_normalized, f.blob_id, f.mime_type, f.size_bytes, f.sha256,
+		        f.is_plain_text, f.version, f.created_at, f.updated_at, f.deleted_at, f.trashed_by_folder_id,
+		        CASE WHEN ft.file_id IS NOT NULL THEN 1 ELSE 0 END,
+		        COALESCE(ft.version, 0)
+		 FROM files f
+		 LEFT JOIN file_thumbnails ft ON ft.file_id = f.id AND ft.status = 'ready'
+		 WHERE f.id = ? AND f.owner_id = ? AND f.deleted_at IS NULL`,
+		fileID, ownerID,
+	)
+	updated, err = scanFileWithThumb(row)
+	if err != nil {
+		return domain.File{}, "", err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return domain.File{}, "", err
 	}
 
-	updated, err = r.GetByID(ctx, ownerID, fileID)
-	if err != nil {
-		return domain.File{}, curBlobID, err
-	}
 	return updated, curBlobID, nil
 }
 

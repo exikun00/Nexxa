@@ -1109,3 +1109,266 @@ func TestCommitStagedUploadStrictUTF8ValidationAndNoSilentFallback(t *testing.T)
 		t.Fatalf("expected explicit error when streaming UTF-8 validation fails IO, got nil")
 	}
 }
+
+func TestWriterTxParentLivenessTOCTOUGuards(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	folderRepo := repository.NewFolderRepository(env.db)
+	fileRepo := repository.NewFileRepository(env.db)
+
+	parent, err := env.files.CreateFolder(ctx, env.ownerID, "PadreActivo", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder parent: %v", err)
+	}
+	srcRoot, err := env.files.CreateFolder(ctx, env.ownerID, "OrigenCopia", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder srcRoot: %v", err)
+	}
+	srcChild, err := env.files.CreateFolder(ctx, env.ownerID, "HijoOrigen", &srcRoot.ID)
+	if err != nil {
+		t.Fatalf("CreateFolder srcChild: %v", err)
+	}
+
+	// Move parent to Trash right before repository-level Writer tx mutations (simulating TOCTOU race).
+	if err := env.files.DeleteFolder(ctx, env.ownerID, parent.ID); err != nil {
+		t.Fatalf("DeleteFolder parent: %v", err)
+	}
+
+	now := time.Now().UTC()
+	var appErr *domain.AppError
+
+	// 1. FolderRepository.Create into trashed parent must fail inside Writer tx with 404.
+	err = folderRepo.Create(ctx, domain.Folder{
+		ID:             "toctou-folder-1",
+		OwnerID:        env.ownerID,
+		ParentID:       &parent.ID,
+		Name:           "HijaHuerfana",
+		NameNormalized: "hijahuerfana",
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	})
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound || appErr.Code != domain.ErrCodeNotFound {
+		t.Fatalf("FolderRepository.Create into trashed parent: got %v, want 404 NOT_FOUND", err)
+	}
+
+	// 2. FileRepository.CreateWithIndex into trashed folder must fail inside Writer tx with 404.
+	err = fileRepo.CreateWithIndex(ctx, domain.File{
+		ID:             "toctou-file-1",
+		OwnerID:        env.ownerID,
+		FolderID:       &parent.ID,
+		Name:           "huerfano.txt",
+		NameNormalized: "huerfano.txt",
+		BlobID:         "0123456789abcdef0123456789abcdef",
+		MimeType:       "text/plain; charset=utf-8",
+		SizeBytes:      4,
+		SHA256:         "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+		IsPlainText:    true,
+		Version:        1,
+		CreatedAt:      now,
+		UpdatedAt:      now,
+	}, "hola")
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound || appErr.Code != domain.ErrCodeNotFound {
+		t.Fatalf("FileRepository.CreateWithIndex into trashed folder: got %v, want 404 NOT_FOUND", err)
+	}
+
+	// 3. FolderRepository.CreateSubtreeAtomic into trashed destination must fail inside Writer tx with 404.
+	err = folderRepo.CreateSubtreeAtomic(ctx, []domain.Folder{
+		{
+			ID:             "toctou-clone-1",
+			OwnerID:        env.ownerID,
+			ParentID:       &parent.ID,
+			Name:           "OrigenCopia",
+			NameNormalized: "origencopia",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+	}, nil, srcRoot.ID, nil)
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound || appErr.Code != domain.ErrCodeNotFound {
+		t.Fatalf("CreateSubtreeAtomic into trashed destination: got %v, want 404 NOT_FOUND", err)
+	}
+
+	// 4. FolderRepository.CreateSubtreeAtomic into descendant of sourceRootFolderID must fail inside Writer tx with 400 INVALID_MOVE_CYCLE.
+	err = folderRepo.CreateSubtreeAtomic(ctx, []domain.Folder{
+		{
+			ID:             "toctou-clone-cycle",
+			OwnerID:        env.ownerID,
+			ParentID:       &srcChild.ID,
+			Name:           "OrigenCopia",
+			NameNormalized: "origencopia",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+		},
+	}, nil, srcRoot.ID, nil)
+	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeInvalidMoveCycle {
+		t.Fatalf("CreateSubtreeAtomic cycle check inside tx: got %v, want 400 INVALID_MOVE_CYCLE", err)
+	}
+}
+
+func TestTrashPurgeExpiredCollectsAllCascadeDescendantsNoLeaks(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	trashRepo := repository.NewTrashRepository(env.db)
+
+	// Build folder -> subfolder -> file (with thumbnail + search_index + share_link).
+	parent, err := env.files.CreateFolder(ctx, env.ownerID, "ExpPadre", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder parent: %v", err)
+	}
+	sub, err := env.files.CreateFolder(ctx, env.ownerID, "ExpSub", &parent.ID)
+	if err != nil {
+		t.Fatalf("CreateFolder sub: %v", err)
+	}
+	doc, err := env.files.CreateTextFile(ctx, env.ownerID, &sub.ID, "descendiente.txt", "contenido secreto cascada")
+	if err != nil {
+		t.Fatalf("CreateTextFile doc: %v", err)
+	}
+
+	// Seed a thumbnail row and a share link on the descendant file + subfolder.
+	now := time.Now().UTC()
+	if _, err := env.db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO file_thumbnails (file_id, status, rel_path, mime_type, size_bytes, width, height, version, updated_at)
+		 VALUES (?, 'ready', 'ab/descendiente_v1.svg', 'image/svg+xml', 123, 320, 320, 1, ?)`,
+		doc.ID, domain.FormatTime(now),
+	); err != nil {
+		t.Fatalf("seed thumbnail row: %v", err)
+	}
+	if _, err := env.db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO share_links (id, owner_id, token, target_type, target_id, created_at, updated_at)
+		 VALUES ('sh-sub', ?, 'tok-sub', 'folder', ?, ?, ?),
+		        ('sh-doc', ?, 'tok-doc', 'file', ?, ?, ?)`,
+		env.ownerID, sub.ID, domain.FormatTime(now), domain.FormatTime(now),
+		env.ownerID, doc.ID, domain.FormatTime(now), domain.FormatTime(now),
+	); err != nil {
+		t.Fatalf("seed share_links: %v", err)
+	}
+
+	// Mark parent folder expired (40 days ago), while keeping sub & doc with a NEWER deleted_at (5 days ago)
+	// and doc still present in search_index — reproducing the ON DELETE CASCADE mismatch!
+	oldDel := domain.FormatTime(now.Add(-40 * 24 * time.Hour))
+	recentDel := domain.FormatTime(now.Add(-5 * 24 * time.Hour))
+	if _, err := env.db.Writer().ExecContext(ctx, `UPDATE folders SET deleted_at = ? WHERE id = ?`, oldDel, parent.ID); err != nil {
+		t.Fatalf("expire parent: %v", err)
+	}
+	if _, err := env.db.Writer().ExecContext(ctx, `UPDATE folders SET deleted_at = ?, trashed_by_folder_id = ? WHERE id = ?`, recentDel, parent.ID, sub.ID); err != nil {
+		t.Fatalf("set recent deleted_at on sub: %v", err)
+	}
+	if _, err := env.db.Writer().ExecContext(ctx, `UPDATE files SET deleted_at = ?, trashed_by_folder_id = ? WHERE id = ?`, recentDel, parent.ID, doc.ID); err != nil {
+		t.Fatalf("set recent deleted_at on doc: %v", err)
+	}
+
+	res, err := trashRepo.PurgeExpired(ctx, now, 30)
+	if err != nil {
+		t.Fatalf("PurgeExpired: %v", err)
+	}
+
+	// Verify descendant blob_id, file_id, thumbnail rel_path, and share tokens were ALL collected.
+	foundBlob := false
+	for _, b := range res.BlobIDs {
+		if b == doc.BlobID {
+			foundBlob = true
+		}
+	}
+	if !foundBlob {
+		t.Errorf("PurgeExpired missed descendant blob_id %q: got %v", doc.BlobID, res.BlobIDs)
+	}
+	foundFile := false
+	for _, id := range res.FileIDs {
+		if id == doc.ID {
+			foundFile = true
+		}
+	}
+	if !foundFile {
+		t.Errorf("PurgeExpired missed descendant file_id %q: got %v", doc.ID, res.FileIDs)
+	}
+	foundThumb := false
+	for _, rel := range res.ThumbnailRelPaths {
+		if rel == "ab/descendiente_v1.svg" {
+			foundThumb = true
+		}
+	}
+	if !foundThumb {
+		t.Errorf("PurgeExpired missed descendant thumbnail rel_path: got %v", res.ThumbnailRelPaths)
+	}
+	tokenSet := map[string]bool{}
+	for _, tok := range res.RevokedShareTokens {
+		tokenSet[tok] = true
+	}
+	if !tokenSet["tok-sub"] || !tokenSet["tok-doc"] {
+		t.Errorf("PurgeExpired missed descendant share tokens: got %v", res.RevokedShareTokens)
+	}
+
+	// Verify search_index and share_links have ZERO leftover rows for the cascaded descendants.
+	var ftsLeft, sharesLeft int
+	if err := env.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE entity_id = ?`, doc.ID).Scan(&ftsLeft); err != nil || ftsLeft != 0 {
+		t.Errorf("expected 0 search_index rows for cascaded file, got %d (err=%v)", ftsLeft, err)
+	}
+	if err := env.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM share_links WHERE owner_id = ?`, env.ownerID).Scan(&sharesLeft); err != nil || sharesLeft != 0 {
+		t.Errorf("expected 0 share_links rows after PurgeExpired, got %d (err=%v)", sharesLeft, err)
+	}
+}
+
+func TestUpdateFileRenameLargeBinaryWithASCIIHeaderToTxtStaysNonPlainText(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	env.files.maxTextEditBytes = 64 * 1024 // 64 KiB
+
+	// 1. Upload a >maxTextEditBytes binary file (.bin) whose first 16 KiB is pure ASCII,
+	//    followed by NUL bytes past 64 KiB.
+	binWithASCIIHead := append(bytes.Repeat([]byte("A"), 70*1024), 0x00, 0x01, 0x02)
+	uploadedBin, err := env.files.UploadFile(ctx, env.ownerID, nil, "disfrazado.bin", bytes.NewReader(binWithASCIIHead))
+	if err != nil {
+		t.Fatalf("UploadFile bin: %v", err)
+	}
+	if uploadedBin.IsPlainText {
+		t.Fatalf("expected .bin upload to start with is_plain_text=false")
+	}
+
+	// Rename to .txt -> streaming UTF-8 check MUST detect the NUL byte and keep is_plain_text=false!
+	newName := "disfrazado.txt"
+	renamedBin, err := env.files.UpdateFile(ctx, env.ownerID, uploadedBin.ID, UpdateFileInput{Name: &newName})
+	if err != nil {
+		t.Fatalf("UpdateFile rename to .txt: %v", err)
+	}
+	if renamedBin.IsPlainText {
+		t.Fatalf("expected binary file > maxTextEditBytes renamed to .txt to remain is_plain_text=false")
+	}
+
+	// 2. Upload a >maxTextEditBytes valid UTF-8 file with .bin extension, then rename to .txt -> is_plain_text=true.
+	validLargeUTF8 := append(bytes.Repeat([]byte("hola "), 14*1024), []byte("áéíóú€😀")...)
+	uploadedValid, err := env.files.UploadFile(ctx, env.ownerID, nil, "texto_oculto.bin", bytes.NewReader(validLargeUTF8))
+	if err != nil {
+		t.Fatalf("UploadFile valid bin: %v", err)
+	}
+	newValidName := "texto_oculto.txt"
+	renamedValid, err := env.files.UpdateFile(ctx, env.ownerID, uploadedValid.ID, UpdateFileInput{Name: &newValidName})
+	if err != nil {
+		t.Fatalf("UpdateFile rename valid to .txt: %v", err)
+	}
+	if !renamedValid.IsPlainText {
+		t.Fatalf("expected valid UTF-8 file > maxTextEditBytes renamed to .txt to become is_plain_text=true")
+	}
+}
+
+func TestNoteRepositoryFinishNoteScanPropagatesCorruptTagsJSON(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	noteRepo := repository.NewNoteRepository(env.db)
+	now := time.Now().UTC()
+	if _, err := env.db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO notes (id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at)
+		 VALUES ('corrupt-note-1', ?, 'Corrupta', 'corrupta', 'body', 'body', 0, '{not-valid-json', 1, ?, ?)`,
+		env.ownerID, domain.FormatTime(now), domain.FormatTime(now),
+	); err != nil {
+		t.Fatalf("insert corrupt note: %v", err)
+	}
+
+	if _, err := noteRepo.GetByID(ctx, env.ownerID, "corrupt-note-1"); err == nil {
+		t.Fatalf("expected GetByID to return error on corrupt tags_json instead of silently ignoring it")
+	}
+}

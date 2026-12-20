@@ -314,8 +314,8 @@ func TestUnifiedEventsPublicShareThemeSSEPreferencesAndTrashPreviewHTTP(t *testi
 	if trashPrevRec.Code != http.StatusOK {
 		t.Fatalf("GET /trash/files/{png}/preview status = %d", trashPrevRec.Code)
 	}
-	if csp := trashPrevRec.Header().Get("Content-Security-Policy"); csp != "sandbox" {
-		t.Errorf("trash preview CSP = %q, want sandbox", csp)
+	if csp := trashPrevRec.Header().Get("Content-Security-Policy"); csp != "sandbox; frame-ancestors 'self'" {
+		t.Errorf("trash preview CSP = %q, want %q", csp, "sandbox; frame-ancestors 'self'")
 	}
 	if !bytes.Equal(trashPrevRec.Body.Bytes(), pngBytes) {
 		t.Errorf("trash preview body mismatch")

@@ -74,12 +74,18 @@ func (m *Manager) runBackfill(ctx context.Context, startEpoch uint64) {
 		m.workerWG.Done()
 	}()
 
+	canRetryAnyUnsupported := m.generator.caps.PDFMode() != "fallback" || m.generator.caps.VideoMode() != "fallback"
+	statusFilter := "ft.file_id IS NULL OR ft.status = 'pending'"
+	if canRetryAnyUnsupported {
+		statusFilter = "ft.file_id IS NULL OR ft.status IN ('pending', 'unsupported')"
+	}
+
 	rows, err := m.db.Reader().QueryContext(
 		ctx,
-		`SELECT f.id, f.owner_id, f.name, f.blob_id, f.mime_type, f.size_bytes, f.is_plain_text
+		`SELECT f.id, f.owner_id, f.name, f.blob_id, f.mime_type, f.size_bytes, f.is_plain_text, COALESCE(ft.status, '')
 		 FROM files f
 		 LEFT JOIN file_thumbnails ft ON ft.file_id = f.id
-		 WHERE ft.file_id IS NULL OR ft.status IN ('pending', 'unsupported')
+		 WHERE `+statusFilter+`
 		 ORDER BY (CASE WHEN f.deleted_at IS NULL THEN 0 ELSE 1 END) ASC, f.updated_at DESC`,
 	)
 	if err != nil {
@@ -93,12 +99,19 @@ func (m *Manager) runBackfill(ctx context.Context, startEpoch uint64) {
 	for rows.Next() {
 		var f domain.File
 		var isPlainInt int
-		if err := rows.Scan(&f.ID, &f.OwnerID, &f.Name, &f.BlobID, &f.MimeType, &f.SizeBytes, &isPlainInt); err != nil {
+		var existingStatus string
+		if err := rows.Scan(&f.ID, &f.OwnerID, &f.Name, &f.BlobID, &f.MimeType, &f.SizeBytes, &isPlainInt, &existingStatus); err != nil {
 			rows.Close()
 			m.logger.Warn("thumbnail backfill scan failed", "error", err)
 			return
 		}
 		f.IsPlainText = isPlainInt == 1
+		if existingStatus == string(StatusUnsupported) {
+			if m.generator.canRetryUnsupported(f) {
+				candidates = append(candidates, f)
+			}
+			continue
+		}
 		if m.generator.CanGenerate(f) {
 			candidates = append(candidates, f)
 		}

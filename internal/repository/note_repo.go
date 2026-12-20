@@ -573,7 +573,12 @@ func finishNoteScan(n domain.Note, pinned int, tagsJSON, createdAt, updatedAt st
 	if n.Version < 1 {
 		n.Version = 1
 	}
-	if err := json.Unmarshal([]byte(tagsJSON), &n.Tags); err != nil || n.Tags == nil {
+	if tagsJSON != "" {
+		if err := json.Unmarshal([]byte(tagsJSON), &n.Tags); err != nil {
+			return domain.Note{}, fmt.Errorf("unmarshal note tags_json: %w", err)
+		}
+	}
+	if n.Tags == nil {
 		n.Tags = []string{}
 	}
 
