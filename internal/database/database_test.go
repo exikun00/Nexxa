@@ -2,6 +2,9 @@ package database
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -311,5 +314,71 @@ func TestEnsureJWTSecretPersistsAcrossReopens(t *testing.T) {
 	}
 	if len(regenerated) < 32 {
 		t.Errorf("regenerated secret too short: len=%d", len(regenerated))
+	}
+}
+
+func TestCloseRunsWALTruncateCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "wal_close.db")
+
+	db, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+
+	// Write enough data in WAL mode so the -wal file grows non-empty before Close().
+	now := domain.FormatTime(time.Now().UTC())
+	payload := strings.Repeat("x", 1024)
+	const totalRows = 200
+	for i := 0; i < totalRows; i++ {
+		if _, err := db.Writer().ExecContext(
+			ctx,
+			`INSERT INTO app_meta (key, value, updated_at) VALUES (?, ?, ?)`,
+			fmt.Sprintf("wal-test-%03d", i), payload, now,
+		); err != nil {
+			t.Fatalf("insert row %d: %v", i, err)
+		}
+	}
+
+	walPath := dbPath + "-wal"
+	if info, err := os.Stat(walPath); err != nil {
+		t.Fatalf("expected -wal file to exist before Close(): %v", err)
+	} else if info.Size() == 0 {
+		t.Fatalf("expected non-empty -wal file before Close(), got 0 bytes")
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("Close() returned error: %v", err)
+	}
+	// Second Close() must be a safe idempotent no-op.
+	if err := db.Close(); err != nil {
+		t.Fatalf("second Close() returned error: %v", err)
+	}
+
+	// After TRUNCATE checkpoint + writer close, -wal is either removed or truncated to 0 bytes.
+	if info, err := os.Stat(walPath); err == nil {
+		if info.Size() != 0 {
+			t.Fatalf("expected -wal file to be truncated to 0 bytes after Close(), got %d bytes", info.Size())
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat -wal after Close(): %v", err)
+	}
+
+	// Reopen DB and verify all committed rows survived the checkpoint intact.
+	reopened, err := Open(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("reopen DB: %v", err)
+	}
+	defer reopened.Close()
+
+	var count int
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM app_meta WHERE key LIKE 'wal-test-%'`).Scan(&count); err != nil {
+		t.Fatalf("count rows after reopen: %v", err)
+	}
+	if count != totalRows {
+		t.Fatalf("row count after reopen = %d, want %d", count, totalRows)
 	}
 }

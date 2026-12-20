@@ -293,55 +293,24 @@ func (s *FileService) ListFolderTree(ctx context.Context, ownerID string) ([]dom
 	return s.folders.ListAllActive(ctx, ownerID)
 }
 
-// UpdateFolder renames and/or moves a folder while preventing ancestor cycles.
+// UpdateFolder renames and/or moves a folder atomically inside a Writer transaction while preventing ancestor cycles.
 func (s *FileService) UpdateFolder(ctx context.Context, ownerID, folderID string, in UpdateFolderInput) (domain.Folder, error) {
-	existing, err := s.folders.GetByID(ctx, ownerID, folderID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.Folder{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta no encontrada.")
-		}
-		return domain.Folder{}, err
-	}
-
+	var cleanName *string
 	if in.Name != nil {
 		clean, err := storage.ValidateItemName(*in.Name)
 		if err != nil {
 			return domain.Folder{}, err
 		}
-		existing.Name = clean
-		existing.NameNormalized = textnorm.Normalize(clean)
+		cleanName = &clean
 	}
 
-	if in.MoveToRoot {
-		existing.ParentID = nil
-	} else if in.ParentID != nil {
-		targetID := *in.ParentID
-		if _, err := s.folders.GetByID(ctx, ownerID, targetID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return domain.Folder{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
-			}
-			return domain.Folder{}, err
-		}
-		isCycle, err := s.folders.IsDescendant(ctx, ownerID, targetID, folderID)
-		if err != nil {
-			return domain.Folder{}, err
-		}
-		if isCycle {
-			return domain.Folder{}, domain.NewError(
-				http.StatusBadRequest,
-				domain.ErrCodeInvalidMoveCycle,
-				"No puedes mover una carpeta dentro de sí misma o de una de sus subcarpetas.",
-			)
-		}
-		existing.ParentID = &targetID
-	}
-
-	existing.UpdatedAt = s.nowFn().UTC()
-	updated, err := s.folders.Update(ctx, existing)
+	updated, err := s.folders.UpdateAtomic(ctx, ownerID, folderID, repository.FolderUpdateParams{
+		Name:       cleanName,
+		ParentID:   in.ParentID,
+		MoveToRoot: in.MoveToRoot,
+		UpdatedAt:  s.nowFn().UTC(),
+	})
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return domain.Folder{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta no encontrada.")
-		}
 		return domain.Folder{}, err
 	}
 	if s.hub != nil {
@@ -436,9 +405,11 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 
 		indexBody := ""
 		if sf.IsPlainText && sf.SizeBytes <= s.maxTextEditBytes {
-			if data, rerr := s.blobs.ReadAll(sf.BlobID, s.maxTextEditBytes); rerr == nil {
-				indexBody = string(data)
+			data, rerr := s.blobs.ReadAll(sf.BlobID, s.maxTextEditBytes)
+			if rerr != nil {
+				return domain.Folder{}, rerr
 			}
+			indexBody = string(data)
 		}
 
 		clonedFiles = append(clonedFiles, repository.SubtreeFileClone{
@@ -794,12 +765,18 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 	}
 
 	if extChanged {
+		bf, oerr := s.blobs.Open(existing.BlobID)
+		if oerr != nil {
+			return domain.File{}, oerr
+		}
 		sample := make([]byte, 8*1024)
-		var sampleLen int
-		if bf, oerr := s.blobs.Open(existing.BlobID); oerr == nil {
-			n, _ := io.ReadFull(bf, sample)
-			sampleLen = n
-			_ = bf.Close()
+		sampleLen, readErr := io.ReadFull(bf, sample)
+		closeErr := bf.Close()
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return domain.File{}, readErr
+		}
+		if closeErr != nil {
+			return domain.File{}, closeErr
 		}
 		sample = sample[:sampleLen]
 		isComplete := existing.SizeBytes <= int64(sampleLen)
@@ -807,12 +784,14 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 
 		body := ""
 		if isPlain && existing.SizeBytes <= s.maxTextEditBytes {
-			if fullData, rerr := s.blobs.ReadAll(existing.BlobID, s.maxTextEditBytes); rerr == nil {
-				if verr := storage.ValidatePlainTextPayload(existing.Name, fullData); verr != nil {
-					isPlain = false
-				} else {
-					body = string(fullData)
-				}
+			fullData, rerr := s.blobs.ReadAll(existing.BlobID, s.maxTextEditBytes)
+			if rerr != nil {
+				return domain.File{}, rerr
+			}
+			if verr := storage.ValidatePlainTextPayload(existing.Name, fullData); verr != nil {
+				isPlain = false
+			} else {
+				body = string(fullData)
 			}
 		}
 		existing.MimeType = mimeType
@@ -826,12 +805,6 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 		existing.FolderID = nil
 	} else if in.FolderID != nil {
 		targetID := *in.FolderID
-		if _, err := s.folders.GetByID(ctx, ownerID, targetID); err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
-			}
-			return domain.File{}, err
-		}
 		existing.FolderID = &targetID
 	}
 
@@ -888,9 +861,11 @@ func (s *FileService) CopyFile(ctx context.Context, ownerID, fileID string, targ
 	// Read plain-text body for indexing outside the global blob lifecycle lock.
 	indexBody := ""
 	if src.IsPlainText && src.SizeBytes <= s.maxTextEditBytes {
-		if data, rerr := s.blobs.ReadAll(src.BlobID, s.maxTextEditBytes); rerr == nil {
-			indexBody = string(data)
+		data, rerr := s.blobs.ReadAll(src.BlobID, s.maxTextEditBytes)
+		if rerr != nil {
+			return domain.File{}, rerr
 		}
+		indexBody = string(data)
 	}
 
 	now := s.nowFn().UTC()

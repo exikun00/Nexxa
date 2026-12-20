@@ -217,6 +217,7 @@ func (r *FileRepository) List(ctx context.Context, ownerID string, filter FileLi
 }
 
 // UpdateMetadataWithIndex updates file name, folder_id, mime_type, is_plain_text, increments version,
+// validates that any non-nil destination folder_id is active inside the same Writer transaction,
 // and refreshes the FTS5 entry (replacing body if replaceBody is non-nil).
 func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, f domain.File, replaceBody *string) (domain.File, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
@@ -224,6 +225,16 @@ func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, f domain.F
 		return domain.File{}, fmt.Errorf("begin update file meta tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if f.FolderID != nil {
+		active, err := isFolderActiveTx(ctx, tx, f.OwnerID, *f.FolderID)
+		if err != nil {
+			return domain.File{}, fmt.Errorf("check destination folder active: %w", err)
+		}
+		if !active {
+			return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
+		}
+	}
 
 	plain := 0
 	if f.IsPlainText {
@@ -268,10 +279,26 @@ func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, f domain.F
 		return domain.File{}, err
 	}
 
+	row := tx.QueryRowContext(
+		ctx,
+		`SELECT f.id, f.owner_id, f.folder_id, f.name, f.name_normalized, f.blob_id, f.mime_type, f.size_bytes, f.sha256,
+		        f.is_plain_text, f.version, f.created_at, f.updated_at, f.deleted_at, f.trashed_by_folder_id,
+		        CASE WHEN ft.file_id IS NOT NULL THEN 1 ELSE 0 END,
+		        COALESCE(ft.version, 0)
+		 FROM files f
+		 LEFT JOIN file_thumbnails ft ON ft.file_id = f.id AND ft.status = 'ready'
+		 WHERE f.id = ? AND f.owner_id = ? AND f.deleted_at IS NULL`,
+		f.ID, f.OwnerID,
+	)
+	updated, err := scanFileWithThumb(row)
+	if err != nil {
+		return domain.File{}, err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return domain.File{}, err
 	}
-	return r.GetByID(ctx, f.OwnerID, f.ID)
+	return updated, nil
 }
 
 // UpdateContentWithIndex atomically swaps a plain-text file's blob metadata, increments version,

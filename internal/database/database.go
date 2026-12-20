@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/exikun00/Nexxa/internal/domain"
@@ -32,6 +33,7 @@ type DB struct {
 	writer *sql.DB
 	reader *sql.DB
 	path   string
+	closed atomic.Bool
 }
 
 // Open opens the SQLite database at dbPath, applies mandatory PRAGMAs on all connections,
@@ -118,9 +120,30 @@ func (d *DB) PingContext(ctx context.Context) error {
 	return d.writer.PingContext(ctx)
 }
 
-// Close closes both reader and writer pools.
+// Close closes the reader pool, runs a bounded WAL truncate checkpoint on the writer,
+// and closes the writer pool. Calling Close more than once is a safe no-op.
 func (d *DB) Close() error {
-	return errors.Join(d.reader.Close(), d.writer.Close())
+	if d == nil {
+		return nil
+	}
+	if !d.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+
+	var readerErr, checkpointErr, writerErr error
+	if d.reader != nil {
+		readerErr = d.reader.Close()
+	}
+	if d.writer != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var busy, logFrames, checkpointed int
+		if err := d.writer.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			checkpointErr = fmt.Errorf("wal_checkpoint(TRUNCATE): %w", err)
+		}
+		writerErr = d.writer.Close()
+	}
+	return errors.Join(readerErr, checkpointErr, writerErr)
 }
 
 type migrationFile struct {

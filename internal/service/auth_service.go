@@ -529,20 +529,15 @@ func (s *AuthService) UpdateCredentials(
 		}
 	}
 
-	now := s.nowFn().UTC()
-	updatedUser, err := s.users.UpdateCredentials(ctx, user.ID, finalUsername, finalHash, false, now)
-	if err != nil {
-		return AuthResult{}, err
-	}
-
 	newRawRefresh, err := security.GenerateOpaqueToken(32)
 	if err != nil {
 		return AuthResult{}, err
 	}
 
+	now := s.nowFn().UTC()
 	newSess := domain.Session{
 		ID:               uuid.NewString(),
-		UserID:           updatedUser.ID,
+		UserID:           user.ID,
 		FamilyID:         uuid.NewString(),
 		RefreshTokenHash: security.HashToken(newRawRefresh),
 		ClientType:       clientType,
@@ -554,7 +549,11 @@ func (s *AuthService) UpdateCredentials(
 		CreatedAt:        now,
 	}
 
-	if err := s.sessions.ReplaceAllWithNew(ctx, updatedUser.ID, newSess); err != nil {
+	updatedUser, err := s.users.UpdateCredentialsAndReplaceSessions(ctx, user.ID, finalUsername, finalHash, false, now, newSess)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return AuthResult{}, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Usuario no encontrado.")
+		}
 		return AuthResult{}, err
 	}
 	s.hub.NotifyUserSessionsRevokedExcept(updatedUser.ID, newSess.ID, "credentials_updated")

@@ -346,3 +346,122 @@ func TestSupportedLocalesAndLegacyDBFallback(t *testing.T) {
 		t.Fatalf("UpdatePreferences legacy locale fallback = %q, want %q", updatedAfterLegacy.Locale, "es_DO")
 	}
 }
+
+func TestUpdateCredentialsAtomicRollbackAndSessionRevocation(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	svc := NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	// Create two active sessions before credential update.
+	s1, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeWeb, DeviceName: "Web"})
+	if err != nil {
+		t.Fatalf("Login s1: %v", err)
+	}
+	s2, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile, DeviceName: "Phone"})
+	if err != nil {
+		t.Fatalf("Login s2: %v", err)
+	}
+	c1, err := tm.ParseAccessToken(s1.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken s1: %v", err)
+	}
+	c2, err := tm.ParseAccessToken(s2.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken s2: %v", err)
+	}
+
+	// Inject a SQLite trigger that forces session insertion to fail mid-transaction.
+	if _, err := db.Writer().ExecContext(
+		ctx,
+		`CREATE TRIGGER fail_new_session_insert
+		 BEFORE INSERT ON sessions
+		 BEGIN
+		   SELECT RAISE(ABORT, 'simulated session insert failure');
+		 END;`,
+	); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	_, err = svc.UpdateCredentials(ctx, s1.User.ID, c1.SessionID, UpdateCredentialsInput{
+		CurrentPassword: tempPass,
+		NewUsername:     "angel_new",
+		NewPassword:     "NewAtomicPass#2026",
+		IPAddress:       "127.0.0.1",
+	})
+	if err == nil {
+		t.Fatalf("expected UpdateCredentials to fail when session insert aborts")
+	}
+
+	// Drop the trigger and verify the entire transaction rolled back:
+	// credentials remain untouched AND both previous sessions remain active.
+	if _, err := db.Writer().ExecContext(ctx, `DROP TRIGGER fail_new_session_insert`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+
+	profile, err := svc.GetProfile(ctx, s1.User.ID)
+	if err != nil {
+		t.Fatalf("GetProfile after rollback: %v", err)
+	}
+	if profile.Username != "admin" || !profile.MustChangePassword {
+		t.Fatalf("expected user credentials to roll back completely, got username=%q mcp=%v", profile.Username, profile.MustChangePassword)
+	}
+
+	// Old password must still work and new password must not.
+	if _, err := svc.Login(ctx, LoginInput{Username: "angel_new", Password: "NewAtomicPass#2026", ClientType: domain.ClientTypeWeb}); err == nil {
+		t.Fatalf("rolled-back credentials must NOT authenticate")
+	}
+	for _, sid := range []string{c1.SessionID, c2.SessionID} {
+		active, err := svc.IsSessionActive(ctx, s1.User.ID, sid)
+		if err != nil || !active {
+			t.Fatalf("session %s must remain active after rollback (active=%v err=%v)", sid, active, err)
+		}
+	}
+
+	// Now run UpdateCredentials cleanly: username/password update, all previous sessions revoked,
+	// and exactly one new active session created atomically.
+	updated, err := svc.UpdateCredentials(ctx, s1.User.ID, c1.SessionID, UpdateCredentialsInput{
+		CurrentPassword: tempPass,
+		NewUsername:     "angel_new",
+		NewPassword:     "NewAtomicPass#2026",
+		IPAddress:       "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCredentials after dropping trigger: %v", err)
+	}
+	newClaims, err := tm.ParseAccessToken(updated.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken new: %v", err)
+	}
+
+	for _, sid := range []string{c1.SessionID, c2.SessionID} {
+		active, err := svc.IsSessionActive(ctx, s1.User.ID, sid)
+		if err != nil || active {
+			t.Fatalf("old session %s must be revoked after UpdateCredentials (active=%v err=%v)", sid, active, err)
+		}
+	}
+	if active, err := svc.IsSessionActive(ctx, s1.User.ID, newClaims.SessionID); err != nil || !active {
+		t.Fatalf("new session %s must be active after UpdateCredentials (active=%v err=%v)", newClaims.SessionID, active, err)
+	}
+	sessions, err := svc.ListSessions(ctx, s1.User.ID, newClaims.SessionID)
+	if err != nil || len(sessions) != 1 || !sessions[0].IsCurrent {
+		t.Fatalf("expected exactly 1 active current session, got %+v (err=%v)", sessions, err)
+	}
+}

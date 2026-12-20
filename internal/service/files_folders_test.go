@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -517,5 +519,274 @@ doneSSE:
 		if !gotEvents[wantType] {
 			t.Errorf("missing SSE event %q after RestoreAll (got %v)", wantType, gotEvents)
 		}
+	}
+}
+
+func TestConcurrentCrossFolderMovesNeverFormCycle(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	folderRepo := repository.NewFolderRepository(env.db)
+
+	const rounds = 25
+	for round := 0; round < rounds; round++ {
+		a, err := env.files.CreateFolder(ctx, env.ownerID, fmt.Sprintf("Alpha-%d", round), nil)
+		if err != nil {
+			t.Fatalf("round %d CreateFolder A: %v", round, err)
+		}
+		b, err := env.files.CreateFolder(ctx, env.ownerID, fmt.Sprintf("Beta-%d", round), nil)
+		if err != nil {
+			t.Fatalf("round %d CreateFolder B: %v", round, err)
+		}
+
+		start := make(chan struct{})
+		var (
+			wg   sync.WaitGroup
+			errA error
+			errB error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errA = env.files.UpdateFolder(ctx, env.ownerID, a.ID, UpdateFolderInput{ParentID: &b.ID})
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, errB = env.files.UpdateFolder(ctx, env.ownerID, b.ID, UpdateFolderInput{ParentID: &a.ID})
+		}()
+
+		close(start)
+		wg.Wait()
+
+		// Exactly one cross-move must succeed and the second must fail with INVALID_MOVE_CYCLE.
+		if (errA == nil) == (errB == nil) {
+			t.Fatalf("round %d expected exactly one move to succeed and one to fail: errA=%v, errB=%v", round, errA, errB)
+		}
+		loserErr := errA
+		if errA == nil {
+			loserErr = errB
+		}
+		var appErr *domain.AppError
+		if !errors.As(loserErr, &appErr) || appErr.Code != domain.ErrCodeInvalidMoveCycle {
+			t.Fatalf("round %d expected loser error INVALID_MOVE_CYCLE, got: %v", round, loserErr)
+		}
+
+		// Verify tree invariants: strictly acyclic, exactly one is descendant of the other.
+		aInB, err := folderRepo.IsDescendant(ctx, env.ownerID, a.ID, b.ID)
+		if err != nil {
+			t.Fatalf("round %d IsDescendant(a, b): %v", round, err)
+		}
+		bInA, err := folderRepo.IsDescendant(ctx, env.ownerID, b.ID, a.ID)
+		if err != nil {
+			t.Fatalf("round %d IsDescendant(b, a): %v", round, err)
+		}
+		if aInB == bInA {
+			t.Fatalf("round %d cycle or broken link detected: aInB=%v bInA=%v", round, aInB, bInA)
+		}
+
+		// Breadcrumbs on both folders must stay bounded (<= 2) with no cycle.
+		for _, id := range []string{a.ID, b.ID} {
+			detail, err := env.files.GetFolder(ctx, env.ownerID, id)
+			if err != nil {
+				t.Fatalf("round %d GetFolder(%s): %v", round, id, err)
+			}
+			if len(detail.Breadcrumbs) < 1 || len(detail.Breadcrumbs) > 2 {
+				t.Fatalf("round %d unexpected breadcrumb length for %s: %+v", round, id, detail.Breadcrumbs)
+			}
+		}
+	}
+}
+
+func TestMoveFolderAndFileIntoTrashedDestinationRejectedAtomically(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	srcFolder, err := env.files.CreateFolder(ctx, env.ownerID, "Origen", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder src: %v", err)
+	}
+	dstFolder, err := env.files.CreateFolder(ctx, env.ownerID, "Destino", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder dst: %v", err)
+	}
+	doc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "archivo.txt", "hola mundo")
+	if err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+
+	// Trash destination folder.
+	if err := env.files.DeleteFolder(ctx, env.ownerID, dstFolder.ID); err != nil {
+		t.Fatalf("DeleteFolder dst: %v", err)
+	}
+
+	// Moving a folder into a trashed folder must fail with 404.
+	var appErr *domain.AppError
+	if _, err := env.files.UpdateFolder(ctx, env.ownerID, srcFolder.ID, UpdateFolderInput{ParentID: &dstFolder.ID}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 moving folder into trashed folder, got: %v", err)
+	}
+
+	// Moving a file into a trashed folder must fail with 404 inside Writer tx.
+	if _, err := env.files.UpdateFile(ctx, env.ownerID, doc.ID, UpdateFileInput{FolderID: &dstFolder.ID}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 moving file into trashed folder, got: %v", err)
+	}
+
+	// Direct repository call with a trashed destination folder must also reject with 404.
+	fileRepo := repository.NewFileRepository(env.db)
+	docCopy := doc
+	docCopy.FolderID = &dstFolder.ID
+	if _, err := fileRepo.UpdateMetadataWithIndex(ctx, docCopy, nil); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 from UpdateMetadataWithIndex with trashed folder, got: %v", err)
+	}
+}
+
+func TestMissingBlobFailsExplicitlyOnRenameCopyAndRestore(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	noteSvc := NewNoteService(repository.NewNoteRepository(env.db))
+
+	getFTSBody := func(entityID string) (string, bool) {
+		var body string
+		err := env.db.Reader().QueryRowContext(
+			ctx,
+			`SELECT s.body FROM search_index_map m JOIN search_index s ON s.rowid = m.fts_rowid WHERE m.entity_id = ?`,
+			entityID,
+		).Scan(&body)
+		if err != nil {
+			return "", false
+		}
+		return body, true
+	}
+
+	// 1. UpdateFile extension change with missing blob must fail explicitly and preserve MIME + FTS5 body.
+	renameDoc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "manual.txt", "contenidoUnicoRename")
+	if err != nil {
+		t.Fatalf("CreateTextFile renameDoc: %v", err)
+	}
+	if err := env.blobs.Delete(renameDoc.BlobID); err != nil {
+		t.Fatalf("delete blob for renameDoc: %v", err)
+	}
+
+	newName := "manual.md"
+	var appErr *domain.AppError
+	if _, err := env.files.UpdateFile(ctx, env.ownerID, renameDoc.ID, UpdateFileInput{Name: &newName}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 on extension-change rename with missing blob, got: %v", err)
+	}
+
+	unchanged, err := env.files.GetFile(ctx, env.ownerID, renameDoc.ID)
+	if err != nil {
+		t.Fatalf("GetFile renameDoc after failed rename: %v", err)
+	}
+	if unchanged.Name != "manual.txt" || !unchanged.IsPlainText {
+		t.Fatalf("renameDoc metadata corrupted after missing-blob error: %+v", unchanged)
+	}
+	if body, ok := getFTSBody(renameDoc.ID); !ok || body != "contenidoUnicoRename" {
+		t.Fatalf("renameDoc FTS5 body corrupted: ok=%v body=%q", ok, body)
+	}
+
+	// 2. CopyFile with missing blob must fail explicitly without creating a copy.
+	copyDoc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "copia_orig.txt", "textoCopiaUnico")
+	if err != nil {
+		t.Fatalf("CreateTextFile copyDoc: %v", err)
+	}
+	if err := env.blobs.Delete(copyDoc.BlobID); err != nil {
+		t.Fatalf("delete blob for copyDoc: %v", err)
+	}
+	if _, err := env.files.CopyFile(ctx, env.ownerID, copyDoc.ID, nil, false); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 on CopyFile with missing blob, got: %v", err)
+	}
+
+	// 3. CopyFolder with missing plain-text blob must fail explicitly without creating partial subtree.
+	srcFolder, err := env.files.CreateFolder(ctx, env.ownerID, "CarpetaCopiar", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder srcFolder: %v", err)
+	}
+	folderDoc, err := env.files.CreateTextFile(ctx, env.ownerID, &srcFolder.ID, "interior.txt", "textoCarpetaUnico")
+	if err != nil {
+		t.Fatalf("CreateTextFile folderDoc: %v", err)
+	}
+	if err := env.blobs.Delete(folderDoc.BlobID); err != nil {
+		t.Fatalf("delete blob for folderDoc: %v", err)
+	}
+	if _, err := env.files.CopyFolder(ctx, env.ownerID, srcFolder.ID, nil, false); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 on CopyFolder with missing blob, got: %v", err)
+	}
+	tree, err := env.files.ListFolderTree(ctx, env.ownerID)
+	if err != nil {
+		t.Fatalf("ListFolderTree: %v", err)
+	}
+	if len(tree) != 1 {
+		t.Fatalf("expected only original folder to exist after failed CopyFolder, got %d folders", len(tree))
+	}
+
+	// 4. RestoreFile with missing blob must fail explicitly and roll back (file stays in Trash, not in FTS5).
+	restoreDoc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "papelera.txt", "textoPapeleraUnico")
+	if err != nil {
+		t.Fatalf("CreateTextFile restoreDoc: %v", err)
+	}
+	if err := env.files.DeleteFile(ctx, env.ownerID, restoreDoc.ID); err != nil {
+		t.Fatalf("DeleteFile restoreDoc: %v", err)
+	}
+	if err := env.blobs.Delete(restoreDoc.BlobID); err != nil {
+		t.Fatalf("delete blob for restoreDoc: %v", err)
+	}
+	if err := env.trash.Restore(ctx, env.ownerID, "file", restoreDoc.ID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 on RestoreFile with missing blob, got: %v", err)
+	}
+	if _, err := env.files.GetFile(ctx, env.ownerID, restoreDoc.ID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("restoreDoc must remain trashed after rollback, got: %v", err)
+	}
+	if _, ok := getFTSBody(restoreDoc.ID); ok {
+		t.Fatalf("restoreDoc must NOT be indexed in FTS5 after failed restore")
+	}
+
+	// 5. RestoreFolder with missing blob on child file must roll back entire folder & sibling files.
+	trashedFolder, err := env.files.CreateFolder(ctx, env.ownerID, "CarpetaPapelera", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder trashedFolder: %v", err)
+	}
+	goodChild, err := env.files.CreateTextFile(ctx, env.ownerID, &trashedFolder.ID, "bueno.txt", "archivo intacto")
+	if err != nil {
+		t.Fatalf("CreateTextFile goodChild: %v", err)
+	}
+	brokenChild, err := env.files.CreateTextFile(ctx, env.ownerID, &trashedFolder.ID, "roto.txt", "archivo sin blob")
+	if err != nil {
+		t.Fatalf("CreateTextFile brokenChild: %v", err)
+	}
+	if err := env.files.DeleteFolder(ctx, env.ownerID, trashedFolder.ID); err != nil {
+		t.Fatalf("DeleteFolder trashedFolder: %v", err)
+	}
+	if err := env.blobs.Delete(brokenChild.BlobID); err != nil {
+		t.Fatalf("delete blob for brokenChild: %v", err)
+	}
+	if err := env.trash.Restore(ctx, env.ownerID, "folder", trashedFolder.ID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 on RestoreFolder with missing child blob, got: %v", err)
+	}
+	if _, err := env.files.GetFolder(ctx, env.ownerID, trashedFolder.ID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("trashedFolder must remain trashed after rollback, got: %v", err)
+	}
+	if _, err := env.files.GetFile(ctx, env.ownerID, goodChild.ID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("goodChild must remain trashed after RestoreFolder rollback, got: %v", err)
+	}
+	if _, ok := getFTSBody(goodChild.ID); ok {
+		t.Fatalf("goodChild must NOT be indexed in FTS5 after RestoreFolder rollback")
+	}
+
+	// 6. RestoreAll with any missing blob must roll back EVERYTHING (including healthy notes/files).
+	healthyNote, err := noteSvc.Create(ctx, env.ownerID, CreateNoteInput{Title: "NotaSana", Content: "contenido sano"})
+	if err != nil {
+		t.Fatalf("Create healthyNote: %v", err)
+	}
+	if err := noteSvc.Delete(ctx, env.ownerID, healthyNote.ID); err != nil {
+		t.Fatalf("Delete healthyNote: %v", err)
+	}
+	if _, err := env.trash.RestoreAll(ctx, env.ownerID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 on RestoreAll when a trashed blob is missing, got: %v", err)
+	}
+	if _, err := noteSvc.Get(ctx, env.ownerID, healthyNote.ID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("healthyNote must remain trashed after RestoreAll rollback, got: %v", err)
+	}
+	if _, ok := getFTSBody(healthyNote.ID); ok {
+		t.Fatalf("healthyNote must NOT be indexed in FTS5 after RestoreAll rollback")
 	}
 }

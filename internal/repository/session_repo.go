@@ -151,6 +151,14 @@ func (r *SessionRepository) ReplaceAllWithNew(ctx context.Context, userID string
 		_ = tx.Rollback()
 	}()
 
+	if err := replaceAllSessionsWithNewTx(ctx, tx, userID, newSess); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func replaceAllSessionsWithNewTx(ctx context.Context, tx *sql.Tx, userID string, newSess domain.Session) error {
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET is_revoked = 1 WHERE user_id = ? AND is_revoked = 0`, userID); err != nil {
 		return fmt.Errorf("revoke existing sessions: %w", err)
 	}
@@ -173,7 +181,7 @@ func (r *SessionRepository) ReplaceAllWithNew(ctx context.Context, userID string
 		return fmt.Errorf("insert replacement session: %w", err)
 	}
 
-	return tx.Commit()
+	return nil
 }
 
 // RevokeByID revokes a single session owned by userID. Returns true if an active row was revoked.

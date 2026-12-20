@@ -78,15 +78,18 @@ func (s *TrashService) List(ctx context.Context, ownerID string) ([]repository.T
 }
 
 func (s *TrashService) plainTextReader() repository.PlainTextReader {
-	return func(f domain.File) string {
+	return func(f domain.File) (string, error) {
 		if !f.IsPlainText || f.SizeBytes > s.maxTextEditBytes {
-			return ""
+			if !s.blobs.Exists(f.BlobID) {
+				return "", domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Contenido de archivo no encontrado.")
+			}
+			return "", nil
 		}
 		data, err := s.blobs.ReadAll(f.BlobID, s.maxTextEditBytes)
 		if err != nil {
-			return ""
+			return "", err
 		}
-		return string(data)
+		return string(data), nil
 	}
 }
 

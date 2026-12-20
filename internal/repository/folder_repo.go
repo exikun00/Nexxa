@@ -11,6 +11,7 @@ import (
 
 	"github.com/exikun00/Nexxa/internal/database"
 	"github.com/exikun00/Nexxa/internal/domain"
+	"github.com/exikun00/Nexxa/internal/textnorm"
 )
 
 // BreadcrumbItem represents one ancestor segment in a folder path.
@@ -243,13 +244,33 @@ func (r *FolderRepository) GetBreadcrumbs(ctx context.Context, ownerID, folderID
 	return out, rows.Err()
 }
 
+// FolderUpdateParams holds validated fields for an atomic folder rename/move.
+type FolderUpdateParams struct {
+	Name       *string
+	ParentID   *string
+	MoveToRoot bool
+	UpdatedAt  time.Time
+}
+
+type queryRower interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
 // IsDescendant reports whether candidateID is equal to ancestorID or lies anywhere under ancestorID.
 func (r *FolderRepository) IsDescendant(ctx context.Context, ownerID, candidateID, ancestorID string) (bool, error) {
+	return isDescendantQuery(ctx, r.db.Reader(), ownerID, candidateID, ancestorID)
+}
+
+func isDescendantTx(ctx context.Context, tx *sql.Tx, ownerID, candidateID, ancestorID string) (bool, error) {
+	return isDescendantQuery(ctx, tx, ownerID, candidateID, ancestorID)
+}
+
+func isDescendantQuery(ctx context.Context, q queryRower, ownerID, candidateID, ancestorID string) (bool, error) {
 	if candidateID == ancestorID {
 		return true, nil
 	}
 	var found int
-	err := r.db.Reader().QueryRowContext(
+	err := q.QueryRowContext(
 		ctx,
 		`WITH RECURSIVE sub(id, depth) AS (
 			SELECT id, 0 FROM folders WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
@@ -269,6 +290,99 @@ func (r *FolderRepository) IsDescendant(ctx context.Context, ownerID, candidateI
 		return false, fmt.Errorf("check descendant cycle: %w", err)
 	}
 	return found == 1, nil
+}
+
+// UpdateAtomic renames and/or moves a folder inside a single SQLite Writer transaction,
+// verifying active existence, destination folder validity, and ancestor cycle freedom atomically.
+func (r *FolderRepository) UpdateAtomic(ctx context.Context, ownerID, folderID string, update FolderUpdateParams) (domain.Folder, error) {
+	tx, err := r.db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return domain.Folder{}, fmt.Errorf("begin update folder atomic tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(
+		ctx,
+		`SELECT id, owner_id, parent_id, name, name_normalized, created_at, updated_at, deleted_at, trashed_by_folder_id
+		 FROM folders WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+		folderID, ownerID,
+	)
+	existing, err := scanFolder(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return domain.Folder{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta no encontrada.")
+		}
+		return domain.Folder{}, fmt.Errorf("load folder for atomic update: %w", err)
+	}
+
+	if update.Name != nil {
+		existing.Name = *update.Name
+		existing.NameNormalized = textnorm.Normalize(*update.Name)
+	}
+
+	if update.MoveToRoot {
+		existing.ParentID = nil
+	} else if update.ParentID != nil {
+		targetID := *update.ParentID
+		active, err := isFolderActiveTx(ctx, tx, ownerID, targetID)
+		if err != nil {
+			return domain.Folder{}, fmt.Errorf("check destination folder active: %w", err)
+		}
+		if !active {
+			return domain.Folder{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
+		}
+		isCycle, err := isDescendantTx(ctx, tx, ownerID, targetID, folderID)
+		if err != nil {
+			return domain.Folder{}, err
+		}
+		if isCycle {
+			return domain.Folder{}, domain.NewError(
+				http.StatusBadRequest,
+				domain.ErrCodeInvalidMoveCycle,
+				"No puedes mover una carpeta dentro de sí misma o de una de sus subcarpetas.",
+			)
+		}
+		existing.ParentID = &targetID
+	}
+
+	existing.UpdatedAt = update.UpdatedAt
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE folders
+		 SET name = ?, name_normalized = ?, parent_id = ?, updated_at = ?
+		 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+		existing.Name, existing.NameNormalized, nullableString(existing.ParentID), domain.FormatTime(existing.UpdatedAt),
+		existing.ID, existing.OwnerID,
+	)
+	if err != nil {
+		if isUniqueConstraintErr(err) {
+			return domain.Folder{}, domain.NewError(http.StatusConflict, domain.ErrCodeNameConflict, "Ya existe una carpeta con ese nombre en la carpeta destino.")
+		}
+		return domain.Folder{}, fmt.Errorf("update folder: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return domain.Folder{}, err
+	}
+	if rows == 0 {
+		return domain.Folder{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta no encontrada.")
+	}
+
+	updatedRow := tx.QueryRowContext(
+		ctx,
+		`SELECT id, owner_id, parent_id, name, name_normalized, created_at, updated_at, deleted_at, trashed_by_folder_id
+		 FROM folders WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+		existing.ID, existing.OwnerID,
+	)
+	updated, err := scanFolder(updatedRow)
+	if err != nil {
+		return domain.Folder{}, fmt.Errorf("reload updated folder: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return domain.Folder{}, fmt.Errorf("commit update folder atomic tx: %w", err)
+	}
+	return updated, nil
 }
 
 // Update modifies a folder's name and/or parent_id.

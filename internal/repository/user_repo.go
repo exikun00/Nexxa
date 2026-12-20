@@ -159,6 +159,69 @@ func (r *UserRepository) UpdateCredentials(
 	return r.GetByID(ctx, id)
 }
 
+// UpdateCredentialsAndReplaceSessions atomically updates username, password_hash, and must_change_password,
+// revokes every existing session for the user, and inserts newSess within a single SQLite Writer transaction.
+func (r *UserRepository) UpdateCredentialsAndReplaceSessions(
+	ctx context.Context,
+	id, username, passwordHash string,
+	mustChangePassword bool,
+	updatedAt time.Time,
+	newSess domain.Session,
+) (domain.User, error) {
+	tx, err := r.db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return domain.User{}, fmt.Errorf("begin update credentials tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	mcp := 0
+	if mustChangePassword {
+		mcp = 1
+	}
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE users
+		 SET username = ?, password_hash = ?, must_change_password = ?, updated_at = ?
+		 WHERE id = ?`,
+		username,
+		passwordHash,
+		mcp,
+		domain.FormatTime(updatedAt),
+		id,
+	)
+	if err != nil {
+		return domain.User{}, fmt.Errorf("update user credentials: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return domain.User{}, err
+	}
+	if rows == 0 {
+		return domain.User{}, sql.ErrNoRows
+	}
+
+	if err := replaceAllSessionsWithNewTx(ctx, tx, id, newSess); err != nil {
+		return domain.User{}, err
+	}
+
+	row := tx.QueryRowContext(
+		ctx,
+		`SELECT id, username, password_hash, must_change_password, theme_color, theme_mode,
+		        locale, time_format, timezone_offset_min, trash_retention_days, created_at, updated_at
+		 FROM users WHERE id = ?`,
+		id,
+	)
+	updatedUser, err := scanUser(row)
+	if err != nil {
+		return domain.User{}, fmt.Errorf("reload updated user: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return domain.User{}, fmt.Errorf("commit update credentials tx: %w", err)
+	}
+	return updatedUser, nil
+}
+
 // UpdatePreferences persists theme, regional locale, time format, GMT offset, and trash retention settings.
 func (r *UserRepository) UpdatePreferences(
 	ctx context.Context,

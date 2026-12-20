@@ -61,8 +61,9 @@ type PurgeResult struct {
 	OwnerSummaries     []OwnerPurgeSummary
 }
 
-// PlainTextReader reads a file's UTF-8 body for re-indexing on restore (returns empty if non-text or too large).
-type PlainTextReader func(f domain.File) string
+// PlainTextReader reads a file's UTF-8 body for re-indexing on restore (returns empty if non-text or too large,
+// and returns a non-nil error if the underlying physical blob is missing or unreadable).
+type PlainTextReader func(f domain.File) (string, error)
 
 // TrashRepository handles listing, restoring, and permanently purging soft-deleted items.
 type TrashRepository struct {
@@ -263,8 +264,11 @@ func (r *TrashRepository) RestoreFile(ctx context.Context, ownerID, fileID strin
 	f.UpdatedAt = now
 
 	body := ""
-	if f.IsPlainText && readText != nil {
-		body = readText(f)
+	if readText != nil {
+		body, err = readText(f)
+		if err != nil {
+			return domain.File{}, err
+		}
 	}
 	if err := UpsertSearchIndexTx(ctx, tx, f.ID, "file", f.Name, body, ""); err != nil {
 		return domain.File{}, err
@@ -372,8 +376,12 @@ func (r *TrashRepository) RestoreFolder(ctx context.Context, ownerID, folderID s
 
 	for _, fi := range restoredFiles {
 		body := ""
-		if fi.IsPlainText && readText != nil {
-			body = readText(fi)
+		if readText != nil {
+			var rerr error
+			body, rerr = readText(fi)
+			if rerr != nil {
+				return domain.Folder{}, rerr
+			}
 		}
 		if err := UpsertSearchIndexTx(ctx, tx, fi.ID, "file", fi.Name, body, ""); err != nil {
 			return domain.Folder{}, err
@@ -550,8 +558,12 @@ func (r *TrashRepository) RestoreAll(ctx context.Context, ownerID string, now ti
 
 		for _, fi := range cascadedFiles {
 			body := ""
-			if fi.IsPlainText && readText != nil {
-				body = readText(fi)
+			if readText != nil {
+				var rerr error
+				body, rerr = readText(fi)
+				if rerr != nil {
+					return RestoreAllResult{}, rerr
+				}
 			}
 			if err := UpsertSearchIndexTx(ctx, tx, fi.ID, "file", fi.Name, body, ""); err != nil {
 				return RestoreAllResult{}, err
@@ -630,8 +642,12 @@ func (r *TrashRepository) RestoreAll(ctx context.Context, ownerID string, now ti
 		fi.UpdatedAt = now
 
 		body := ""
-		if fi.IsPlainText && readText != nil {
-			body = readText(fi)
+		if readText != nil {
+			var rerr error
+			body, rerr = readText(fi)
+			if rerr != nil {
+				return RestoreAllResult{}, rerr
+			}
 		}
 		if err := UpsertSearchIndexTx(ctx, tx, fi.ID, "file", fi.Name, body, ""); err != nil {
 			return RestoreAllResult{}, err
