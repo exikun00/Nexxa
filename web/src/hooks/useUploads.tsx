@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { apiClient, ApiError } from '../api/apiClient';
+import { useOptionalAuth } from './useAuth';
 import { formatBytes, uploadFileWithProgress, type UploadHandle } from '../features/files/filesApi';
 import { useOptionalToast } from '../components/ui/Toast';
 import { useI18n } from '../i18n';
@@ -115,6 +116,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   const lastProgressFlushRef = useRef<number>(0);
   const lastQuotaToastAtRef = useRef<number>(0);
   const mountedRef = useRef(true);
+  const sessionGenerationRef = useRef(0);
+
+  const auth = useOptionalAuth();
+  const authUserId = auth ? (auth.user?.id ?? null) : undefined;
+  const prevAuthUserIdRef = useRef<string | null | undefined>(authUserId);
 
   const toast = useOptionalToast();
   const { t } = useI18n();
@@ -217,12 +223,14 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       }
 
       const { id: taskId, file, folderId } = nextItem;
+      const runGeneration = sessionGenerationRef.current;
 
       setTasks((prev) =>
         prev.map((t) => (t.id === taskId ? { ...t, status: 'uploading' as const } : t))
       );
 
       const handle = uploadFileWithProgress(file, folderId, (percent) => {
+        if (sessionGenerationRef.current !== runGeneration) return;
         scheduleProgressUpdate(taskId, percent);
       });
       activeHandlesRef.current.set(taskId, handle);
@@ -231,7 +239,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         .then((uploaded) => {
           pendingProgressRef.current.delete(taskId);
           activeHandlesRef.current.delete(taskId);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || sessionGenerationRef.current !== runGeneration) return;
 
           setTasks((prev) =>
             trimFinishedHistory(
@@ -247,7 +255,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         .catch((err: unknown) => {
           pendingProgressRef.current.delete(taskId);
           activeHandlesRef.current.delete(taskId);
-          if (!mountedRef.current) return;
+          if (!mountedRef.current || sessionGenerationRef.current !== runGeneration) return;
 
           const isAborted = err instanceof ApiError && err.code === 'ABORTED';
           const isQuota = isStorageQuotaError(err);
@@ -379,6 +387,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      const runGeneration = sessionGenerationRef.current;
       setPreparingFoldersCount((c) => c + 1);
       try {
         const dirMap = new Map<string, string | null>([['', rootFolderId]]);
@@ -397,6 +406,9 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         };
 
         for (const dirPath of batch.folders) {
+          if (!mountedRef.current || sessionGenerationRef.current !== runGeneration) {
+            return;
+          }
           const { parentPath, name } = splitDirPath(dirPath);
           if (failedDirs.has(parentPath)) {
             failedDirs.add(dirPath);
@@ -409,21 +421,25 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               name,
               parent_id: parentId,
             });
+            if (!mountedRef.current || sessionGenerationRef.current !== runGeneration) {
+              return;
+            }
             dirMap.set(dirPath, created.id);
             const cacheKey = parentId ?? '__root__';
             const cached = existingChildrenCache.get(cacheKey);
             if (cached) {
               cached.push(created);
             }
-            if (mountedRef.current) {
-              folderSeqRef.current += 1;
-              setLastFolderCreated({
-                seq: folderSeqRef.current,
-                parentFolderId: parentId,
-                folder: created,
-              });
-            }
+            folderSeqRef.current += 1;
+            setLastFolderCreated({
+              seq: folderSeqRef.current,
+              parentFolderId: parentId,
+              folder: created,
+            });
           } catch (err) {
+            if (!mountedRef.current || sessionGenerationRef.current !== runGeneration) {
+              return;
+            }
             let finalErr: unknown = err;
 
             if (err instanceof ApiError && (err.status === 409 || err.code === 'NAME_CONFLICT')) {
@@ -492,7 +508,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || sessionGenerationRef.current !== runGeneration) return;
 
         const fileTargets: Array<{ file: File; folderId: string | null }> = [];
         for (const item of batch.files) {
@@ -509,7 +525,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
           enqueueTargets(fileTargets);
         }
       } finally {
-        if (mountedRef.current) {
+        if (mountedRef.current && sessionGenerationRef.current === runGeneration) {
           setPreparingFoldersCount((c) => Math.max(0, c - 1));
         }
       }
@@ -543,6 +559,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const clearAll = useCallback(() => {
+    sessionGenerationRef.current += 1;
     queueRef.current = [];
     canceledIdsRef.current.clear();
     pendingProgressRef.current.clear();
@@ -550,13 +567,30 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       window.clearTimeout(progressTimerRef.current);
       progressTimerRef.current = null;
     }
-    for (const handle of activeHandlesRef.current.values()) {
+    const activeHandles = Array.from(activeHandlesRef.current.values());
+    activeHandlesRef.current.clear();
+    for (const handle of activeHandles) {
       handle.abort();
     }
-    activeHandlesRef.current.clear();
     activeBatchIdRef.current = null;
+    setPreparingFoldersCount(0);
+    setLastCompleted(null);
+    setLastFolderCreated(null);
     setTasks([]);
   }, []);
+
+  // Abort active XHRs and clear all upload state immediately on logout, session revocation, or account switch
+  useEffect(() => {
+    if (authUserId === undefined) return;
+    const prevUserId = prevAuthUserIdRef.current;
+    prevAuthUserIdRef.current = authUserId;
+    if (
+      authUserId === null ||
+      (prevUserId !== undefined && prevUserId !== null && prevUserId !== authUserId)
+    ) {
+      clearAll();
+    }
+  }, [authUserId, clearAll]);
 
   const activeCount = useMemo(
     () => tasks.filter((t) => isTaskActive(t)).length,

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Navigate, useNavigate } from 'react-router-dom';
 import { ShieldAlert } from 'lucide-react';
 import { ApiError } from '../../api/apiClient';
@@ -7,12 +7,12 @@ import { useI18n } from '../../i18n';
 import { NxaLogo } from '../../components/ui/NxaLogo';
 import { Input } from '../../components/ui/Input';
 import { Button } from '../../components/ui/Button';
-import { Badge } from '../../components/ui/Badge';
+import { Badge, Spinner } from '../../components/ui/Badge';
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{3,32}$/;
 
 export function FirstSetupPage() {
-  const { user, updateCredentials, logout } = useAuth();
+  const { user, isLoading, updateCredentials, logout } = useAuth();
   const { t } = useI18n();
   const navigate = useNavigate();
 
@@ -22,6 +22,24 @@ export function FirstSetupPage() {
   const [confirmPassword, setConfirmPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const usernameTouchedRef = useRef(false);
+
+  useEffect(() => {
+    if (!usernameTouchedRef.current && user?.username) {
+      setNewUsername(user.username);
+    }
+  }, [user?.username]);
+
+  if (isLoading) {
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center"
+        style={{ backgroundColor: 'var(--bg-canvas)' }}
+      >
+        <Spinner size="lg" />
+      </div>
+    );
+  }
 
   if (!user) {
     return <Navigate to="/login" replace />;
@@ -114,7 +132,10 @@ export function FirstSetupPage() {
           <Input
             label={t('auth.newUsername')}
             value={newUsername}
-            onChange={(e) => setNewUsername(e.target.value)}
+            onChange={(e) => {
+              usernameTouchedRef.current = true;
+              setNewUsername(e.target.value);
+            }}
             hint={t('auth.usernameHint')}
             required
           />

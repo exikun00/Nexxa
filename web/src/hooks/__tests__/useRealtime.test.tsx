@@ -337,4 +337,131 @@ describe('useRealtime', () => {
       vi.useRealTimers();
     }
   });
+
+  it('does not emit resync_required on initial connect, emits it on JWT rotation and network reconnect, and resets cleanly on logout', async () => {
+    const encoder = new TextEncoder();
+    const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+    const abortSignals: AbortSignal[] = [];
+
+    vi.spyOn(window, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('/api/v1/events')) {
+        if (init?.signal) {
+          abortSignals.push(init.signal);
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controllers.push(controller);
+            controller.enqueue(encoder.encode('event: connected\ndata: {"status":"active"}\n\n'));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const onResync = vi.fn();
+    let latestConnected = false;
+
+    function Subscriber() {
+      const { isConnected, subscribe } = useRealtime();
+      latestConnected = isConnected;
+      useEffect(() => subscribe('resync_required', onResync), [subscribe]);
+      return null;
+    }
+
+    const { rerender } = render(
+      <RealtimeProvider
+        userId="u1"
+        tokenVersion={0}
+        onSessionRevoked={vi.fn()}
+        onPreferencesUpdated={vi.fn()}
+      >
+        <Subscriber />
+      </RealtimeProvider>
+    );
+
+    // 1. Initial connection opens cleanly without emitting resync_required
+    await waitFor(() => {
+      expect(controllers).toHaveLength(1);
+      expect(latestConnected).toBe(true);
+    });
+    expect(onResync).not.toHaveBeenCalled();
+
+    // 2. JWT rotation (~15 min): accessToken rotates -> tokenVersion increments -> reconnect emits resync_required
+    apiClient.setAccessToken('rotated-jwt-2');
+    rerender(
+      <RealtimeProvider
+        userId="u1"
+        tokenVersion={1}
+        onSessionRevoked={vi.fn()}
+        onPreferencesUpdated={vi.fn()}
+      >
+        <Subscriber />
+      </RealtimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(controllers).toHaveLength(2);
+      expect(onResync).toHaveBeenCalledTimes(1);
+    });
+    expect(abortSignals[0]?.aborted).toBe(true);
+    expect(onResync).toHaveBeenLastCalledWith({
+      type: 'resync_required',
+      data: { reason: 'reconnected' },
+    });
+
+    // 3. Stream drops (EOF) and reconnects -> emits resync_required again
+    act(() => {
+      controllers[1].close();
+    });
+
+    await waitFor(
+      () => {
+        expect(controllers).toHaveLength(3);
+        expect(onResync).toHaveBeenCalledTimes(2);
+      },
+      { timeout: 4000 }
+    );
+
+    // 4. Logout (userId -> null) aborts active stream, marks disconnected, and resets hasConnectedOnce
+    apiClient.setAccessToken(null);
+    rerender(
+      <RealtimeProvider
+        userId={null}
+        tokenVersion={2}
+        onSessionRevoked={vi.fn()}
+        onPreferencesUpdated={vi.fn()}
+      >
+        <Subscriber />
+      </RealtimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(latestConnected).toBe(false);
+      expect(abortSignals[2]?.aborted).toBe(true);
+    });
+
+    // 5. Fresh login after logout must NOT emit a spurious resync_required on its first connection
+    apiClient.setAccessToken('fresh-login-jwt');
+    rerender(
+      <RealtimeProvider
+        userId="u1"
+        tokenVersion={3}
+        onSessionRevoked={vi.fn()}
+        onPreferencesUpdated={vi.fn()}
+      >
+        <Subscriber />
+      </RealtimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(controllers).toHaveLength(4);
+      expect(latestConnected).toBe(true);
+    });
+    expect(onResync).toHaveBeenCalledTimes(2);
+  });
 });

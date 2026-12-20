@@ -1,5 +1,5 @@
-import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { UNSAFE_NavigationContext, useNavigate, useParams } from 'react-router-dom';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useBlocker, useNavigate, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -57,8 +57,27 @@ function isSameNoteContent(
 
 export const LARGE_NOTE_THRESHOLD = 500_000;
 export const NOTES_PAGE_SIZE = 50;
+export const KEEPALIVE_MAX_BYTES = 60 * 1024;
 const NOTES_MAX_BACKEND_LIMIT = 200;
 const EXCERPT_SCAN_LIMIT = 2048;
+
+const MARKDOWN_COMPONENTS: React.ComponentProps<typeof ReactMarkdown>['components'] = {
+  a: ({ node: _node, href, children, ...props }) => {
+    const isHashAnchor = typeof href === 'string' && href.startsWith('#');
+    if (isHashAnchor) {
+      return (
+        <a href={href} {...props}>
+          {children}
+        </a>
+      );
+    }
+    return (
+      <a href={href} target="_blank" rel="noopener noreferrer" {...props}>
+        {children}
+      </a>
+    );
+  },
+};
 
 function mergeNotesUnique(existing: NoteSummary[], incoming: NoteSummary[]): NoteSummary[] {
   const seen = new Set(existing.map((n) => n.id));
@@ -109,7 +128,6 @@ export function stripMarkdownExcerpt(content: string, maxChars = 200): string {
 export function NotesPage() {
   const { noteId } = useParams<{ noteId?: string }>();
   const navigate = useNavigate();
-  const navigationContext = useContext(UNSAFE_NavigationContext);
   const { notify } = useToast();
   const prefs = usePreferences();
   const realtime = useOptionalRealtime();
@@ -163,7 +181,7 @@ export function NotesPage() {
   const listRequestIdRef = useRef(0);
   const lastSavedRef = useRef<SavedNoteSnapshot | null>(null);
   const lastSavedByNoteRef = useRef<Map<string, SavedNoteSnapshot>>(new Map());
-  const lastKeepaliveFlushRef = useRef<{
+  const lastExitFlushRef = useRef<{
     id: string;
     title: string;
     content: string;
@@ -347,8 +365,8 @@ export function NotesPage() {
         };
         lastSavedRef.current = snapshot;
         lastSavedByNoteRef.current.set(detail.id, snapshot);
-        if (lastKeepaliveFlushRef.current?.id === detail.id) {
-          lastKeepaliveFlushRef.current = null;
+        if (lastExitFlushRef.current?.id === detail.id) {
+          lastExitFlushRef.current = null;
         }
       } catch (err) {
         if (!silent) {
@@ -430,10 +448,11 @@ export function NotesPage() {
       nextTags: string[],
       nextPinned: boolean,
       forceOverwrite = false,
-      options?: { keepalive?: boolean }
+      options?: { keepalive?: boolean; bestEffort?: boolean }
     ): Promise<boolean> => {
       const keepalive = Boolean(options?.keepalive);
-      if (!keepalive && activeNoteIdRef.current && activeNoteIdRef.current !== id) {
+      const bestEffort = Boolean(options?.bestEffort || options?.keepalive);
+      if (!bestEffort && activeNoteIdRef.current && activeNoteIdRef.current !== id) {
         return false;
       }
 
@@ -449,7 +468,7 @@ export function NotesPage() {
           }
         }
 
-        if (!keepalive && activeNoteIdRef.current && activeNoteIdRef.current !== id) {
+        if (!bestEffort && activeNoteIdRef.current && activeNoteIdRef.current !== id) {
           return false;
         }
 
@@ -458,7 +477,7 @@ export function NotesPage() {
           (activeNoteIdRef.current === id ? lastSavedRef.current : null);
 
         if (
-          keepalive &&
+          bestEffort &&
           !forceOverwrite &&
           savedBaseline &&
           isSameNoteContent(savedBaseline, {
@@ -559,8 +578,8 @@ export function NotesPage() {
           );
           return true;
         } catch (err) {
-          if (lastKeepaliveFlushRef.current?.id === id) {
-            lastKeepaliveFlushRef.current = null;
+          if (lastExitFlushRef.current?.id === id) {
+            lastExitFlushRef.current = null;
           }
           if (!isMountedRef.current || activeNoteIdRef.current !== id) {
             return false;
@@ -617,7 +636,7 @@ export function NotesPage() {
     );
   }, [clearAutosaveTimer, hasUnsavedChanges, persistNote]);
 
-  const flushDirtyWithKeepalive = useCallback(() => {
+  const flushDirtyForPageExit = useCallback(() => {
     const note = activeNoteRef.current;
     if (!note || conflictOpenRef.current || !hasUnsavedChanges()) return;
 
@@ -626,7 +645,7 @@ export function NotesPage() {
     const currentTags = [...tagsRef.current];
     const currentPinned = isPinnedRef.current;
 
-    const lastFlushed = lastKeepaliveFlushRef.current;
+    const lastFlushed = lastExitFlushRef.current;
     if (
       lastFlushed &&
       lastFlushed.id === note.id &&
@@ -640,7 +659,7 @@ export function NotesPage() {
       return;
     }
 
-    lastKeepaliveFlushRef.current = {
+    lastExitFlushRef.current = {
       id: note.id,
       title: cleanTitle,
       content: currentContent,
@@ -648,14 +667,36 @@ export function NotesPage() {
       isPinned: currentPinned,
     };
 
+    const savedBaseline =
+      lastSavedByNoteRef.current.get(note.id) ??
+      (activeNoteIdRef.current === note.id ? lastSavedRef.current : null);
+    const bodyForSize: Record<string, unknown> = {
+      title: cleanTitle,
+      content: currentContent,
+      tags: currentTags,
+      is_pinned: currentPinned,
+    };
+    if (savedBaseline) {
+      if (typeof savedBaseline.version === 'number') {
+        bodyForSize.expected_version = savedBaseline.version;
+      }
+      if (savedBaseline.updatedAt) {
+        bodyForSize.expected_updated_at = savedBaseline.updatedAt;
+      }
+    }
+
+    const payloadBytes = new TextEncoder().encode(JSON.stringify(bodyForSize)).byteLength;
+    const useKeepalive = payloadBytes <= KEEPALIVE_MAX_BYTES;
+
     clearAutosaveTimer();
     void persistNote(note.id, titleRef.current, currentContent, currentTags, currentPinned, false, {
-      keepalive: true,
+      keepalive: useKeepalive,
+      bestEffort: true,
     });
   }, [clearAutosaveTimer, hasUnsavedChanges, persistNote, t]);
 
-  const flushDirtyWithKeepaliveRef = useRef(flushDirtyWithKeepalive);
-  flushDirtyWithKeepaliveRef.current = flushDirtyWithKeepalive;
+  const flushDirtyForPageExitRef = useRef(flushDirtyForPageExit);
+  flushDirtyForPageExitRef.current = flushDirtyForPageExit;
 
   const navigateWithFlush = useCallback(
     async (to: string, options?: { replace?: boolean }) => {
@@ -682,68 +723,67 @@ export function NotesPage() {
     [flushActiveNote, hasUnsavedChanges, navigate]
   );
 
-  // Flush dirty edits before allowing internal router navigation away from the active note
+  // Flush dirty edits via normal fetch (no 64 KiB keepalive limit) before allowing Data Router navigation
+  const shouldBlockNavigation = useCallback(
+    ({
+      currentLocation,
+      nextLocation,
+    }: {
+      currentLocation: { pathname: string; search: string; hash: string };
+      nextLocation: { pathname: string; search: string; hash: string };
+    }) => {
+      if (bypassNavigationGuardRef.current) return false;
+      if (
+        currentLocation.pathname === nextLocation.pathname &&
+        currentLocation.search === nextLocation.search &&
+        currentLocation.hash === nextLocation.hash
+      ) {
+        return false;
+      }
+      if (!activeNoteRef.current) return false;
+      return hasUnsavedChanges() || saveStatusRef.current === 'saving';
+    },
+    [hasUnsavedChanges]
+  );
+
+  const blocker = useBlocker(shouldBlockNavigation);
+  const blockerRef = useRef(blocker);
+  blockerRef.current = blocker;
+
   useEffect(() => {
-    const navigator = navigationContext?.navigator;
-    if (!navigator) return;
-
-    const origPush = navigator.push;
-    const origReplace = navigator.replace;
-    const origGo = navigator.go;
-
-    const guardNavigation =
-      <T extends unknown[]>(origFn: (...args: T) => void) =>
-      (...args: T) => {
-        if (
-          bypassNavigationGuardRef.current ||
-          !activeNoteRef.current ||
-          (!hasUnsavedChanges() && saveStatusRef.current !== 'saving')
-        ) {
-          origFn.apply(navigator, args);
-          return;
+    if (blocker.state !== 'blocked') return;
+    if (flushingNavigationRef.current) return;
+    flushingNavigationRef.current = true;
+    void flushActiveNote()
+      .then((ok) => {
+        const currentBlocker = blockerRef.current;
+        if (!isMountedRef.current || currentBlocker.state !== 'blocked') return;
+        if (ok) {
+          currentBlocker.proceed();
+        } else {
+          currentBlocker.reset();
         }
-        if (flushingNavigationRef.current) return;
-        flushingNavigationRef.current = true;
-        void flushActiveNote()
-          .then((ok) => {
-            if (!ok) return;
-            bypassNavigationGuardRef.current = true;
-            try {
-              origFn.apply(navigator, args);
-            } finally {
-              bypassNavigationGuardRef.current = false;
-            }
-          })
-          .finally(() => {
-            flushingNavigationRef.current = false;
-          });
-      };
+      })
+      .finally(() => {
+        flushingNavigationRef.current = false;
+      });
+  }, [blocker.state, flushActiveNote]);
 
-    navigator.push = guardNavigation(origPush);
-    navigator.replace = guardNavigation(origReplace);
-    navigator.go = guardNavigation(origGo);
-
-    return () => {
-      navigator.push = origPush;
-      navigator.replace = origReplace;
-      navigator.go = origGo;
-    };
-  }, [navigationContext, flushActiveNote, hasUnsavedChanges]);
-
-  // Flush dirty edits with keepalive on browser Back/Forward (popstate) before router unmounts or switches notes
+  // Best-effort flush on tab close / pagehide (keepalive ONLY when UTF-8 payload <= 60 KiB)
   useEffect(() => {
-    const onPopState = () => {
-      flushDirtyWithKeepaliveRef.current();
+    const onPageHide = () => {
+      flushDirtyForPageExitRef.current();
     };
-    window.addEventListener('popstate', onPopState, true);
-    return () => window.removeEventListener('popstate', onPopState, true);
+    window.addEventListener('pagehide', onPageHide);
+    return () => window.removeEventListener('pagehide', onPageHide);
   }, []);
 
   // Warn before closing tab with unsaved note changes
   useEffect(() => {
-    if (saveStatus !== 'dirty') return;
+    if (saveStatus !== 'dirty' && saveStatus !== 'saving') return;
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
+      e.returnValue = '';
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
@@ -771,7 +811,7 @@ export function NotesPage() {
         window.clearTimeout(listRefreshTimer.current);
         listRefreshTimer.current = null;
       }
-      flushDirtyWithKeepaliveRef.current();
+      flushDirtyForPageExitRef.current();
     };
   }, [clearAutosaveTimer]);
 
@@ -1371,7 +1411,9 @@ export function NotesPage() {
                   }}
                 >
                   {content.trim() ? (
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{content}</ReactMarkdown>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+                      {content}
+                    </ReactMarkdown>
                   ) : (
                     <p className="text-xs italic m-0" style={{ color: 'var(--text-muted)' }}>
                       {t('notes.previewPlaceholder')}

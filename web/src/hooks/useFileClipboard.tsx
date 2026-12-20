@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useOptionalAuth } from './useAuth';
 
 export interface ClipboardItemRef {
   type: 'file' | 'folder';
@@ -23,6 +24,10 @@ const FileClipboardContext = createContext<FileClipboardContextValue | null>(nul
 export function FileClipboardProvider({ children }: { children: React.ReactNode }) {
   const [clipboard, setClipboardState] = useState<FileClipboardState | null>(null);
 
+  const auth = useOptionalAuth();
+  const authUserId = auth ? (auth.user?.id ?? null) : undefined;
+  const prevAuthUserIdRef = useRef<string | null | undefined>(authUserId);
+
   const setClipboard = useCallback((state: FileClipboardState | null) => {
     setClipboardState(state && state.items.length > 0 ? state : null);
   }, []);
@@ -30,6 +35,19 @@ export function FileClipboardProvider({ children }: { children: React.ReactNode 
   const clearClipboard = useCallback(() => {
     setClipboardState(null);
   }, []);
+
+  // Clear private clipboard references immediately on logout, session revocation, or account switch
+  useEffect(() => {
+    if (authUserId === undefined) return;
+    const prevUserId = prevAuthUserIdRef.current;
+    prevAuthUserIdRef.current = authUserId;
+    if (
+      authUserId === null ||
+      (prevUserId !== undefined && prevUserId !== null && prevUserId !== authUserId)
+    ) {
+      clearClipboard();
+    }
+  }, [authUserId, clearClipboard]);
 
   return (
     <FileClipboardContext.Provider value={{ clipboard, setClipboard, clearClipboard }}>

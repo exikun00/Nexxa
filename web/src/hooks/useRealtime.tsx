@@ -81,6 +81,8 @@ export function RealtimeProvider({
 }: RealtimeProviderProps) {
   const [isConnected, setIsConnected] = useState(false);
   const listenersRef = useRef<Map<string, Set<RealtimeEventHandler>>>(new Map());
+  const hasConnectedOnceRef = useRef(false);
+  const connectedUserIdRef = useRef<string | null>(null);
 
   const onSessionRevokedRef = useRef(onSessionRevoked);
   onSessionRevokedRef.current = onSessionRevoked;
@@ -143,8 +145,16 @@ export function RealtimeProvider({
   }, []);
 
   useEffect(() => {
+    if (connectedUserIdRef.current !== userId) {
+      hasConnectedOnceRef.current = false;
+      connectedUserIdRef.current = userId;
+    }
+
     const token = apiClient.getAccessToken();
     if (!userId || !token) {
+      if (!userId) {
+        hasConnectedOnceRef.current = false;
+      }
       setIsConnected(false);
       return;
     }
@@ -285,6 +295,11 @@ export function RealtimeProvider({
 
         backoffMs = 1500;
         setIsConnected(true);
+        if (hasConnectedOnceRef.current) {
+          emitEvent('resync_required', { reason: 'reconnected' });
+        } else {
+          hasConnectedOnceRef.current = true;
+        }
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';

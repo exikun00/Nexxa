@@ -1,10 +1,13 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import { MAX_CONCURRENT_UPLOADS, MAX_RECENT_HISTORY, UploadProvider, useUploads } from '../useUploads';
+import { FileClipboardProvider, useFileClipboard } from '../useFileClipboard';
+import { AuthProvider, useAuth } from '../useAuth';
+import { ThemeProvider } from '../useTheme';
 import { ToastProvider } from '../../components/ui/Toast';
 import { apiClient, ApiError } from '../../api/apiClient';
 import * as filesApi from '../../features/files/filesApi';
-import type { FileItem } from '../../types/api';
+import type { FileItem, UserProfile } from '../../types/api';
 
 function makeFileItem(id: string, name: string, folderId: string | null = null): FileItem {
   return {
@@ -549,5 +552,213 @@ describe('useUploads & uploadFileWithProgress stability', () => {
     await waitFor(() => {
       expect(uploadCalls).toEqual([{ name: 'archivo.txt', folderId: 'existing-compartida' }]);
     });
+  });
+
+  it('aborts active XHR uploads, clears upload queue, and clears FileClipboardProvider on logout or session revocation', async () => {
+    const authUser: UserProfile = {
+      id: 'user-logout-1',
+      username: 'angel',
+      must_change_password: false,
+      theme_color: 'periwinkle',
+      theme_mode: 'light',
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+
+    vi.spyOn(apiClient, 'refreshSession').mockImplementation(async () => {
+      apiClient.setAccessToken('active-jwt');
+      return {
+        access_token: 'active-jwt',
+        expires_in_seconds: 900,
+        user: authUser,
+      };
+    });
+    vi.spyOn(apiClient, 'post').mockResolvedValue(undefined);
+
+    const abortSpies: Array<ReturnType<typeof vi.fn>> = [];
+    const uploadSpy = vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation(() => {
+      let rejectFn!: (err: Error) => void;
+      const promise = new Promise<FileItem>((_resolve, reject) => {
+        rejectFn = reject;
+      });
+      const abort = vi.fn(() => {
+        rejectFn(new ApiError(0, 'ABORTED', 'Subida cancelada.'));
+      });
+      abortSpies.push(abort);
+      return { promise, abort };
+    });
+
+    let latestAuth!: ReturnType<typeof useAuth>;
+    let latestUploads!: ReturnType<typeof useUploads>;
+    let latestClipboard!: ReturnType<typeof useFileClipboard>;
+
+    function Harness() {
+      latestAuth = useAuth();
+      latestUploads = useUploads();
+      latestClipboard = useFileClipboard();
+      return (
+        <div>
+          <span data-testid="user-id">{latestAuth.user?.id ?? 'none'}</span>
+          <span data-testid="tasks-count">{latestUploads.tasks.length}</span>
+          <span data-testid="active-count">{latestUploads.activeCount}</span>
+          <span data-testid="clipboard-count">{latestClipboard.clipboard?.items.length ?? 0}</span>
+        </div>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <UploadProvider>
+              <FileClipboardProvider>
+                <Harness />
+              </FileClipboardProvider>
+            </UploadProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </ToastProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('user-id')).toHaveTextContent('user-logout-1');
+    });
+
+    // Enqueue 5 files (3 active XHRs + 2 queued) and populate clipboard with private file reference
+    act(() => {
+      latestUploads.enqueueFiles(
+        Array.from({ length: 5 }, (_, i) => new File(['secret'], `private-${i + 1}.pdf`)),
+        'private-folder-1'
+      );
+      latestClipboard.setClipboard({
+        mode: 'cut',
+        items: [
+          {
+            type: 'file',
+            id: 'secret-file-1',
+            name: 'bank-statement.pdf',
+            sourceFolderId: 'private-folder-1',
+          },
+        ],
+      });
+    });
+
+    expect(uploadSpy).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId('tasks-count')).toHaveTextContent('5');
+    expect(screen.getByTestId('active-count')).toHaveTextContent('5');
+    expect(screen.getByTestId('clipboard-count')).toHaveTextContent('1');
+
+    // Trigger logout -> active XHRs must be aborted, queued items never started, tasks and clipboard emptied
+    await act(async () => {
+      await latestAuth.logout();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('user-id')).toHaveTextContent('none');
+      expect(screen.getByTestId('tasks-count')).toHaveTextContent('0');
+      expect(screen.getByTestId('active-count')).toHaveTextContent('0');
+      expect(screen.getByTestId('clipboard-count')).toHaveTextContent('0');
+    });
+
+    expect(abortSpies).toHaveLength(3);
+    for (const spy of abortSpies) {
+      expect(spy).toHaveBeenCalledTimes(1);
+    }
+    // The 2 queued files must NOT have been started after aborting the 3 active ones
+    expect(uploadSpy).toHaveBeenCalledTimes(3);
+    expect(latestClipboard.clipboard).toBeNull();
+  });
+
+  it('aborts active XHR uploads and clears clipboard immediately on unauthorized session revocation', async () => {
+    const authUser: UserProfile = {
+      id: 'user-revoked-1',
+      username: 'angel',
+      must_change_password: false,
+      theme_color: 'periwinkle',
+      theme_mode: 'light',
+      created_at: '2026-12-11T00:00:00Z',
+      updated_at: '2026-12-11T00:00:00Z',
+    };
+
+    vi.spyOn(apiClient, 'refreshSession').mockImplementation(async () => {
+      apiClient.setAccessToken('revokable-jwt');
+      return {
+        access_token: 'revokable-jwt',
+        expires_in_seconds: 900,
+        user: authUser,
+      };
+    });
+
+    const abortSpy = vi.fn();
+    vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation(() => {
+      let rejectFn!: (err: Error) => void;
+      const promise = new Promise<FileItem>((_resolve, reject) => {
+        rejectFn = reject;
+      });
+      return {
+        promise,
+        abort: () => {
+          abortSpy();
+          rejectFn(new ApiError(0, 'ABORTED', 'Subida cancelada.'));
+        },
+      };
+    });
+
+    let latestUploads!: ReturnType<typeof useUploads>;
+    let latestClipboard!: ReturnType<typeof useFileClipboard>;
+
+    function Harness() {
+      const { user } = useAuth();
+      latestUploads = useUploads();
+      latestClipboard = useFileClipboard();
+      return (
+        <div>
+          <span data-testid="revoked-user">{user?.id ?? 'none'}</span>
+          <span data-testid="revoked-tasks">{latestUploads.tasks.length}</span>
+          <span data-testid="revoked-clip">{latestClipboard.clipboard?.items.length ?? 0}</span>
+        </div>
+      );
+    }
+
+    render(
+      <ToastProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <UploadProvider>
+              <FileClipboardProvider>
+                <Harness />
+              </FileClipboardProvider>
+            </UploadProvider>
+          </AuthProvider>
+        </ThemeProvider>
+      </ToastProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('revoked-user')).toHaveTextContent('user-revoked-1');
+    });
+
+    act(() => {
+      latestUploads.enqueueFiles([new File(['top-secret'], 'keys.txt')], null);
+      latestClipboard.setClipboard({
+        mode: 'copy',
+        items: [{ type: 'file', id: 'f-secret', name: 'keys.txt', sourceFolderId: null }],
+      });
+    });
+
+    expect(screen.getByTestId('revoked-tasks')).toHaveTextContent('1');
+    expect(screen.getByTestId('revoked-clip')).toHaveTextContent('1');
+
+    act(() => {
+      apiClient.triggerUnauthorized('session_revoked');
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('revoked-user')).toHaveTextContent('none');
+      expect(screen.getByTestId('revoked-tasks')).toHaveTextContent('0');
+      expect(screen.getByTestId('revoked-clip')).toHaveTextContent('0');
+    });
+    expect(abortSpy).toHaveBeenCalledTimes(1);
+    expect(latestClipboard.clipboard).toBeNull();
   });
 });

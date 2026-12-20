@@ -1,11 +1,33 @@
 import React from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor } from '@testing-library/react';
-import { App, AppProviders } from '../App';
+import { RouterProvider } from 'react-router-dom';
+import { App, AppProviders, createAppRouter } from '../App';
 import { apiClient } from '../api/apiClient';
 import { useI18n } from '../i18n';
 import { useFileHistory } from '../hooks/useFileHistory';
 import type { UserProfile } from '../types/api';
+
+// Harmonize jsdom's AbortSignal with Node/undici's Request used internally by React Router v7 Data Router.
+const NativeRequest = globalThis.Request;
+if (typeof NativeRequest === 'function' && typeof AbortController === 'function') {
+  try {
+    new NativeRequest('http://localhost/', { signal: new AbortController().signal });
+  } catch {
+    class JsdomCompatibleRequest extends NativeRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        if (init?.signal) {
+          const { signal, ...rest } = init;
+          super(input, rest);
+          Object.defineProperty(this, 'signal', { value: signal, configurable: true });
+          return;
+        }
+        super(input, init);
+      }
+    }
+    globalThis.Request = JsdomCompatibleRequest as typeof Request;
+  }
+}
 
 const mockUser: UserProfile = {
   id: 'user-app-1',
@@ -198,5 +220,18 @@ describe('App providers & global contextmenu suppression', () => {
     const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
     document.body.dispatchEvent(event);
     expect(event.defaultPrevented).toBe(true);
+  });
+
+  it('creates a Data Router via createAppRouter(initialEntries) supporting RouterProvider routes', async () => {
+    vi.spyOn(apiClient, 'refreshSession').mockResolvedValue(null);
+    const router = createAppRouter(['/login']);
+
+    render(
+      <AppProviders>
+        <RouterProvider router={router} />
+      </AppProviders>
+    );
+
+    expect(await screen.findByLabelText(/^usuario$/i)).toBeInTheDocument();
   });
 });
