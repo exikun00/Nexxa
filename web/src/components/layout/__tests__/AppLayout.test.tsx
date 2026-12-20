@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { AppLayout } from '../AppLayout';
@@ -26,6 +26,7 @@ function renderAppLayout(initialEntry = '/files') {
                   <Route path="/shares" element={<div>Vista Compartidos</div>} />
                   <Route path="/trash" element={<div>Vista Papelera</div>} />
                   <Route path="/settings" element={<div>Vista Ajustes</div>} />
+                  <Route path="/search" element={<div>Vista Buscar</div>} />
                 </Route>
               </Routes>
             </UploadProvider>
@@ -136,5 +137,199 @@ describe('AppLayout navigation without anchor href hover previews', () => {
 
     await user.click(screen.getByRole('button', { name: 'Switch ES' }));
     expect(screen.getByRole('button', { name: 'Archivos' })).toBeInTheDocument();
+  });
+});
+
+describe('AppLayout mobile drawer smooth animation and accessibility', () => {
+  const originalInnerWidth = window.innerWidth;
+
+  beforeEach(() => {
+    vi.restoreAllMocks();
+    document.body.style.overflow = '';
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 390,
+    });
+    vi.spyOn(apiClient, 'refreshSession').mockResolvedValue({
+      access_token: 'jwt-1',
+      expires_in_seconds: 900,
+      user: {
+        id: 'u1',
+        username: 'angel',
+        must_change_password: false,
+        theme_color: 'periwinkle',
+        theme_mode: 'light',
+        created_at: '2026-12-08T00:00:00Z',
+        updated_at: '2026-12-08T00:00:00Z',
+      },
+    });
+    vi.spyOn(window, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+  });
+
+  afterEach(() => {
+    document.body.style.overflow = '';
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: originalInnerWidth,
+    });
+    localStorage.removeItem(LOCALE_STORAGE_KEY);
+    vi.restoreAllMocks();
+  });
+
+  it('keeps the mobile drawer continuously mounted and animates transform/opacity classes on open and close via X button, backdrop click, and Escape', async () => {
+    const user = userEvent.setup();
+    document.body.style.overflow = 'auto';
+    renderAppLayout('/files');
+
+    expect(await screen.findByText('Vista Archivos')).toBeInTheDocument();
+
+    const openBtn = screen.getByRole('button', { name: 'Abrir menú' });
+    const overlay = screen.getByTestId('mobile-drawer-overlay');
+    const backdrop = screen.getByTestId('mobile-drawer-backdrop');
+    const drawer = document.getElementById('nexxa-mobile-drawer');
+
+    expect(drawer).not.toBeNull();
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(openBtn).toHaveAttribute('aria-controls', 'nexxa-mobile-drawer');
+
+    // Closed state: continuously mounted with off-screen transform, zero opacity, inert & aria-hidden
+    expect(overlay).toHaveClass('pointer-events-none');
+    expect(overlay).toHaveAttribute('aria-hidden', 'true');
+    expect(overlay).toHaveAttribute('inert');
+    expect(backdrop).toHaveClass('transition-opacity', 'duration-200', 'ease-out', 'opacity-0');
+    expect(drawer).toHaveClass(
+      'transition-transform',
+      'duration-250',
+      'will-change-transform',
+      '-translate-x-full'
+    );
+    expect(drawer).not.toHaveClass('translate-x-0');
+    expect(drawer).toHaveAttribute('role', 'dialog');
+    expect(drawer).not.toHaveAttribute('aria-modal');
+    expect(drawer).toHaveAttribute('aria-hidden', 'true');
+    expect(document.body.style.overflow).toBe('auto');
+
+    // Open mobile drawer
+    await user.click(openBtn);
+
+    expect(openBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(overlay).toHaveClass('pointer-events-auto');
+    expect(overlay).not.toHaveClass('pointer-events-none');
+    expect(overlay).toHaveAttribute('aria-hidden', 'false');
+    expect(overlay).not.toHaveAttribute('inert');
+    expect(backdrop).toHaveClass('transition-opacity', 'opacity-100');
+    expect(backdrop).not.toHaveClass('opacity-0');
+    expect(drawer).toHaveClass('transition-transform', 'translate-x-0');
+    expect(drawer).not.toHaveClass('-translate-x-full');
+    expect(drawer).toHaveAttribute('aria-modal', 'true');
+    expect(drawer).toHaveAttribute('aria-hidden', 'false');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    // 1. Close via X button — node stays mounted and animates back to closed state
+    const closeBtn = within(drawer!).getByRole('button', { name: 'Cerrar menú' });
+    await user.click(closeBtn);
+
+    expect(document.getElementById('nexxa-mobile-drawer')).toBe(drawer);
+    expect(openBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(overlay).toHaveClass('pointer-events-none');
+    expect(overlay).toHaveAttribute('aria-hidden', 'true');
+    expect(overlay).toHaveAttribute('inert');
+    expect(backdrop).toHaveClass('opacity-0');
+    expect(drawer).toHaveClass('-translate-x-full');
+    expect(drawer).toHaveAttribute('aria-hidden', 'true');
+    expect(drawer).not.toHaveAttribute('aria-modal');
+    expect(document.body.style.overflow).toBe('auto');
+
+    // 2. Re-open and close via backdrop click
+    await user.click(openBtn);
+    expect(drawer).toHaveClass('translate-x-0');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await user.click(backdrop);
+    expect(document.getElementById('nexxa-mobile-drawer')).toBe(drawer);
+    expect(drawer).toHaveClass('-translate-x-full');
+    expect(overlay).toHaveAttribute('aria-hidden', 'true');
+    expect(overlay).toHaveAttribute('inert');
+    expect(backdrop).toHaveClass('opacity-0');
+    expect(document.body.style.overflow).toBe('auto');
+
+    // 3. Re-open and close via Escape key
+    await user.click(openBtn);
+    expect(drawer).toHaveClass('translate-x-0');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await user.keyboard('{Escape}');
+    expect(document.getElementById('nexxa-mobile-drawer')).toBe(drawer);
+    expect(drawer).toHaveClass('-translate-x-full');
+    expect(overlay).toHaveAttribute('aria-hidden', 'true');
+    expect(overlay).toHaveAttribute('inert');
+    expect(backdrop).toHaveClass('opacity-0');
+    expect(document.body.style.overflow).toBe('auto');
+  });
+
+  it('auto-closes the mobile drawer and restores body overflow on desktop resize, route navigation, and unmount', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppLayout('/files');
+
+    expect(await screen.findByText('Vista Archivos')).toBeInTheDocument();
+
+    const openBtn = screen.getByRole('button', { name: 'Abrir menú' });
+    const overlay = screen.getByTestId('mobile-drawer-overlay');
+    const drawer = document.getElementById('nexxa-mobile-drawer')!;
+
+    // Open and navigate via drawer item (route change auto-closes drawer)
+    await user.click(openBtn);
+    expect(drawer).toHaveClass('translate-x-0');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await user.click(within(drawer).getByRole('button', { name: 'Notas' }));
+    expect(await screen.findByText('Vista Notas')).toBeInTheDocument();
+    expect(drawer).toHaveClass('-translate-x-full');
+    expect(overlay).toHaveAttribute('aria-hidden', 'true');
+    expect(document.body.style.overflow).toBe('');
+
+    // Open and trigger route change via Ctrl+K (exercises location.pathname effect directly)
+    await user.click(openBtn);
+    expect(drawer).toHaveClass('translate-x-0');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    await user.keyboard('{Control>}k{/Control}');
+    expect(await screen.findByText('Vista Buscar')).toBeInTheDocument();
+    expect(drawer).toHaveClass('-translate-x-full');
+    expect(overlay).toHaveAttribute('aria-hidden', 'true');
+    expect(document.body.style.overflow).toBe('');
+
+    // Open and resize viewport to desktop (>= 768px)
+    await user.click(openBtn);
+    expect(drawer).toHaveClass('translate-x-0');
+    expect(document.body.style.overflow).toBe('hidden');
+
+    act(() => {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        writable: true,
+        value: 1024,
+      });
+      fireEvent(window, new Event('resize'));
+    });
+
+    expect(drawer).toHaveClass('-translate-x-full');
+    expect(overlay).toHaveAttribute('aria-hidden', 'true');
+    expect(document.body.style.overflow).toBe('');
+
+    // Open and unmount while open -> body overflow must still be restored
+    Object.defineProperty(window, 'innerWidth', {
+      configurable: true,
+      writable: true,
+      value: 390,
+    });
+    document.body.style.overflow = 'scroll';
+    await user.click(openBtn);
+    expect(document.body.style.overflow).toBe('hidden');
+
+    unmount();
+    expect(document.body.style.overflow).toBe('scroll');
   });
 });
