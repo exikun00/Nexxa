@@ -306,8 +306,53 @@ describe('SettingsPage', () => {
     await user.click(mintBtn);
 
     expect(await screen.findByText('No se pudo guardar el tema en el servidor.')).toBeInTheDocument();
+    expect(screen.getAllByText('No se pudo guardar el tema en el servidor.')).toHaveLength(1);
     expect(periwinkleBtn).toHaveAttribute('aria-pressed', 'true');
     expect(mintBtn).toHaveAttribute('aria-pressed', 'false');
     expect(document.documentElement.dataset.theme).toBe('periwinkle');
+  });
+
+  it('emits strictly 1 error toast (no double toast) and rolls back when ToastProvider wraps ThemeProvider as in App', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') return mockStorageStats;
+      return { items: [] };
+    });
+    vi.spyOn(apiClient, 'patch')
+      .mockRejectedValueOnce(new ApiError(500, 'PREFS_ERROR', 'Fallo guardando color.'))
+      .mockRejectedValueOnce(new ApiError(503, 'PREFS_ERROR', 'Fallo guardando modo.'));
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter>
+        <ToastProvider>
+          <ThemeProvider>
+            <AuthProvider>
+              <I18nProvider>
+                <SettingsPage />
+              </I18nProvider>
+            </AuthProvider>
+          </ThemeProvider>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    const periwinkleBtn = await screen.findByRole('button', { name: /periwinkle mist/i });
+    const mintBtn = screen.getByRole('button', { name: /mint sage/i });
+    await waitFor(() => {
+      expect(periwinkleBtn).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    // Failing theme color save -> strictly 1 toast and rollback to periwinkle
+    await user.click(mintBtn);
+    expect(await screen.findByText('Fallo guardando color.')).toBeInTheDocument();
+    expect(screen.getAllByText('Fallo guardando color.')).toHaveLength(1);
+    expect(periwinkleBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(document.documentElement.dataset.theme).toBe('periwinkle');
+
+    // Failing theme mode save -> strictly 1 toast and rollback to light
+    await user.click(screen.getByRole('button', { name: /modo oscuro/i }));
+    expect(await screen.findByText('Fallo guardando modo.')).toBeInTheDocument();
+    expect(screen.getAllByText('Fallo guardando modo.')).toHaveLength(1);
+    expect(document.documentElement.dataset.mode).toBe('light');
   });
 });

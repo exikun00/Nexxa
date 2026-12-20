@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import React, { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { UNSAFE_NavigationContext, useNavigate, useParams } from 'react-router-dom';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -87,6 +87,7 @@ export function stripMarkdownExcerpt(content: string, maxChars = 200): string {
 export function NotesPage() {
   const { noteId } = useParams<{ noteId?: string }>();
   const navigate = useNavigate();
+  const navigationContext = useContext(UNSAFE_NavigationContext);
   const { notify } = useToast();
   const prefs = usePreferences();
   const realtime = useOptionalRealtime();
@@ -124,7 +125,15 @@ export function NotesPage() {
   const autosaveTimer = useRef<number | null>(null);
   const listRefreshTimer = useRef<number | null>(null);
   const activeNoteIdRef = useRef<string | null>(null);
+  const activeNoteRef = useRef<NoteDetail | null>(null);
+  const titleRef = useRef('');
+  const contentRef = useRef('');
+  const tagsRef = useRef<string[]>([]);
+  const isPinnedRef = useRef(false);
   const saveStatusRef = useRef<SaveStatus>('idle');
+  const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
+  const bypassNavigationGuardRef = useRef(false);
+  const flushingNavigationRef = useRef(false);
   const loadedNotesCountRef = useRef(0);
   const listRequestIdRef = useRef(0);
   const lastSavedRef = useRef<{
@@ -137,8 +146,34 @@ export function NotesPage() {
   } | null>(null);
 
   activeNoteIdRef.current = noteId ?? activeNote?.id ?? null;
+  activeNoteRef.current = activeNote;
+  titleRef.current = title;
+  contentRef.current = content;
+  tagsRef.current = tags;
+  isPinnedRef.current = isPinned;
   saveStatusRef.current = saveStatus;
   loadedNotesCountRef.current = notes.length;
+
+  const hasUnsavedChanges = useCallback((): boolean => {
+    if (!activeNoteRef.current) return false;
+    if (saveStatusRef.current === 'dirty') return true;
+    const saved = lastSavedRef.current;
+    if (!saved) return false;
+    if (
+      titleRef.current !== saved.title ||
+      contentRef.current !== saved.content ||
+      isPinnedRef.current !== saved.isPinned
+    ) {
+      return true;
+    }
+    if (
+      tagsRef.current.length !== saved.tags.length ||
+      tagsRef.current.some((tag, idx) => tag !== saved.tags[idx])
+    ) {
+      return true;
+    }
+    return false;
+  }, []);
 
   const isLargeNote = content.length > LARGE_NOTE_THRESHOLD;
   const effectiveEditorView: EditorView =
@@ -344,7 +379,12 @@ export function NotesPage() {
           clearAutosaveTimer();
           setActiveNote(null);
           notify(t('notes.deletedRemotely'), 'info');
-          navigate('/notes', { replace: true });
+          bypassNavigationGuardRef.current = true;
+          try {
+            navigate('/notes', { replace: true });
+          } finally {
+            bypassNavigationGuardRef.current = false;
+          }
         }
       }
     );
@@ -358,70 +398,214 @@ export function NotesPage() {
       nextTags: string[],
       nextPinned: boolean,
       forceOverwrite = false
-    ) => {
+    ): Promise<boolean> => {
       if (activeNoteIdRef.current && activeNoteIdRef.current !== id) {
-        return;
+        return false;
       }
       const cleanTitle = nextTitle.trim() || t('notes.untitled');
+      saveStatusRef.current = 'saving';
       setSaveStatus('saving');
       setConflictOpen(false);
       setConflictMessage(null);
-      try {
-        const body: Record<string, unknown> = {
-          title: cleanTitle,
-          content: nextContent,
-          tags: nextTags,
-          is_pinned: nextPinned,
-        };
-        if (!forceOverwrite) {
-          if (typeof lastSavedRef.current?.version === 'number') {
-            body.expected_version = lastSavedRef.current.version;
-          }
-          if (lastSavedRef.current?.updatedAt) {
-            body.expected_updated_at = lastSavedRef.current.updatedAt;
-          }
-        }
 
-        const updated = await apiClient.patch<NoteDetail>(`/notes/${id}`, body);
-        if (activeNoteIdRef.current !== id) return;
-        setActiveNote(updated);
-        lastSavedRef.current = {
-          title: updated.title,
-          content: updated.content,
-          tags: updated.tags ?? [],
-          isPinned: updated.is_pinned,
-          updatedAt: updated.updated_at,
-          version: updated.version,
-        };
-        setSaveStatus('saved');
-        setNotes((prev) =>
-          prev.map((n) =>
-            n.id === updated.id
-              ? {
-                  ...n,
-                  title: updated.title,
-                  excerpt: stripMarkdownExcerpt(updated.content, 200),
-                  is_pinned: updated.is_pinned,
-                  tags: updated.tags,
-                  version: updated.version,
-                  updated_at: updated.updated_at,
-                }
-              : n
-          )
-        );
-      } catch (err) {
-        if (activeNoteIdRef.current !== id) return;
-        setSaveStatus('dirty');
-        if (err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT_MODIFIED')) {
-          setConflictMessage(t('notes.conflictEditedRemotely'));
-          setConflictOpen(true);
-        } else {
-          notify(err instanceof ApiError ? err.message : t('notes.saveError'), 'danger');
+      const task = (async (): Promise<boolean> => {
+        try {
+          const body: Record<string, unknown> = {
+            title: cleanTitle,
+            content: nextContent,
+            tags: nextTags,
+            is_pinned: nextPinned,
+          };
+          if (!forceOverwrite) {
+            if (typeof lastSavedRef.current?.version === 'number') {
+              body.expected_version = lastSavedRef.current.version;
+            }
+            if (lastSavedRef.current?.updatedAt) {
+              body.expected_updated_at = lastSavedRef.current.updatedAt;
+            }
+          }
+
+          const updated = await apiClient.patch<NoteDetail>(`/notes/${id}`, body);
+          if (activeNoteIdRef.current !== id) return true;
+          const resolvedTitle = typeof updated?.title === 'string' ? updated.title : cleanTitle;
+          const resolvedContent = typeof updated?.content === 'string' ? updated.content : nextContent;
+          const resolvedTags = Array.isArray(updated?.tags) ? updated.tags : nextTags;
+          const resolvedPinned = typeof updated?.is_pinned === 'boolean' ? updated.is_pinned : nextPinned;
+          const resolvedUpdatedAt =
+            typeof updated?.updated_at === 'string'
+              ? updated.updated_at
+              : (lastSavedRef.current?.updatedAt ?? new Date().toISOString());
+          const resolvedVersion =
+            typeof updated?.version === 'number' ? updated.version : lastSavedRef.current?.version;
+
+          const normalizedUpdated: NoteDetail = {
+            id: updated?.id ?? id,
+            title: resolvedTitle,
+            content: resolvedContent,
+            tags: resolvedTags,
+            is_pinned: resolvedPinned,
+            version: resolvedVersion,
+            created_at: updated?.created_at ?? activeNoteRef.current?.created_at ?? resolvedUpdatedAt,
+            updated_at: resolvedUpdatedAt,
+          };
+
+          setActiveNote(normalizedUpdated);
+          lastSavedRef.current = {
+            title: resolvedTitle,
+            content: resolvedContent,
+            tags: resolvedTags,
+            isPinned: resolvedPinned,
+            updatedAt: resolvedUpdatedAt,
+            version: resolvedVersion,
+          };
+          saveStatusRef.current = 'saved';
+          setSaveStatus('saved');
+          setNotes((prev) =>
+            prev.map((n) =>
+              n.id === normalizedUpdated.id
+                ? {
+                    ...n,
+                    title: normalizedUpdated.title,
+                    excerpt: stripMarkdownExcerpt(normalizedUpdated.content, 200),
+                    is_pinned: normalizedUpdated.is_pinned,
+                    tags: normalizedUpdated.tags,
+                    version: normalizedUpdated.version,
+                    updated_at: normalizedUpdated.updated_at,
+                  }
+                : n
+            )
+          );
+          return true;
+        } catch (err) {
+          if (activeNoteIdRef.current !== id) return false;
+          saveStatusRef.current = 'dirty';
+          setSaveStatus('dirty');
+          if (err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT_MODIFIED')) {
+            setConflictMessage(t('notes.conflictEditedRemotely'));
+            setConflictOpen(true);
+          } else {
+            notify(err instanceof ApiError ? err.message : t('notes.saveError'), 'danger');
+          }
+          return false;
+        }
+      })();
+
+      inFlightSaveRef.current = task;
+      try {
+        return await task;
+      } finally {
+        if (inFlightSaveRef.current === task) {
+          inFlightSaveRef.current = null;
         }
       }
     },
     [notify, t]
   );
+
+  const flushActiveNote = useCallback(async (): Promise<boolean> => {
+    if (!activeNoteRef.current) return true;
+    clearAutosaveTimer();
+
+    if (inFlightSaveRef.current) {
+      const inFlightOk = await inFlightSaveRef.current;
+      if (!inFlightOk) return false;
+    }
+
+    if (!activeNoteRef.current) return true;
+    if (!hasUnsavedChanges()) return true;
+
+    return persistNote(
+      activeNoteRef.current.id,
+      titleRef.current,
+      contentRef.current,
+      tagsRef.current,
+      isPinnedRef.current,
+      false
+    );
+  }, [clearAutosaveTimer, hasUnsavedChanges, persistNote]);
+
+  const navigateWithFlush = useCallback(
+    async (to: string, options?: { replace?: boolean }) => {
+      if (flushingNavigationRef.current) return;
+      if (activeNoteRef.current && to === `/notes/${activeNoteRef.current.id}`) return;
+
+      if (activeNoteRef.current && (hasUnsavedChanges() || saveStatusRef.current === 'saving')) {
+        flushingNavigationRef.current = true;
+        try {
+          const ok = await flushActiveNote();
+          if (!ok) return;
+        } finally {
+          flushingNavigationRef.current = false;
+        }
+      }
+
+      bypassNavigationGuardRef.current = true;
+      try {
+        navigate(to, options);
+      } finally {
+        bypassNavigationGuardRef.current = false;
+      }
+    },
+    [flushActiveNote, hasUnsavedChanges, navigate]
+  );
+
+  // Flush dirty edits before allowing internal router navigation away from the active note
+  useEffect(() => {
+    const navigator = navigationContext?.navigator;
+    if (!navigator) return;
+
+    const origPush = navigator.push;
+    const origReplace = navigator.replace;
+    const origGo = navigator.go;
+
+    const guardNavigation =
+      <T extends unknown[]>(origFn: (...args: T) => void) =>
+      (...args: T) => {
+        if (
+          bypassNavigationGuardRef.current ||
+          !activeNoteRef.current ||
+          (!hasUnsavedChanges() && saveStatusRef.current !== 'saving')
+        ) {
+          origFn.apply(navigator, args);
+          return;
+        }
+        if (flushingNavigationRef.current) return;
+        flushingNavigationRef.current = true;
+        void flushActiveNote()
+          .then((ok) => {
+            if (!ok) return;
+            bypassNavigationGuardRef.current = true;
+            try {
+              origFn.apply(navigator, args);
+            } finally {
+              bypassNavigationGuardRef.current = false;
+            }
+          })
+          .finally(() => {
+            flushingNavigationRef.current = false;
+          });
+      };
+
+    navigator.push = guardNavigation(origPush);
+    navigator.replace = guardNavigation(origReplace);
+    navigator.go = guardNavigation(origGo);
+
+    return () => {
+      navigator.push = origPush;
+      navigator.replace = origReplace;
+      navigator.go = origGo;
+    };
+  }, [navigationContext, flushActiveNote, hasUnsavedChanges]);
+
+  // Warn before closing tab with unsaved note changes
+  useEffect(() => {
+    if (saveStatus !== 'dirty') return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [saveStatus]);
 
   const scheduleAutosave = useCallback(
     (id: string, nextTitle: string, nextContent: string, nextTags: string[], nextPinned: boolean) => {
@@ -459,6 +643,10 @@ export function NotesPage() {
   }, [activeNote, title, content, tags, isPinned, clearAutosaveTimer, persistNote]);
 
   const handleCreateNote = async () => {
+    if (activeNoteRef.current && (hasUnsavedChanges() || saveStatusRef.current === 'saving')) {
+      const ok = await flushActiveNote();
+      if (!ok) return;
+    }
     try {
       const created = await apiClient.post<NoteDetail>('/notes', {
         title: t('notes.newNote'),
@@ -467,7 +655,12 @@ export function NotesPage() {
         tags: selectedTag ? [selectedTag] : [],
       });
       await loadList(true);
-      navigate(`/notes/${created.id}`);
+      bypassNavigationGuardRef.current = true;
+      try {
+        navigate(`/notes/${created.id}`);
+      } finally {
+        bypassNavigationGuardRef.current = false;
+      }
     } catch (err) {
       notify(err instanceof ApiError ? err.message : t('notes.createError'), 'danger');
     }
@@ -487,7 +680,12 @@ export function NotesPage() {
       setConflictMessage(null);
       notify(t('notes.conflictCopySaved'), 'success');
       await loadList(true);
-      navigate(`/notes/${created.id}`);
+      bypassNavigationGuardRef.current = true;
+      try {
+        navigate(`/notes/${created.id}`);
+      } finally {
+        bypassNavigationGuardRef.current = false;
+      }
     } catch (err) {
       notify(err instanceof ApiError ? err.message : t('notes.conflictCopyError'), 'danger');
     } finally {
@@ -504,7 +702,12 @@ export function NotesPage() {
       setConfirmDeleteOpen(false);
       notify(t('notes.deletedToast'), 'info');
       setActiveNote(null);
-      navigate('/notes', { replace: true });
+      bypassNavigationGuardRef.current = true;
+      try {
+        navigate('/notes', { replace: true });
+      } finally {
+        bypassNavigationGuardRef.current = false;
+      }
       void loadList(true);
     } catch (err) {
       notify(err instanceof ApiError ? err.message : t('notes.deleteError'), 'danger');
@@ -515,14 +718,27 @@ export function NotesPage() {
 
   const handleTogglePin = async () => {
     if (!activeNote) return;
+    const currentId = activeNote.id;
+    const prevPinned = isPinned;
+    const prevSaveStatus = saveStatus;
     const nextPinned = !isPinned;
     setIsPinned(nextPinned);
     clearAutosaveTimer();
-    await persistNote(activeNote.id, title, content, tags, nextPinned, false);
+    const ok = await persistNote(currentId, title, content, tags, nextPinned, false);
+    if (activeNoteIdRef.current !== currentId) return;
+    if (!ok) {
+      isPinnedRef.current = prevPinned;
+      setIsPinned(prevPinned);
+      if (prevSaveStatus !== 'dirty') {
+        saveStatusRef.current = prevSaveStatus;
+        setSaveStatus(prevSaveStatus);
+      }
+      return;
+    }
     void loadList(true);
   };
 
-  const handleAddTag = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  const handleAddTag = async (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key !== 'Enter' || !activeNote) return;
     e.preventDefault();
     const clean = tagInput.trim().toLowerCase();
@@ -530,19 +746,47 @@ export function NotesPage() {
       setTagInput('');
       return;
     }
+    const currentId = activeNote.id;
+    const prevTags = tags;
+    const prevSaveStatus = saveStatus;
     const nextTags = [...tags, clean];
     setTags(nextTags);
     setTagInput('');
     clearAutosaveTimer();
-    void persistNote(activeNote.id, title, content, nextTags, isPinned, false).then(() => void loadList(true));
+    const ok = await persistNote(currentId, title, content, nextTags, isPinned, false);
+    if (activeNoteIdRef.current !== currentId) return;
+    if (!ok) {
+      tagsRef.current = prevTags;
+      setTags(prevTags);
+      if (prevSaveStatus !== 'dirty') {
+        saveStatusRef.current = prevSaveStatus;
+        setSaveStatus(prevSaveStatus);
+      }
+      return;
+    }
+    void loadList(true);
   };
 
-  const handleRemoveTag = (tagToRemove: string) => {
+  const handleRemoveTag = async (tagToRemove: string) => {
     if (!activeNote) return;
-    const nextTags = tags.filter((t) => t !== tagToRemove);
+    const currentId = activeNote.id;
+    const prevTags = tags;
+    const prevSaveStatus = saveStatus;
+    const nextTags = tags.filter((item) => item !== tagToRemove);
     setTags(nextTags);
     clearAutosaveTimer();
-    void persistNote(activeNote.id, title, content, nextTags, isPinned, false).then(() => void loadList(true));
+    const ok = await persistNote(currentId, title, content, nextTags, isPinned, false);
+    if (activeNoteIdRef.current !== currentId) return;
+    if (!ok) {
+      tagsRef.current = prevTags;
+      setTags(prevTags);
+      if (prevSaveStatus !== 'dirty') {
+        saveStatusRef.current = prevSaveStatus;
+        setSaveStatus(prevSaveStatus);
+      }
+      return;
+    }
+    void loadList(true);
   };
 
   const effectiveExpanded = isExpanded && Boolean(activeNote);
@@ -657,7 +901,7 @@ export function NotesPage() {
                 <button
                   key={n.id}
                   type="button"
-                  onClick={() => navigate(`/notes/${n.id}`)}
+                  onClick={() => void navigateWithFlush(`/notes/${n.id}`)}
                   style={{
                     backgroundColor: selected ? 'var(--accent-surface)' : 'var(--bg-surface)',
                     border: `1px solid ${selected ? 'var(--accent-border)' : 'var(--border-subtle)'}`,
@@ -766,7 +1010,7 @@ export function NotesPage() {
             <div className="p-4 flex flex-col gap-3" style={{ borderBottom: '1px solid var(--border-subtle)' }}>
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div className="flex items-center gap-2">
-                  <Button size="sm" variant="secondary" className="lg:hidden" onClick={() => navigate('/notes')}>
+                  <Button size="sm" variant="secondary" className="lg:hidden" onClick={() => void navigateWithFlush('/notes')}>
                     {t('notes.backToList')}
                   </Button>
                   {saveStatus === 'saving' && <Badge tone="neutral">{t('common.saving')}</Badge>}
@@ -876,7 +1120,7 @@ export function NotesPage() {
                     <button
                       type="button"
                       aria-label={t('notes.removeTagAria', { tag: tagItem })}
-                      onClick={() => handleRemoveTag(tagItem)}
+                      onClick={() => void handleRemoveTag(tagItem)}
                       className="cursor-pointer bg-transparent border-0 p-0 inline-flex"
                     >
                       <X className="h-3 w-3" />
@@ -887,7 +1131,7 @@ export function NotesPage() {
                   aria-label={t('notes.addTagAria')}
                   value={tagInput}
                   onChange={(e) => setTagInput(e.target.value)}
-                  onKeyDown={handleAddTag}
+                  onKeyDown={(e) => void handleAddTag(e)}
                   placeholder={t('notes.addTagPlaceholder')}
                   className="text-xs px-2 py-1 bg-transparent border-0 outline-none w-32"
                   style={{ color: 'var(--text-secondary)' }}

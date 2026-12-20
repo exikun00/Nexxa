@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Link2, Lock, Unlock, Copy, Trash2, Folder, Settings2, Ban } from 'lucide-react';
 import { apiClient, ApiError } from '../../api/apiClient';
 import { usePreferences } from '../../hooks/useAuth';
+import { useOptionalRealtime } from '../../hooks/useRealtime';
 import { useI18n } from '../../i18n';
 import { useToast } from '../../components/ui/Toast';
 import { Button } from '../../components/ui/Button';
@@ -13,37 +14,75 @@ import { formatDateTime } from '../../utils/formatDate';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import type { ShareLink } from '../../types/api';
 
+function isoToLocalDateTimeInput(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
 export function SharesPage() {
   const { notify } = useToast();
   const prefs = usePreferences();
+  const realtime = useOptionalRealtime();
   const { t } = useI18n();
 
   const [shares, setShares] = useState<ShareLink[]>([]);
   const [loading, setLoading] = useState(true);
+  const loadRequestIdRef = useRef(0);
 
   const [editLink, setEditLink] = useState<ShareLink | null>(null);
   const [newPassword, setNewPassword] = useState('');
   const [clearPassword, setClearPassword] = useState(false);
+  const [expiresLocal, setExpiresLocal] = useState('');
+  const [initialExpiresLocal, setInitialExpiresLocal] = useState('');
+  const [clearExpiration, setClearExpiration] = useState(false);
   const [maxDownloads, setMaxDownloads] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirmRevokeAllOpen, setConfirmRevokeAllOpen] = useState(false);
   const [revokingAll, setRevokingAll] = useState(false);
 
-  const loadShares = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await apiClient.get<{ items: ShareLink[] }>('/shares');
-      setShares((res.items ?? []).filter((s) => !s.is_revoked));
-    } catch (err) {
-      notify(err instanceof ApiError ? err.message : t('shares.loadError'), 'danger');
-    } finally {
-      setLoading(false);
-    }
-  }, [notify, t]);
+  const loadShares = useCallback(
+    async (silent = false) => {
+      const reqId = ++loadRequestIdRef.current;
+      if (!silent) {
+        setLoading(true);
+      }
+      try {
+        const res = await apiClient.get<{ items: ShareLink[] }>('/shares');
+        if (reqId !== loadRequestIdRef.current) return;
+        const active = (res.items ?? []).filter((s) => !s.is_revoked);
+        setShares(active);
+        setEditLink((prev) => (prev && !active.some((s) => s.id === prev.id) ? null : prev));
+      } catch (err) {
+        if (reqId !== loadRequestIdRef.current) return;
+        if (!silent) {
+          notify(err instanceof ApiError ? err.message : t('shares.loadError'), 'danger');
+        }
+      } finally {
+        if (!silent && reqId === loadRequestIdRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [notify, t]
+  );
 
   useEffect(() => {
-    void loadShares();
+    void loadShares(false);
   }, [loadShares]);
+
+  // Live SSE reload when a shared file or folder is deleted or purged
+  useEffect(() => {
+    if (!realtime) return;
+    return realtime.subscribe(
+      ['file.deleted', 'folder.deleted', 'file.purged', 'folder.purged'],
+      () => {
+        void loadShares(true);
+      }
+    );
+  }, [realtime, loadShares]);
 
   const copyShareUrl = async (link: ShareLink) => {
     const full = `${window.location.origin}${link.url}`;
@@ -80,25 +119,47 @@ export function SharesPage() {
   };
 
   const openEdit = (link: ShareLink) => {
+    const formattedExpires = isoToLocalDateTimeInput(link.expires_at);
     setEditLink(link);
     setNewPassword('');
     setClearPassword(false);
+    setExpiresLocal(formattedExpires);
+    setInitialExpiresLocal(formattedExpires);
+    setClearExpiration(false);
     setMaxDownloads(link.max_downloads != null ? String(link.max_downloads) : '');
   };
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editLink) return;
+
+    const payload: Record<string, unknown> = {
+      max_downloads: maxDownloads.trim() ? Number.parseInt(maxDownloads, 10) : null,
+    };
+    if (clearPassword) {
+      payload.clear_password = true;
+    } else if (newPassword.trim()) {
+      payload.password = newPassword;
+    }
+
+    const trimmedExpires = expiresLocal.trim();
+    if (clearExpiration || (editLink.expires_at !== null && trimmedExpires === '')) {
+      payload.expires_at = null;
+    } else if (trimmedExpires !== initialExpiresLocal) {
+      if (trimmedExpires === '') {
+        payload.expires_at = null;
+      } else {
+        const dt = new Date(trimmedExpires);
+        if (Number.isNaN(dt.getTime())) {
+          notify(t('shares.invalidExpirationError'), 'danger');
+          return;
+        }
+        payload.expires_at = dt.toISOString();
+      }
+    }
+
     setSaving(true);
     try {
-      const payload: Record<string, unknown> = {
-        max_downloads: maxDownloads.trim() ? Number.parseInt(maxDownloads, 10) : null,
-      };
-      if (clearPassword) {
-        payload.clear_password = true;
-      } else if (newPassword.trim()) {
-        payload.password = newPassword;
-      }
       const updated = await apiClient.patch<ShareLink>(`/shares/${editLink.id}`, payload);
       setShares((prev) => prev.map((s) => (s.id === updated.id ? updated : s)));
       setEditLink(null);
@@ -254,6 +315,48 @@ export function SharesPage() {
               onChange={(e) => setNewPassword(e.target.value)}
               placeholder={t('shares.passwordMinPlaceholder')}
             />
+          )}
+          {editLink?.expires_at && (
+            <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <input
+                type="checkbox"
+                checked={clearExpiration}
+                onChange={(e) => {
+                  setClearExpiration(e.target.checked);
+                  if (e.target.checked) {
+                    setExpiresLocal('');
+                  }
+                }}
+              />
+              {t('shares.removeExpiration')}
+            </label>
+          )}
+          {!clearExpiration && (
+            <div className="flex flex-col gap-1.5">
+              <Input
+                label={t('shares.expirationOptional')}
+                type="datetime-local"
+                value={expiresLocal}
+                onChange={(e) => setExpiresLocal(e.target.value)}
+              />
+              {expiresLocal && (
+                <div className="flex justify-end">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setExpiresLocal('');
+                      if (editLink?.expires_at) {
+                        setClearExpiration(true);
+                      }
+                    }}
+                  >
+                    {t('shares.clearExpiration')}
+                  </Button>
+                </div>
+              )}
+            </div>
           )}
           <Input
             label={t('shares.maxDownloadsLabel')}

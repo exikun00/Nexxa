@@ -7,7 +7,39 @@ import { PublicSharePage } from '../PublicSharePage';
 import { SharesPage } from '../SharesPage';
 import { ThemeProvider } from '../../../hooks/useTheme';
 import { ToastProvider } from '../../../components/ui/Toast';
+import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
 import { apiClient, ApiError } from '../../../api/apiClient';
+
+function createMockRealtime() {
+  const listeners = new Map<string, Set<RealtimeEventHandler>>();
+  return {
+    value: {
+      isConnected: true,
+      subscribe(types: string | string[], fn: RealtimeEventHandler) {
+        const list = Array.isArray(types) ? types : [types];
+        for (const t of list) {
+          let set = listeners.get(t);
+          if (!set) {
+            set = new Set();
+            listeners.set(t, set);
+          }
+          set.add(fn);
+        }
+        return () => {
+          for (const t of list) {
+            listeners.get(t)?.delete(fn);
+          }
+        };
+      },
+    },
+    emit(type: string, data: Record<string, unknown>) {
+      const set = listeners.get(type);
+      if (set) {
+        for (const fn of set) fn({ type, data });
+      }
+    },
+  };
+}
 
 class MockEventSource {
   static instances: MockEventSource[] = [];
@@ -396,5 +428,165 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
     expect(await screen.findByText(/\/s\/recovered-tok/)).toBeInTheDocument();
     expect(screen.queryByTestId('share-links-error')).not.toBeInTheDocument();
     expect(getSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('reloads SharesPage silently on SSE file.deleted, folder.deleted, file.purged, and folder.purged events', async () => {
+    const rt = createMockRealtime();
+    let currentItems = [
+      {
+        id: 'sh-file',
+        token: 'tok-file',
+        url: '/s/tok-file',
+        target_type: 'file' as const,
+        target_id: 'f-1',
+        target_name: 'informe.pdf',
+        has_password: false,
+        max_downloads: null,
+        download_count: 0,
+        expires_at: null,
+        is_revoked: false,
+        created_at: '2026-12-08T09:00:00Z',
+      },
+      {
+        id: 'sh-folder',
+        token: 'tok-folder',
+        url: '/s/tok-folder',
+        target_type: 'folder' as const,
+        target_id: 'dir-1',
+        target_name: 'Proyectos',
+        has_password: false,
+        max_downloads: null,
+        download_count: 0,
+        expires_at: null,
+        is_revoked: false,
+        created_at: '2026-12-08T09:00:00Z',
+      },
+    ];
+
+    const getSpy = vi.spyOn(apiClient, 'get').mockImplementation(async () => ({
+      items: currentItems,
+    }));
+
+    render(
+      <RealtimeContext.Provider value={rt.value}>
+        <ToastProvider>
+          <SharesPage />
+        </ToastProvider>
+      </RealtimeContext.Provider>
+    );
+
+    expect(await screen.findByText('informe.pdf')).toBeInTheDocument();
+    expect(screen.getByText('Proyectos')).toBeInTheDocument();
+    expect(getSpy).toHaveBeenCalledTimes(1);
+
+    // Emit file.deleted -> silently reloads and removes informe.pdf
+    currentItems = [currentItems[1]];
+    act(() => {
+      rt.emit('file.deleted', { file_id: 'f-1' });
+    });
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledTimes(2);
+      expect(screen.queryByText('informe.pdf')).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('Proyectos')).toBeInTheDocument();
+
+    // Emit folder.purged -> silently reloads and empties table
+    currentItems = [];
+    act(() => {
+      rt.emit('folder.purged', { folder_id: 'dir-1' });
+    });
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledTimes(3);
+      expect(screen.getByText(/no hay enlaces compartidos/i)).toBeInTheDocument();
+    });
+
+    // Also reacts to folder.deleted and file.purged
+    act(() => {
+      rt.emit('folder.deleted', { folder_id: 'dir-2' });
+      rt.emit('file.purged', { file_id: 'f-2' });
+    });
+
+    await waitFor(() => {
+      expect(getSpy).toHaveBeenCalledTimes(5);
+    });
+  });
+
+  it('supports editing and clearing expires_at in SharesPage edit modal via PATCH /shares/{id}', async () => {
+    const initialShare = {
+      id: 'sh-exp',
+      token: 'tok-exp',
+      url: '/s/tok-exp',
+      target_type: 'file' as const,
+      target_id: 'f-1',
+      target_name: 'contrato.pdf',
+      has_password: false,
+      max_downloads: 5,
+      download_count: 1,
+      expires_at: null as string | null,
+      is_revoked: false,
+      created_at: '2026-12-08T09:00:00Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockResolvedValue({ items: [initialShare] });
+    const patchSpy = vi
+      .spyOn(apiClient, 'patch')
+      .mockImplementationOnce(async (_path, body) => ({
+        ...initialShare,
+        expires_at: (body as { expires_at: string | null }).expires_at,
+      }))
+      .mockImplementationOnce(async () => ({
+        ...initialShare,
+        expires_at: null,
+      }));
+
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <SharesPage />
+      </ToastProvider>
+    );
+
+    expect(await screen.findByText('contrato.pdf')).toBeInTheDocument();
+    expect(screen.getByText(/sin expiración/i)).toBeInTheDocument();
+
+    // 1. Open edit modal and set an expiration datetime
+    await user.click(screen.getByRole('button', { name: /editar enlace contrato\.pdf/i }));
+    const dialog = await screen.findByRole('dialog');
+    const expInput = within(dialog).getByLabelText(/fecha de expiración/i);
+    await user.type(expInput, '2027-06-15T14:30');
+    await user.click(within(dialog).getByRole('button', { name: /guardar cambios/i }));
+
+    const expectedIso = new Date('2027-06-15T14:30').toISOString();
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenNthCalledWith(
+        1,
+        '/shares/sh-exp',
+        expect.objectContaining({
+          max_downloads: 5,
+          expires_at: expectedIso,
+        })
+      );
+    });
+    expect(screen.queryByText(/sin expiración/i)).not.toBeInTheDocument();
+
+    // 2. Re-open edit modal and remove expiration via checkbox -> sends expires_at: null
+    await user.click(screen.getByRole('button', { name: /editar enlace contrato\.pdf/i }));
+    const dialog2 = await screen.findByRole('dialog');
+    await user.click(within(dialog2).getByLabelText(/quitar fecha de expiración/i));
+    await user.click(within(dialog2).getByRole('button', { name: /guardar cambios/i }));
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenNthCalledWith(
+        2,
+        '/shares/sh-exp',
+        expect.objectContaining({
+          max_downloads: 5,
+          expires_at: null,
+        })
+      );
+    });
+    expect(await screen.findByText(/sin expiración/i)).toBeInTheDocument();
   });
 });

@@ -416,4 +416,138 @@ describe('useUploads & uploadFileWithProgress stability', () => {
       expect(uploadCalls).toEqual([{ name: 'foto.jpg', folderId: 'dir-Sub' }]);
     });
   });
+
+  it('reuses existing folder on NAME_CONFLICT code and fails cleanly without creating (1)..(5) variants when getExistingChildren fails', async () => {
+    const postSpy = vi.spyOn(apiClient, 'post').mockImplementation(async (path, body) => {
+      if (path === '/folders') {
+        const { name, parent_id } = body as { name: string; parent_id: string | null };
+        if (name === 'Duplicada') {
+          throw new ApiError(409, 'NAME_CONFLICT', 'Ya existe una carpeta con ese nombre.');
+        }
+        return {
+          id: `dir-${name}`,
+          parent_id,
+          name,
+          created_at: '2026-12-11T00:00:00Z',
+          updated_at: '2026-12-11T00:00:00Z',
+        };
+      }
+      return {};
+    });
+
+    vi.spyOn(apiClient, 'get').mockRejectedValue(
+      new ApiError(500, 'CHILDREN_FETCH_ERROR', 'No se pudo listar el directorio padre.')
+    );
+
+    const uploadSpy = vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation((file, folderId) => ({
+      promise: Promise.resolve(makeFileItem(`f-${file.name}`, file.name, folderId)),
+      abort: vi.fn(),
+    }));
+
+    let latestCtx!: ReturnType<typeof useUploads>;
+    function Harness() {
+      latestCtx = useUploads();
+      return null;
+    }
+
+    render(
+      <ToastProvider>
+        <UploadProvider>
+          <Harness />
+        </UploadProvider>
+      </ToastProvider>
+    );
+
+    const childFile = new File(['hello'], 'doc.txt', { type: 'text/plain' });
+    await act(async () => {
+      await latestCtx.enqueueBatch(
+        {
+          folders: ['Duplicada', 'Duplicada/Hija'],
+          files: [{ file: childFile, relativeDir: 'Duplicada/Hija' }],
+        },
+        'root-1'
+      );
+    });
+
+    // Must NOT create "Duplicada (1)".."(5)" variants or attempt to create child folder or upload child file
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(postSpy).toHaveBeenCalledWith('/folders', { name: 'Duplicada', parent_id: 'root-1' });
+    expect(uploadSpy).not.toHaveBeenCalled();
+
+    // Must surface the real lookup error to the user
+    expect(await screen.findByText(/no se pudo listar el directorio padre/i)).toBeInTheDocument();
+  });
+
+  it('matches NAME_CONFLICT error code even without status 409 to resolve existing folder', async () => {
+    const postSpy = vi.spyOn(apiClient, 'post').mockImplementation(async (path, body) => {
+      if (path === '/folders') {
+        const { name, parent_id } = body as { name: string; parent_id: string | null };
+        if (name === 'Compartida') {
+          throw new ApiError(400, 'NAME_CONFLICT', 'Conflicto de nombre.');
+        }
+        return {
+          id: `dir-${name}`,
+          parent_id,
+          name,
+          created_at: '2026-12-11T00:00:00Z',
+          updated_at: '2026-12-11T00:00:00Z',
+        };
+      }
+      return {};
+    });
+
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      folder: null,
+      breadcrumbs: [],
+      folders: [
+        {
+          id: 'existing-compartida',
+          parent_id: null,
+          name: 'Compartida',
+          created_at: '2026-12-11T00:00:00Z',
+          updated_at: '2026-12-11T00:00:00Z',
+        },
+      ],
+      files: [],
+    });
+
+    const uploadCalls: Array<{ name: string; folderId: string | null }> = [];
+    vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation((file, folderId) => {
+      uploadCalls.push({ name: file.name, folderId });
+      return {
+        promise: Promise.resolve(makeFileItem(`f-${file.name}`, file.name, folderId)),
+        abort: vi.fn(),
+      };
+    });
+
+    let latestCtx!: ReturnType<typeof useUploads>;
+    function Harness() {
+      latestCtx = useUploads();
+      return null;
+    }
+
+    render(
+      <ToastProvider>
+        <UploadProvider>
+          <Harness />
+        </UploadProvider>
+      </ToastProvider>
+    );
+
+    const childFile = new File(['data'], 'archivo.txt', { type: 'text/plain' });
+    await act(async () => {
+      await latestCtx.enqueueBatch(
+        {
+          folders: ['Compartida'],
+          files: [{ file: childFile, relativeDir: 'Compartida' }],
+        },
+        null
+      );
+    });
+
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      expect(uploadCalls).toEqual([{ name: 'archivo.txt', folderId: 'existing-compartida' }]);
+    });
+  });
 });

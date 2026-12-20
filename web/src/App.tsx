@@ -119,8 +119,8 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
   }, []);
 
   return (
-    <ThemeProvider>
-      <ToastProvider>
+    <ToastProvider>
+      <ThemeProvider>
         <AuthProvider>
           <I18nProvider>
             <UploadProvider>
@@ -130,8 +130,8 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
             </UploadProvider>
           </I18nProvider>
         </AuthProvider>
-      </ToastProvider>
-    </ThemeProvider>
+      </ThemeProvider>
+    </ToastProvider>
   );
 }
 

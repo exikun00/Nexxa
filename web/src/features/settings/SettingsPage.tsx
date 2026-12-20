@@ -17,7 +17,7 @@ import {
 import { apiClient, ApiError } from '../../api/apiClient';
 import { PROJECT_META } from '../../config/projectMeta';
 import { useAuth, usePreferences } from '../../hooks/useAuth';
-import { useTheme } from '../../hooks/useTheme';
+import { useTheme, wasThemeErrorNotified } from '../../hooks/useTheme';
 import { useOptionalRealtime } from '../../hooks/useRealtime';
 import { useToast } from '../../components/ui/Toast';
 import { translate, useI18n } from '../../i18n';
@@ -186,7 +186,9 @@ export function SettingsPage() {
     try {
       await setThemeColor(color);
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : t('settings.themeSaveError'), 'danger');
+      if (!wasThemeErrorNotified(err)) {
+        notify(err instanceof ApiError ? err.message : t('settings.themeSaveError'), 'danger');
+      }
     }
   };
 
@@ -194,7 +196,9 @@ export function SettingsPage() {
     try {
       await setThemeMode(mode);
     } catch (err) {
-      notify(err instanceof ApiError ? err.message : t('settings.themeSaveError'), 'danger');
+      if (!wasThemeErrorNotified(err)) {
+        notify(err instanceof ApiError ? err.message : t('settings.themeSaveError'), 'danger');
+      }
     }
   };
 

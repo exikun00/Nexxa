@@ -149,7 +149,10 @@ describe('useTheme', () => {
       color: 'periwinkle',
       mode: 'light',
     });
-    expect(screen.getAllByText('No se pudo persistir el color.').length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText('No se pudo persistir el color.').length).toBe(2);
+    const liveRegion = document.querySelector('[aria-live="polite"]') as HTMLElement;
+    expect(liveRegion).not.toBeNull();
+    expect(liveRegion.textContent?.match(/No se pudo persistir el color\./g)).toHaveLength(1);
 
     // Attempt to toggle dark mode -> server rejects -> reverts cleanly to light
     await user.click(screen.getByRole('button', { name: /activar modo oscuro/i }));

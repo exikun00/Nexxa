@@ -1,12 +1,44 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { render, screen, waitFor, fireEvent, within } from '@testing-library/react';
+import { act, render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { TextFileEditor } from '../TextFileEditor';
 import { ToastProvider } from '../../../components/ui/Toast';
-import { I18nProvider } from '../../../i18n';
+import { I18nProvider, LOCALE_STORAGE_KEY } from '../../../i18n';
+import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
 import { apiClient, ApiError } from '../../../api/apiClient';
 import * as filesApi from '../../files/filesApi';
+
+function createMockRealtime() {
+  const listeners = new Map<string, Set<RealtimeEventHandler>>();
+  return {
+    value: {
+      isConnected: true,
+      subscribe(types: string | string[], fn: RealtimeEventHandler) {
+        const list = Array.isArray(types) ? types : [types];
+        for (const t of list) {
+          let set = listeners.get(t);
+          if (!set) {
+            set = new Set();
+            listeners.set(t, set);
+          }
+          set.add(fn);
+        }
+        return () => {
+          for (const t of list) {
+            listeners.get(t)?.delete(fn);
+          }
+        };
+      },
+    },
+    emit(type: string, data: Record<string, unknown>) {
+      const set = listeners.get(type);
+      if (set) {
+        for (const fn of set) fn({ type, data });
+      }
+    },
+  };
+}
 
 function renderEditor(fileId = 'f1', initialLocale?: string) {
   return render(
@@ -25,6 +57,7 @@ function renderEditor(fileId = 'f1', initialLocale?: string) {
 
 describe('TextFileEditor', () => {
   afterEach(() => {
+    localStorage.removeItem(LOCALE_STORAGE_KEY);
     vi.restoreAllMocks();
   });
 
@@ -166,5 +199,107 @@ describe('TextFileEditor', () => {
     expect(within(dialog).getByText(/you have unsaved changes/i)).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /keep editing/i })).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /discard changes and leave/i })).toBeInTheDocument();
+  });
+
+  it('guards internal router Link navigation when dirty, keeping edits on cancel and navigating on confirm', async () => {
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      id: 'f1',
+      name: 'borrador.txt',
+      mime_type: 'text/plain',
+      content: 'Inicial',
+      version: 1,
+      updated_at: '2026-12-08T10:00:00.000Z',
+    });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/files/edit/f1']}>
+        <ToastProvider>
+          <nav>
+            <Link to="/notes">Ir a Notas</Link>
+          </nav>
+          <Routes>
+            <Route path="/files/edit/:fileId" element={<TextFileEditor />} />
+            <Route path="/notes" element={<div>Notes Destination</div>} />
+          </Routes>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    const editor = await screen.findByLabelText(/editor de contenido de texto plano/i);
+    await user.type(editor, ' modificado');
+
+    // Clicking an internal router Link while dirty opens confirmation modal instead of leaving
+    await user.click(screen.getByRole('link', { name: /ir a notas/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/tienes cambios sin guardar/i)).toBeInTheDocument();
+    expect(screen.queryByText('Notes Destination')).not.toBeInTheDocument();
+
+    // Choosing "Seguir editando" keeps the user on the editor with edits preserved
+    await user.click(within(dialog).getByRole('button', { name: /seguir editando/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(editor).toHaveValue('Inicial modificado');
+
+    // Clicking the Link again and confirming navigates to /notes
+    await user.click(screen.getByRole('link', { name: /ir a notas/i }));
+    const dialog2 = await screen.findByRole('dialog');
+    await user.click(within(dialog2).getByRole('button', { name: /descartar cambios y salir/i }));
+    expect(await screen.findByText('Notes Destination')).toBeInTheDocument();
+  });
+
+  it('subscribes to file.deleted and file.purged SSE events, shows alert & toast, and disables saving', async () => {
+    const rt = createMockRealtime();
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      id: 'f-open',
+      name: 'notas.txt',
+      mime_type: 'text/plain',
+      content: 'Texto original',
+      version: 2,
+      updated_at: '2026-12-08T10:00:00.000Z',
+    });
+    const putSpy = vi.spyOn(apiClient, 'put').mockResolvedValue({});
+
+    const user = userEvent.setup();
+    render(
+      <RealtimeContext.Provider value={rt.value}>
+        <MemoryRouter initialEntries={['/files/edit/f-open']}>
+          <ToastProvider>
+            <Routes>
+              <Route path="/files/edit/:fileId" element={<TextFileEditor />} />
+              <Route path="/files" element={<div>Files Root</div>} />
+            </Routes>
+          </ToastProvider>
+        </MemoryRouter>
+      </RealtimeContext.Provider>
+    );
+
+    const editor = await screen.findByLabelText(/editor de contenido de texto plano/i);
+    await user.type(editor, ' + cambio');
+
+    // Unrelated file.deleted event is ignored
+    act(() => {
+      rt.emit('file.deleted', { file_id: 'other-file' });
+    });
+    expect(screen.queryByTestId('editor-deleted-remotely-alert')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^guardar$/i })).not.toBeDisabled();
+
+    // file.deleted for the open file triggers alert banner, toast, and disables save + Ctrl+S
+    act(() => {
+      rt.emit('file.deleted', { file_id: 'f-open' });
+    });
+
+    const alertBanner = await screen.findByTestId('editor-deleted-remotely-alert');
+    expect(alertBanner).toHaveAttribute('role', 'alert');
+    expect(alertBanner).toHaveTextContent(/eliminado desde otra sesión/i);
+    expect(screen.getByRole('button', { name: /^guardar$/i })).toBeDisabled();
+
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+    expect(putSpy).not.toHaveBeenCalled();
+
+    // Also handles file.purged cleanly
+    act(() => {
+      rt.emit('file.purged', { file_id: 'f-open' });
+    });
+    expect(screen.getByTestId('editor-deleted-remotely-alert')).toBeInTheDocument();
   });
 });

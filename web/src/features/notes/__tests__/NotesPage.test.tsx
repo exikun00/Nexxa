@@ -1,12 +1,12 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { LARGE_NOTE_THRESHOLD, NOTES_PAGE_SIZE, NotesPage } from '../NotesPage';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { I18nProvider, LOCALE_STORAGE_KEY } from '../../../i18n';
 import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
-import { apiClient } from '../../../api/apiClient';
+import { apiClient, ApiError } from '../../../api/apiClient';
 
 function createMockRealtime() {
   const listeners = new Map<string, Set<RealtimeEventHandler>>();
@@ -244,7 +244,7 @@ describe('NotesPage', () => {
     expect(within(dialog).getByRole('button', { name: /sobrescribir con mi versión/i })).toBeInTheDocument();
   });
 
-  it('pauses live Markdown preview automatically for large notes (>500KB) and cancels autosave on note switch', async () => {
+  it('pauses live Markdown preview automatically for large notes (>500KB) and flushes dirty edits before note switch without leaking onto target note', async () => {
     const bigBody = 'A'.repeat(LARGE_NOTE_THRESHOLD + 200);
     vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
       if (path === '/notes/tags') return { items: [] };
@@ -298,7 +298,16 @@ describe('NotesPage', () => {
         offset: 0,
       };
     });
-    const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({});
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({
+      id: 'big',
+      title: 'Nota gigante X',
+      content: bigBody,
+      is_pinned: false,
+      tags: [],
+      version: 2,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:05:00.000Z',
+    });
 
     const user = userEvent.setup();
     renderNotes('/notes/big');
@@ -311,10 +320,18 @@ describe('NotesPage', () => {
     await user.type(titleInput, ' X');
     await user.click(screen.getByText('Segunda nota'));
 
+    // Flushes 'big' BEFORE switching to 'n2'
     expect(await screen.findByDisplayValue('Segunda nota')).toBeInTheDocument();
-    // Wait briefly to confirm canceled autosave from 'big' did not fire onto either note
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy).toHaveBeenCalledWith(
+      '/notes/big',
+      expect.objectContaining({ title: 'Nota gigante X' })
+    );
+
+    // Wait briefly to confirm debounced autosave was cleared and never fires onto 'n2'
     await new Promise((r) => setTimeout(r, 950));
-    expect(patchSpy).not.toHaveBeenCalled();
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy).not.toHaveBeenCalledWith('/notes/n2', expect.anything());
   });
 
   it('strips Markdown syntax and HTML tags in unopened note list previews', async () => {
@@ -534,4 +551,148 @@ describe('NotesPage', () => {
     expect(filteredFooter).toHaveTextContent(/mostrando 50 de 60 notas/i);
     expect(within(filteredFooter).getByRole('button', { name: /cargar más/i })).toBeInTheDocument();
   }, 15_000);
+
+  it('stays on active note showing error or 409 conflict when flush fails on note switch or external navigation', async () => {
+    const note1 = {
+      id: 'n1',
+      title: 'Nota uno',
+      content: 'Contenido uno',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+    const note2 = {
+      id: 'n2',
+      title: 'Nota dos',
+      content: 'Contenido dos',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    const getSpy = vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') return note1;
+      if (path === '/notes/n2') return note2;
+      return {
+        items: [
+          { ...note1, excerpt: note1.content },
+          { ...note2, excerpt: note2.content },
+        ],
+        total: 2,
+        limit: 50,
+        offset: 0,
+      };
+    });
+
+    const patchSpy = vi
+      .spyOn(apiClient, 'patch')
+      .mockRejectedValueOnce(new ApiError(500, 'SAVE_ERROR', 'Fallo guardando en disco.'))
+      .mockRejectedValueOnce(new ApiError(409, 'CONFLICT_MODIFIED', 'Conflicto de versión.'))
+      .mockResolvedValueOnce({
+        ...note1,
+        content: 'Contenido uno editado',
+        version: 2,
+        updated_at: '2026-12-08T10:05:00.000Z',
+      });
+
+    const user = userEvent.setup();
+    render(
+      <MemoryRouter initialEntries={['/notes/n1']}>
+        <ToastProvider>
+          <nav>
+            <Link to="/files">Ir a Archivos</Link>
+          </nav>
+          <Routes>
+            <Route path="/notes" element={<NotesPage />} />
+            <Route path="/notes/:noteId" element={<NotesPage />} />
+            <Route path="/files" element={<div>Files Destination</div>} />
+          </Routes>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, ' editado');
+
+    // 1. Switching to n2 when PATCH fails with 500 keeps user on n1 and shows error toast
+    await user.click(screen.getByText('Nota dos'));
+    expect(await screen.findByText('Fallo guardando en disco.')).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Nota uno')).toBeInTheDocument();
+    expect(textarea).toHaveValue('Contenido uno editado');
+    expect(getSpy).not.toHaveBeenCalledWith('/notes/n2');
+
+    // 2. Switching to n2 when PATCH returns 409 stays on n1 and opens conflict dialog
+    await user.click(screen.getByText('Nota dos'));
+    const conflictDialog = await screen.findByRole('dialog');
+    expect(within(conflictDialog).getByRole('heading', { name: /modificada desde otro dispositivo/i })).toBeInTheDocument();
+    expect(screen.getByDisplayValue('Nota uno')).toBeInTheDocument();
+    await user.click(within(conflictDialog).getByRole('button', { name: /cerrar/i }));
+
+    // 3. Clicking external route link flushes PATCH first, then navigates when save succeeds
+    await user.click(screen.getByRole('link', { name: /ir a archivos/i }));
+    expect(await screen.findByText('Files Destination')).toBeInTheDocument();
+    expect(patchSpy).toHaveBeenCalledTimes(3);
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      '/notes/n1',
+      expect.objectContaining({ content: 'Contenido uno editado' })
+    );
+  });
+
+  it('reverts pin, add tag, and remove tag automatically when persistNote fails or returns 409', async () => {
+    const noteDetail = {
+      id: 'n1',
+      title: 'Nota con etiquetas',
+      content: 'Texto base',
+      is_pinned: false,
+      tags: ['trabajo'],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [{ tag: 'trabajo', count: 1 }] };
+      if (path === '/notes/n1') return noteDetail;
+      return {
+        items: [{ ...noteDetail, excerpt: 'Texto base' }],
+        total: 1,
+        limit: 50,
+        offset: 0,
+      };
+    });
+
+    vi.spyOn(apiClient, 'patch')
+      .mockRejectedValueOnce(new ApiError(500, 'PIN_ERROR', 'Error al fijar nota.'))
+      .mockRejectedValueOnce(new ApiError(409, 'CONFLICT_MODIFIED', 'Conflicto agregando etiqueta.'))
+      .mockRejectedValueOnce(new ApiError(500, 'TAG_REMOVE_ERROR', 'Error quitando etiqueta.'));
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n1');
+
+    expect(await screen.findByDisplayValue('Nota con etiquetas')).toBeInTheDocument();
+
+    // 1. Toggle pin fails with 500 -> reverts back to unpinned ("Fijar nota")
+    await user.click(screen.getByRole('button', { name: /^fijar nota$/i }));
+    expect(await screen.findByText('Error al fijar nota.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^fijar nota$/i })).toBeInTheDocument();
+
+    // 2. Add tag fails with 409 -> reverts tags (new tag removed) and shows conflict modal
+    const tagInput = screen.getByLabelText(/añadir etiqueta/i);
+    await user.type(tagInput, 'urgente{Enter}');
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /modificada desde otro dispositivo/i })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /cerrar/i }));
+    expect(screen.queryByRole('button', { name: /quitar etiqueta urgente/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /quitar etiqueta trabajo/i })).toBeInTheDocument();
+
+    // 3. Remove tag fails with 500 -> restores removed tag chip
+    await user.click(screen.getByRole('button', { name: /quitar etiqueta trabajo/i }));
+    expect(await screen.findByText('Error quitando etiqueta.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /quitar etiqueta trabajo/i })).toBeInTheDocument();
+  });
 });

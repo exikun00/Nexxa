@@ -1174,4 +1174,197 @@ describe('FilesPage (Square Cards, Floating Info Panel, Mobile Toolbar, Selectio
 
     expect(await screen.findByText('No se pudo iniciar la descarga del archivo.')).toBeInTheDocument();
   });
+
+  it('always records create_folder in Undo history even when clipboard is empty', async () => {
+    vi.spyOn(apiClient, 'get').mockResolvedValue(mockContents);
+    const postSpy = vi.spyOn(apiClient, 'post').mockImplementation(async (path, body) => {
+      if (path === '/folders') {
+        const payload = body as { name: string; parent_id: string | null };
+        return {
+          id: 'f-no-clipboard',
+          parent_id: payload.parent_id,
+          name: payload.name,
+          created_at: '2026-12-11T00:00:00Z',
+          updated_at: '2026-12-11T00:00:00Z',
+        };
+      }
+      if (path === '/trash/restore') {
+        return { status: 'restored' };
+      }
+      return {};
+    });
+    const deleteSpy = vi.spyOn(apiClient, 'delete').mockResolvedValue(undefined);
+
+    const user = userEvent.setup();
+    renderFilesPage({ withHistory: true });
+
+    expect(await screen.findByText('notas.txt')).toBeInTheDocument();
+
+    // Create a folder with EMPTY clipboard
+    await user.click(screen.getByRole('button', { name: /nueva carpeta/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.type(within(dialog).getByLabelText(/nombre de la carpeta/i), 'SinPortapapeles');
+    await user.click(within(dialog).getByRole('button', { name: /crear carpeta/i }));
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/folders', { name: 'SinPortapapeles', parent_id: null });
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Ctrl+Z immediately undoes folder creation
+    fireEvent.keyDown(window, { key: 'z', ctrlKey: true });
+    await waitFor(() => {
+      expect(deleteSpy).toHaveBeenCalledWith('/folders/f-no-clipboard');
+    });
+    await screen.findByText(/carpeta "SinPortapapeles" deshecha/i);
+
+    // Ctrl+Y restores it
+    fireEvent.keyDown(window, { key: 'y', ctrlKey: true });
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/trash/restore', { item_type: 'folder', item_id: 'f-no-clipboard' });
+    });
+  });
+
+  it('supports touch long-press in List view to open context menu and cancels when finger moves', async () => {
+    vi.spyOn(apiClient, 'get').mockResolvedValue(mockContents);
+
+    const user = userEvent.setup();
+    renderFilesPage();
+
+    expect(await screen.findByText('notas.txt')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /vista lista/i }));
+
+    const rowHit = screen.getByText('notas.txt').closest('[data-item-hit="true"]') as HTMLElement;
+    expect(rowHit).not.toBeNull();
+
+    // Moving finger >10px cancels long-press and does not open menu
+    fireEvent.touchStart(rowHit, { touches: [{ clientX: 50, clientY: 60 }] });
+    fireEvent.touchMove(rowHit, { touches: [{ clientX: 80, clientY: 60 }] });
+    await new Promise((r) => setTimeout(r, 520));
+    fireEvent.touchEnd(rowHit);
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument();
+
+    // Holding finger >=450ms opens the context menu for the item
+    fireEvent.touchStart(rowHit, { touches: [{ clientX: 50, clientY: 60 }] });
+    const menu = await screen.findByRole('menu', {}, { timeout: 1500 });
+    expect(within(menu).getByRole('menuitem', { name: /abrir en editor/i })).toBeInTheDocument();
+    fireEvent.touchEnd(rowHit);
+  });
+
+  it('defers FileCard thumbnail fetch until IntersectionObserver reports card in viewport with rootMargin 200px', async () => {
+    const observed: Array<{
+      el: Element;
+      cb: IntersectionObserverCallback;
+      options?: IntersectionObserverInit;
+      disconnected: boolean;
+    }> = [];
+
+    class MockIntersectionObserver {
+      private record: (typeof observed)[number] | null = null;
+      private cb: IntersectionObserverCallback;
+      private options?: IntersectionObserverInit;
+
+      constructor(cb: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+        this.cb = cb;
+        this.options = options;
+      }
+
+      observe(el: Element) {
+        this.record = { el, cb: this.cb, options: this.options, disconnected: false };
+        observed.push(this.record);
+      }
+
+      unobserve() {}
+
+      disconnect() {
+        if (this.record) {
+          this.record.disconnected = true;
+        }
+      }
+
+      takeRecords() {
+        return [];
+      }
+    }
+
+    const originalIO = globalThis.IntersectionObserver;
+    globalThis.IntersectionObserver = MockIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    try {
+      vi.spyOn(apiClient, 'get').mockResolvedValue({
+        ...mockContents,
+        folders: [],
+        files: [
+          {
+            id: 'file-lazy-thumb',
+            folder_id: null,
+            name: 'foto.jpg',
+            mime_type: 'image/jpeg',
+            size_bytes: 2048,
+            sha256: 'lazysha',
+            is_plain_text: false,
+            is_previewable: true,
+            has_thumbnail: true,
+            thumbnail_version: 3,
+            created_at: '2026-12-11T00:00:00Z',
+            updated_at: '2026-12-11T00:00:00Z',
+          },
+        ],
+      });
+
+      const fetchRawSpy = vi.spyOn(apiClient, 'fetchRaw').mockResolvedValue(
+        new Response(new Blob(['jpeg'], { type: 'image/jpeg' }), { status: 200 })
+      );
+      if (!URL.createObjectURL) {
+        URL.createObjectURL = vi.fn(() => 'blob:lazy-thumb');
+      } else {
+        vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:lazy-thumb');
+      }
+      if (!URL.revokeObjectURL) {
+        URL.revokeObjectURL = vi.fn();
+      } else {
+        vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+      }
+
+      renderFilesPage();
+
+      const card = await screen.findByTestId('file-card');
+      expect(observed).toHaveLength(1);
+      expect(observed[0].options).toEqual({ rootMargin: '200px' });
+
+      // Not intersecting yet -> MUST NOT fetch thumbnail
+      expect(fetchRawSpy).not.toHaveBeenCalled();
+      expect(card.querySelector('img')).toBeNull();
+
+      // Trigger non-intersecting observation -> still does not fetch
+      act(() => {
+        observed[0].cb(
+          [{ isIntersecting: false, target: observed[0].el } as IntersectionObserverEntry],
+          {} as IntersectionObserver
+        );
+      });
+      expect(fetchRawSpy).not.toHaveBeenCalled();
+
+      // Card enters viewport -> fetches thumbnail and disconnects observer
+      act(() => {
+        observed[0].cb(
+          [{ isIntersecting: true, target: observed[0].el } as IntersectionObserverEntry],
+          {} as IntersectionObserver
+        );
+      });
+
+      await waitFor(() => {
+        expect(fetchRawSpy).toHaveBeenCalledWith(
+          '/files/file-lazy-thumb/thumbnail?v=3',
+          expect.objectContaining({ signal: expect.any(AbortSignal) })
+        );
+        expect(card.querySelector('img')).toHaveAttribute('src', 'blob:lazy-thumb');
+      });
+      expect(observed[0].disconnected).toBe(true);
+    } finally {
+      globalThis.IntersectionObserver = originalIO;
+    }
+  });
 });

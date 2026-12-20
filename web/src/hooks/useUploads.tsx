@@ -424,8 +424,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
               });
             }
           } catch (err) {
-            if (err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT')) {
+            let finalErr: unknown = err;
+
+            if (err instanceof ApiError && (err.status === 409 || err.code === 'NAME_CONFLICT')) {
               let resolvedId: string | null = null;
+              let lookupFailed = false;
               try {
                 const siblings = await getExistingChildren(parentId);
                 const match = siblings.find(
@@ -434,11 +437,12 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                 if (match) {
                   resolvedId = match.id;
                 }
-              } catch {
-                // Fall through to variant creation
+              } catch (lookupErr) {
+                lookupFailed = true;
+                finalErr = lookupErr;
               }
 
-              if (!resolvedId) {
+              if (!lookupFailed && !resolvedId) {
                 for (let suffix = 1; suffix <= 5; suffix++) {
                   try {
                     const variant = await apiClient.post<Folder>('/folders', {
@@ -458,10 +462,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
                   } catch (variantErr) {
                     if (
                       variantErr instanceof ApiError &&
-                      (variantErr.status === 409 || variantErr.code === 'CONFLICT')
+                      (variantErr.status === 409 || variantErr.code === 'NAME_CONFLICT')
                     ) {
                       continue;
                     }
+                    finalErr = variantErr;
                     break;
                   }
                 }
@@ -475,7 +480,11 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
             failedDirs.add(dirPath);
             const msg =
-              err instanceof ApiError ? err.message : tRef.current('uploads.folderCreateGenericError');
+              finalErr instanceof ApiError
+                ? finalErr.message
+                : finalErr instanceof Error && finalErr.message
+                  ? finalErr.message
+                  : tRef.current('uploads.folderCreateGenericError');
             toast?.notify(
               tRef.current('uploads.folderCreateError', { name, message: msg }),
               'danger'

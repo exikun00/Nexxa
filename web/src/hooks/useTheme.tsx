@@ -25,6 +25,24 @@ interface ThemeContextValue {
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
+const notifiedThemeErrors = new WeakSet<object>();
+let lastNotifiedNonObjectError: unknown = undefined;
+
+export function wasThemeErrorNotified(err: unknown): boolean {
+  if (err !== null && typeof err === 'object') {
+    return notifiedThemeErrors.has(err);
+  }
+  return err !== undefined && err === lastNotifiedNonObjectError;
+}
+
+function markThemeErrorNotified(err: unknown): void {
+  if (err !== null && typeof err === 'object') {
+    notifiedThemeErrors.add(err);
+  } else {
+    lastNotifiedNonObjectError = err;
+  }
+}
+
 function readCachedTheme(): { color: ThemeColor; mode: ThemeMode } {
   try {
     const raw = localStorage.getItem(THEME_CACHE_KEY);
@@ -120,7 +138,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         }
         const message =
           err instanceof ApiError ? err.message : translate(getCachedLocale(), 'settings.themeSaveError');
-        optionalToast?.notify(message, 'danger');
+        if (optionalToast) {
+          optionalToast.notify(message, 'danger');
+          markThemeErrorNotified(err);
+        }
         throw err;
       }
     },
@@ -153,7 +174,10 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
         }
         const message =
           err instanceof ApiError ? err.message : translate(getCachedLocale(), 'settings.themeSaveError');
-        optionalToast?.notify(message, 'danger');
+        if (optionalToast) {
+          optionalToast.notify(message, 'danger');
+          markThemeErrorNotified(err);
+        }
         throw err;
       }
     },

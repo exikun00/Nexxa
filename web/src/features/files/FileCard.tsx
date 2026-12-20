@@ -50,7 +50,9 @@ export function FileCard({
 }: FileCardProps) {
   const [thumbUrl, setThumbUrl] = useState<string | null>(null);
   const [thumbFailed, setThumbFailed] = useState(false);
+  const [isVisible, setIsVisible] = useState<boolean>(() => typeof IntersectionObserver === 'undefined');
 
+  const cardRef = useRef<HTMLDivElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
   const touchMovedRef = useRef(false);
@@ -61,9 +63,37 @@ export function FileCard({
   const thumbVersion = file.thumbnail_version ?? 0;
 
   useEffect(() => {
+    if (!hasThumb || isVisible) return;
+    if (typeof IntersectionObserver === 'undefined') {
+      setIsVisible(true);
+      return;
+    }
+    const el = cardRef.current;
+    if (!el) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) {
+          setIsVisible(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '200px' }
+    );
+    observer.observe(el);
+
+    return () => {
+      observer.disconnect();
+    };
+  }, [hasThumb, isVisible]);
+
+  useEffect(() => {
     if (!hasThumb) {
       setThumbUrl(null);
       setThumbFailed(false);
+      return;
+    }
+    if (!isVisible) {
       return;
     }
 
@@ -95,7 +125,7 @@ export function FileCard({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [file.id, hasThumb, thumbVersion]);
+  }, [file.id, hasThumb, isVisible, thumbVersion]);
 
   useEffect(() => {
     return () => {
@@ -178,6 +208,7 @@ export function FileCard({
 
   return (
     <div
+      ref={cardRef}
       data-selectable-key={itemKey}
       data-item-hit="true"
       data-testid="file-card"

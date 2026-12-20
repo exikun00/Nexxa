@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { UNSAFE_NavigationContext, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Save, Download, AlertTriangle, Hash } from 'lucide-react';
 import { apiClient, ApiError } from '../../api/apiClient';
 import { useToast } from '../../components/ui/Toast';
@@ -18,6 +18,7 @@ const MAX_GUTTER_LINES = 5000;
 export function TextFileEditor() {
   const { fileId } = useParams<{ fileId: string }>();
   const navigate = useNavigate();
+  const navigationContext = useContext(UNSAFE_NavigationContext);
   const { notify } = useToast();
   const realtime = useOptionalRealtime();
   const { t } = useI18n();
@@ -39,16 +40,21 @@ export function TextFileEditor() {
   const [binaryFilename, setBinaryFilename] = useState<string>(() => t('editor.binaryDefaultFilename'));
   const [loadError, setLoadError] = useState<string | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
+  const [deletedRemotely, setDeletedRemotely] = useState(false);
   const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
 
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const isDirtyRef = useRef(false);
+  const deletedRemotelyRef = useRef(false);
   const versionRef = useRef<number | undefined>(undefined);
+  const pendingNavigationRef = useRef<(() => void) | null>(null);
+  const bypassNavigationGuardRef = useRef(false);
 
   const isDirty = content !== originalContent;
   isDirtyRef.current = isDirty;
+  deletedRemotelyRef.current = deletedRemotely;
   versionRef.current = fileMeta?.version;
 
   const loadContent = useCallback(async () => {
@@ -61,6 +67,7 @@ export function TextFileEditor() {
     setBinaryError(null);
     setLoadError(null);
     setConflictError(null);
+    setDeletedRemotely(false);
 
     try {
       const data = await apiClient.get<FileContentResponse>(`/files/${fileId}/content`, {
@@ -115,12 +122,19 @@ export function TextFileEditor() {
     };
   }, [loadContent]);
 
-  // Live SSE sync for remote edits to the open text file
+  // Live SSE sync for remote edits and deletions of the open text file
   useEffect(() => {
     if (!realtime || !fileId) return;
-    return realtime.subscribe('file.updated', (event) => {
+    return realtime.subscribe(['file.updated', 'file.deleted', 'file.purged'], (event) => {
       const payload = event.data as FileRealtimePayload;
       if (payload.file_id !== fileId) return;
+
+      if (event.type === 'file.deleted' || event.type === 'file.purged') {
+        setDeletedRemotely(true);
+        notify(t('editor.deletedRemotely'), 'warning');
+        return;
+      }
+
       if (
         typeof payload.version === 'number' &&
         typeof versionRef.current === 'number' &&
@@ -134,11 +148,15 @@ export function TextFileEditor() {
         void loadContent();
       }
     });
-  }, [realtime, fileId, loadContent, t]);
+  }, [realtime, fileId, loadContent, notify, t]);
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {
       if (!fileId || !fileMeta || saveState === 'saving') return;
+      if (deletedRemotelyRef.current) {
+        notify(t('editor.deletedRemotely'), 'warning');
+        return;
+      }
       setSaveState('saving');
       setConflictError(null);
       try {
@@ -172,18 +190,56 @@ export function TextFileEditor() {
     [fileId, fileMeta, content, saveState, notify, t]
   );
 
-  // Ctrl/Cmd + S shortcut (skips redundant PUT when document has no unsaved edits)
+  // Ctrl/Cmd + S shortcut (skips redundant PUT when document has no unsaved edits or was deleted remotely)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
         e.preventDefault();
-        if (!isDirty) return;
+        if (!isDirty || deletedRemotelyRef.current) return;
         void handleSave(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleSave, isDirty]);
+
+  // Guard internal router navigation (BrowserRouter & MemoryRouter compatible) when dirty
+  useEffect(() => {
+    const navigator = navigationContext?.navigator;
+    if (!navigator) return;
+
+    const origPush = navigator.push;
+    const origReplace = navigator.replace;
+    const origGo = navigator.go;
+
+    const guardNavigation =
+      <T extends unknown[]>(origFn: (...args: T) => void) =>
+      (...args: T) => {
+        if (bypassNavigationGuardRef.current || !isDirtyRef.current) {
+          origFn.apply(navigator, args);
+          return;
+        }
+        pendingNavigationRef.current = () => {
+          bypassNavigationGuardRef.current = true;
+          try {
+            origFn.apply(navigator, args);
+          } finally {
+            bypassNavigationGuardRef.current = false;
+          }
+        };
+        setLeaveConfirmOpen(true);
+      };
+
+    navigator.push = guardNavigation(origPush);
+    navigator.replace = guardNavigation(origReplace);
+    navigator.go = guardNavigation(origGo);
+
+    return () => {
+      navigator.push = origPush;
+      navigator.replace = origReplace;
+      navigator.go = origGo;
+    };
+  }, [navigationContext]);
 
   // Warn before closing tab with unsaved changes
   useEffect(() => {
@@ -197,10 +253,39 @@ export function TextFileEditor() {
 
   const handleBack = () => {
     if (isDirty) {
+      pendingNavigationRef.current = () => {
+        bypassNavigationGuardRef.current = true;
+        try {
+          navigate(-1);
+        } finally {
+          bypassNavigationGuardRef.current = false;
+        }
+      };
       setLeaveConfirmOpen(true);
       return;
     }
     navigate(-1);
+  };
+
+  const handleCancelLeave = () => {
+    pendingNavigationRef.current = null;
+    setLeaveConfirmOpen(false);
+  };
+
+  const handleConfirmLeave = () => {
+    const proceed = pendingNavigationRef.current;
+    pendingNavigationRef.current = null;
+    setLeaveConfirmOpen(false);
+    if (proceed) {
+      proceed();
+      return;
+    }
+    bypassNavigationGuardRef.current = true;
+    try {
+      navigate(-1);
+    } finally {
+      bypassNavigationGuardRef.current = false;
+    }
   };
 
   if (loading) {
@@ -300,14 +385,44 @@ export function TextFileEditor() {
             <Hash className="h-3.5 w-3.5" strokeWidth={1.75} />
           </Button>
 
-          <Button size="sm" loading={saveState === 'saving'} onClick={() => void handleSave(false)}>
+          <Button
+            size="sm"
+            loading={saveState === 'saving'}
+            disabled={deletedRemotely}
+            onClick={() => void handleSave(false)}
+          >
             <Save className="h-4 w-4" strokeWidth={1.75} />
             {t('common.save')}
           </Button>
         </div>
       </div>
 
-      {conflictError && (
+      {deletedRemotely && (
+        <div
+          role="alert"
+          data-testid="editor-deleted-remotely-alert"
+          className="p-4 flex flex-wrap items-center justify-between gap-3"
+          style={{
+            backgroundColor: 'var(--status-danger-bg)',
+            color: 'var(--status-danger-fg)',
+            borderRadius: 'var(--radius-card)',
+          }}
+        >
+          <div className="flex items-center gap-2 text-sm font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span>{t('editor.deletedRemotely')}</span>
+          </div>
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => navigate('/files')}
+          >
+            {t('editor.backToFiles')}
+          </Button>
+        </div>
+      )}
+
+      {conflictError && !deletedRemotely && (
         <div
           role="alert"
           className="p-4 flex flex-wrap items-center justify-between gap-3"
@@ -382,21 +497,15 @@ export function TextFileEditor() {
 
       <Modal
         open={leaveConfirmOpen}
-        onClose={() => setLeaveConfirmOpen(false)}
+        onClose={handleCancelLeave}
         title={t('editor.leaveTitle')}
         description={t('editor.leaveDesc')}
       >
         <div className="flex justify-end gap-2 pt-2">
-          <Button variant="secondary" onClick={() => setLeaveConfirmOpen(false)}>
+          <Button variant="secondary" onClick={handleCancelLeave}>
             {t('editor.keepEditing')}
           </Button>
-          <Button
-            variant="danger"
-            onClick={() => {
-              setLeaveConfirmOpen(false);
-              navigate(-1);
-            }}
-          >
+          <Button variant="danger" onClick={handleConfirmLeave}>
             {t('editor.discardAndLeave')}
           </Button>
         </div>

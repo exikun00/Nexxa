@@ -271,6 +271,169 @@ function FolderCard({
   );
 }
 
+interface ListRowItemProps {
+  item: SelectableItem;
+  isSelected: boolean;
+  isCut: boolean;
+  isDropTarget: boolean;
+  hasActiveSelection: boolean;
+  draggable: boolean;
+  onClick: (e: React.MouseEvent) => void;
+  onDoubleClick: (e: React.MouseEvent) => void;
+  onContextMenu: (e: React.MouseEvent) => void;
+  onOpen: () => void;
+  onLongPress: (x: number, y: number) => void;
+  onDragStart: (e: React.DragEvent) => void;
+  onDragEnd: (e: React.DragEvent) => void;
+  onDragOver?: (e: React.DragEvent) => void;
+  onDragLeave?: (e: React.DragEvent) => void;
+  onDrop?: (e: React.DragEvent) => void;
+}
+
+function ListRowItem({
+  item,
+  isSelected,
+  isCut,
+  isDropTarget,
+  hasActiveSelection,
+  draggable,
+  onClick,
+  onDoubleClick,
+  onContextMenu,
+  onOpen,
+  onLongPress,
+  onDragStart,
+  onDragEnd,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+}: ListRowItemProps) {
+  const timerRef = useRef<number | null>(null);
+  const startRef = useRef<{ x: number; y: number } | null>(null);
+  const movedRef = useRef(false);
+  const longPressFiredRef = useRef(false);
+  const recentTouchTapRef = useRef(false);
+
+  const clearTimer = () => {
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+  };
+
+  useEffect(() => clearTimer, []);
+
+  const isFolder = item.type === 'folder';
+
+  return (
+    <tr
+      data-selectable-key={item.key}
+      data-drop-target={isDropTarget ? 'true' : undefined}
+      aria-selected={isSelected}
+      onDragOver={onDragOver}
+      onDragLeave={onDragLeave}
+      onDrop={onDrop}
+      className="text-sm transition-colors"
+      style={{
+        borderBottom: '1px solid var(--border-subtle)',
+        backgroundColor: isDropTarget
+          ? 'var(--accent-surface-strong)'
+          : isSelected
+            ? 'var(--accent-surface)'
+            : 'transparent',
+        color: isDropTarget || isSelected ? 'var(--accent-on-surface)' : 'var(--text-primary)',
+        outline: isDropTarget ? '2px dashed var(--accent-solid)' : undefined,
+        outlineOffset: isDropTarget ? '-2px' : undefined,
+        opacity: isCut ? 0.55 : 1,
+      }}
+    >
+      <td className="py-2.5 px-4">
+        <div
+          data-item-hit="true"
+          draggable={draggable}
+          onDragStart={onDragStart}
+          onDragEnd={onDragEnd}
+          onClick={(e) => {
+            if (longPressFiredRef.current) {
+              e.preventDefault();
+              e.stopPropagation();
+              longPressFiredRef.current = false;
+              return;
+            }
+            if (recentTouchTapRef.current && !hasActiveSelection) {
+              recentTouchTapRef.current = false;
+              e.stopPropagation();
+              onOpen();
+              return;
+            }
+            onClick(e);
+          }}
+          onDoubleClick={onDoubleClick}
+          onContextMenu={onContextMenu}
+          onTouchStart={(e) => {
+            if (e.touches.length !== 1) return;
+            const touch = e.touches[0];
+            startRef.current = { x: touch.clientX, y: touch.clientY };
+            movedRef.current = false;
+            longPressFiredRef.current = false;
+            recentTouchTapRef.current = false;
+            clearTimer();
+            const x = touch.clientX;
+            const y = touch.clientY;
+            timerRef.current = window.setTimeout(() => {
+              timerRef.current = null;
+              longPressFiredRef.current = true;
+              onLongPress(x, y);
+            }, LONG_PRESS_MS);
+          }}
+          onTouchMove={(e) => {
+            if (!startRef.current || e.touches.length !== 1) return;
+            const touch = e.touches[0];
+            if (
+              Math.hypot(touch.clientX - startRef.current.x, touch.clientY - startRef.current.y) >
+              TOUCH_MOVE_CANCEL_PX
+            ) {
+              movedRef.current = true;
+              clearTimer();
+            }
+          }}
+          onTouchEnd={() => {
+            clearTimer();
+            if (!longPressFiredRef.current && !movedRef.current) {
+              recentTouchTapRef.current = true;
+              window.setTimeout(() => {
+                recentTouchTapRef.current = false;
+              }, 350);
+            }
+            startRef.current = null;
+          }}
+          onTouchCancel={clearTimer}
+          className="inline-flex items-center gap-3 font-medium max-w-full cursor-pointer py-0.5 pr-3 rounded"
+        >
+          {isFolder ? (
+            <FolderIcon
+              className="h-5 w-5 shrink-0"
+              style={{ color: isSelected ? 'var(--accent-on-surface)' : 'var(--accent-solid)' }}
+              strokeWidth={1.75}
+            />
+          ) : (
+            <FileTypeIcon
+              filename={item.file.name}
+              mimeType={item.file.mime_type}
+              size="sm"
+              selected={isSelected}
+              showBadge={false}
+            />
+          )}
+          <span className="truncate max-w-[260px] sm:max-w-[440px]" title={item.name}>
+            {item.name}
+          </span>
+        </div>
+      </td>
+    </tr>
+  );
+}
+
 export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
   const { folderId } = useParams<{ folderId?: string }>();
   const currentFolderId = folderId ?? null;
@@ -938,7 +1101,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
         name: newFolderName.trim(),
         parent_id: currentFolderId,
       });
-      if (clipboard && clipboard.items.length > 0 && created?.id) {
+      if (created?.id) {
         recordHistory({
           type: 'create_folder',
           id: created.id,
@@ -1791,69 +1954,30 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
               </thead>
               <tbody>
                 {orderedItems.map((item) => {
-                  const isSelected = selectedKeys.has(item.key);
-                  const isCut = cutKeySet.has(item.key);
                   const isFolder = item.type === 'folder';
-                  const isDropTarget = isFolder && dropTargetFolderId === item.id;
-
                   return (
-                    <tr
+                    <ListRowItem
                       key={item.key}
-                      data-selectable-key={item.key}
-                      data-drop-target={isDropTarget ? 'true' : undefined}
-                      aria-selected={isSelected}
+                      item={item}
+                      isSelected={selectedKeys.has(item.key)}
+                      isCut={cutKeySet.has(item.key)}
+                      isDropTarget={isFolder && dropTargetFolderId === item.id}
+                      hasActiveSelection={hasActiveSelection}
+                      draggable={!anyModalOpen}
+                      onClick={(e) => handleItemClick(e, item)}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        handleOpenItem(item);
+                      }}
+                      onContextMenu={(e) => handleItemContextMenu(e, item)}
+                      onOpen={() => handleOpenItem(item)}
+                      onLongPress={(x, y) => handleItemLongPress(item, x, y)}
+                      onDragStart={(e) => handleItemDragStart(e, item)}
+                      onDragEnd={clearInternalDrag}
                       onDragOver={isFolder ? (e) => handleFolderDragOver(e, item.id) : undefined}
                       onDragLeave={isFolder ? (e) => handleFolderDragLeave(e, item.id) : undefined}
                       onDrop={isFolder ? (e) => handleFolderDrop(e, item.folder) : undefined}
-                      className="text-sm transition-colors"
-                      style={{
-                        borderBottom: '1px solid var(--border-subtle)',
-                        backgroundColor: isDropTarget
-                          ? 'var(--accent-surface-strong)'
-                          : isSelected
-                            ? 'var(--accent-surface)'
-                            : 'transparent',
-                        color: isDropTarget || isSelected ? 'var(--accent-on-surface)' : 'var(--text-primary)',
-                        outline: isDropTarget ? '2px dashed var(--accent-solid)' : undefined,
-                        outlineOffset: isDropTarget ? '-2px' : undefined,
-                        opacity: isCut ? 0.55 : 1,
-                      }}
-                    >
-                      <td className="py-2.5 px-4">
-                        <div
-                          data-item-hit="true"
-                          draggable={!anyModalOpen}
-                          onDragStart={(e) => handleItemDragStart(e, item)}
-                          onDragEnd={clearInternalDrag}
-                          onClick={(e) => handleItemClick(e, item)}
-                          onDoubleClick={(e) => {
-                            e.stopPropagation();
-                            handleOpenItem(item);
-                          }}
-                          onContextMenu={(e) => handleItemContextMenu(e, item)}
-                          className="inline-flex items-center gap-3 font-medium max-w-full cursor-pointer py-0.5 pr-3 rounded"
-                        >
-                          {isFolder ? (
-                            <FolderIcon
-                              className="h-5 w-5 shrink-0"
-                              style={{ color: isSelected ? 'var(--accent-on-surface)' : 'var(--accent-solid)' }}
-                              strokeWidth={1.75}
-                            />
-                          ) : (
-                            <FileTypeIcon
-                              filename={item.file.name}
-                              mimeType={item.file.mime_type}
-                              size="sm"
-                              selected={isSelected}
-                              showBadge={false}
-                            />
-                          )}
-                          <span className="truncate max-w-[260px] sm:max-w-[440px]" title={item.name}>
-                            {item.name}
-                          </span>
-                        </div>
-                      </td>
-                    </tr>
+                    />
                   );
                 })}
               </tbody>
