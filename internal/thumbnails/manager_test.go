@@ -366,7 +366,10 @@ func TestThumbnailStrict90PercentCutoffAndStartupReconciliation(t *testing.T) {
 
 	// Restart with LOWERED limit so only the smaller text thumbnails fit (threshold < used with bigImg, >= 3 small text thumbs).
 	smallTotal := biggerMgr.Stats().UsedBytes
-	bigInfo, _ := os.Stat(filepath.Join(env.thumbsDir, strings.ToLower(bigImg.ID[:2]), bigImg.ID+".png"))
+	bigInfo, err := os.Stat(filepath.Join(env.thumbsDir, strings.ToLower(bigImg.ID[:2]), bigImg.ID+"_v1.png"))
+	if err != nil {
+		t.Fatalf("stat versioned bigImg thumbnail: %v", err)
+	}
 	withoutBig := smallTotal - bigInfo.Size()
 	loweredMax := int64(float64(withoutBig)/0.90) + 100
 
@@ -593,5 +596,96 @@ func TestStartBackfillGeneratesMissingThumbnails(t *testing.T) {
 	}
 	if mgr.Stats().UsedBytes == 0 {
 		t.Fatalf("expected non-zero used_bytes after backfill")
+	}
+}
+
+func TestThumbnailVersionedPathPreservesPreviousOnSQLiteFailure(t *testing.T) {
+	ctx := context.Background()
+	env := newThumbTestEnv(t)
+
+	mgr := NewManager(env.db, env.blobs, env.thumbsDir, 10<<20, discardLogger())
+	if err := mgr.ReconcileOnStartup(ctx); err != nil {
+		t.Fatalf("ReconcileOnStartup: %v", err)
+	}
+
+	// 1. Generate v1 thumbnail and verify versioned path on disk & DB.
+	doc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "versionado.txt", "Contenido version uno")
+	if err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+	mgr.ProcessFile(ctx, doc)
+
+	shard := strings.ToLower(doc.ID[:2])
+	v1Rel := shard + "/" + doc.ID + "_v1.svg"
+	v2Rel := shard + "/" + doc.ID + "_v2.svg"
+	v1Full := filepath.Join(env.thumbsDir, filepath.FromSlash(v1Rel))
+	v2Full := filepath.Join(env.thumbsDir, filepath.FromSlash(v2Rel))
+
+	if _, err := os.Stat(v1Full); err != nil {
+		t.Fatalf("expected versioned v1 thumbnail on disk at %s: %v", v1Full, err)
+	}
+	v1Used := mgr.Stats().UsedBytes
+	if v1Used <= 0 {
+		t.Fatalf("expected positive used_bytes after v1 generation, got %d", v1Used)
+	}
+
+	// 2. Edit the file and simulate a SQLite write failure on file_thumbnails update.
+	updatedDoc, err := env.files.UpdateTextContent(ctx, env.ownerID, doc.ID, "Contenido version dos fallida", nil)
+	if err != nil {
+		t.Fatalf("UpdateTextContent: %v", err)
+	}
+
+	if _, err := env.db.Writer().ExecContext(ctx, `
+		CREATE TRIGGER fail_file_thumbnails_update
+		BEFORE UPDATE ON file_thumbnails
+		BEGIN
+			SELECT RAISE(ABORT, 'simulated sqlite failure');
+		END;
+	`); err != nil {
+		t.Fatalf("create failing trigger: %v", err)
+	}
+
+	mgr.ProcessFile(ctx, updatedDoc)
+
+	// New v2 file MUST be removed on SQLite failure, while v1 file & DB row MUST remain intact!
+	if _, err := os.Stat(v2Full); !os.IsNotExist(err) {
+		t.Fatalf("expected failed v2 thumbnail %s to be removed on SQLite error, stat err=%v", v2Full, err)
+	}
+	if _, err := os.Stat(v1Full); err != nil {
+		t.Fatalf("previous valid v1 thumbnail %s was destroyed on SQLite failure: %v", v1Full, err)
+	}
+	if mgr.Stats().UsedBytes != v1Used {
+		t.Fatalf("used_bytes changed after failed SQLite update: got %d, want %d", mgr.Stats().UsedBytes, v1Used)
+	}
+	c1, err := mgr.OpenThumbnail(ctx, env.ownerID, doc.ID)
+	if err != nil {
+		t.Fatalf("OpenThumbnail after failed SQLite update must still serve v1: %v", err)
+	}
+	svg1, _ := io.ReadAll(c1.File)
+	_ = c1.File.Close()
+	if c1.Version != 1 || !strings.Contains(string(svg1), "version uno") {
+		t.Fatalf("expected intact v1 thumbnail, got version=%d svg=%s", c1.Version, string(svg1))
+	}
+
+	// 3. Remove the failing trigger and retry -> v2 succeeds and cleans up v1!
+	if _, err := env.db.Writer().ExecContext(ctx, `DROP TRIGGER fail_file_thumbnails_update`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	mgr.ProcessFile(ctx, updatedDoc)
+
+	if _, err := os.Stat(v2Full); err != nil {
+		t.Fatalf("expected v2 thumbnail at %s after retry: %v", v2Full, err)
+	}
+	if _, err := os.Stat(v1Full); !os.IsNotExist(err) {
+		t.Fatalf("expected superseded v1 thumbnail %s to be removed after v2 commit, stat err=%v", v1Full, err)
+	}
+	c2, err := mgr.OpenThumbnail(ctx, env.ownerID, doc.ID)
+	if err != nil {
+		t.Fatalf("OpenThumbnail v2 after retry: %v", err)
+	}
+	svg2, _ := io.ReadAll(c2.File)
+	_ = c2.File.Close()
+	if c2.Version != 2 || !strings.Contains(string(svg2), "version dos") {
+		t.Fatalf("expected committed v2 thumbnail, got version=%d svg=%s", c2.Version, string(svg2))
 	}
 }

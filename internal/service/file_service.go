@@ -552,13 +552,24 @@ func (s *FileService) CommitStagedUpload(ctx context.Context, ownerID string, fo
 
 	// Verify full UTF-8/NUL safety and build FTS5 index body from staged temp file outside blobs.Lock().
 	indexBody := ""
-	if isPlainText && staged.SizeBytes <= s.maxTextEditBytes {
-		fullData, rerr := staged.ReadAll(s.maxTextEditBytes)
-		if rerr == nil {
+	if isPlainText {
+		if staged.SizeBytes <= s.maxTextEditBytes {
+			fullData, rerr := staged.ReadAll(s.maxTextEditBytes)
+			if rerr != nil {
+				return domain.File{}, rerr
+			}
 			if verr := storage.ValidatePlainTextPayload(name, fullData); verr != nil {
 				isPlainText = false
 			} else {
 				indexBody = string(fullData)
+			}
+		} else {
+			validUTF8, verr := staged.IsValidUTF8Stream()
+			if verr != nil {
+				return domain.File{}, verr
+			}
+			if !validUTF8 {
+				isPlainText = false
 			}
 		}
 	}

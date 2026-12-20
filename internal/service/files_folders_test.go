@@ -1031,3 +1031,81 @@ func TestSoftDeleteAndShareRevocationAtomicRollback(t *testing.T) {
 		}
 	}
 }
+
+func TestCommitStagedUploadStrictUTF8ValidationAndNoSilentFallback(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	env.files.maxTextEditBytes = 64 * 1024 // 64 KiB threshold for fast streaming boundary tests
+
+	// 1. <= maxTextEditBytes: if staged.ReadAll fails (staged already finalized/discarded),
+	// CommitStagedUpload MUST propagate the error instead of silently saving with empty indexBody.
+	stagedSmall, err := env.files.StageUpload(bytes.NewReader([]byte("texto valido para indexar")))
+	if err != nil {
+		t.Fatalf("StageUpload small: %v", err)
+	}
+	stagedSmall.Discard() // forces staged.ReadAll to return an error
+	if _, err := env.files.CommitStagedUpload(ctx, env.ownerID, nil, "roto.txt", stagedSmall); err == nil {
+		t.Fatalf("expected explicit error when staged.ReadAll fails, got nil")
+	}
+
+	// 2. > maxTextEditBytes with valid multi-byte UTF-8 across 32 KiB boundaries -> is_plain_text = true.
+	var validLarge bytes.Buffer
+	validLarge.Write(bytes.Repeat([]byte("a"), 32*1024-2))
+	validLarge.WriteString("€😀")
+	validLarge.Write(bytes.Repeat([]byte("b"), 40*1024))
+	stagedValidLarge, err := env.files.StageUpload(bytes.NewReader(validLarge.Bytes()))
+	if err != nil {
+		t.Fatalf("StageUpload valid large: %v", err)
+	}
+	defer stagedValidLarge.Discard()
+
+	largeTxt, err := env.files.CommitStagedUpload(ctx, env.ownerID, nil, "grande_valido.txt", stagedValidLarge)
+	if err != nil {
+		t.Fatalf("CommitStagedUpload valid large: %v", err)
+	}
+	if !largeTxt.IsPlainText {
+		t.Fatalf("expected IsPlainText=true for valid UTF-8 file > maxTextEditBytes")
+	}
+
+	// 3. > maxTextEditBytes with valid ASCII sample in first 8 KiB, but NUL byte past maxTextEditBytes -> is_plain_text = false.
+	nulLarge := append(bytes.Repeat([]byte("x"), 70*1024), 0x00, 'y')
+	stagedNulLarge, err := env.files.StageUpload(bytes.NewReader(nulLarge))
+	if err != nil {
+		t.Fatalf("StageUpload nul large: %v", err)
+	}
+	defer stagedNulLarge.Discard()
+
+	nulFile, err := env.files.CommitStagedUpload(ctx, env.ownerID, nil, "oculto_nul.txt", stagedNulLarge)
+	if err != nil {
+		t.Fatalf("CommitStagedUpload nul large: %v", err)
+	}
+	if nulFile.IsPlainText {
+		t.Fatalf("expected IsPlainText=false for >maxTextEditBytes file containing NUL byte past 8 KiB sample")
+	}
+
+	// 4. > maxTextEditBytes with valid ASCII sample in first 8 KiB, but invalid UTF-8 byte past maxTextEditBytes -> is_plain_text = false.
+	badUTF8Large := append(bytes.Repeat([]byte("x"), 70*1024), 0xFF, 0xFE)
+	stagedBadLarge, err := env.files.StageUpload(bytes.NewReader(badUTF8Large))
+	if err != nil {
+		t.Fatalf("StageUpload bad UTF-8 large: %v", err)
+	}
+	defer stagedBadLarge.Discard()
+
+	badUTF8File, err := env.files.CommitStagedUpload(ctx, env.ownerID, nil, "oculto_bad_utf8.txt", stagedBadLarge)
+	if err != nil {
+		t.Fatalf("CommitStagedUpload bad UTF-8 large: %v", err)
+	}
+	if badUTF8File.IsPlainText {
+		t.Fatalf("expected IsPlainText=false for >maxTextEditBytes file containing invalid UTF-8 past 8 KiB sample")
+	}
+
+	// 5. > maxTextEditBytes when streaming validation fails IO -> must propagate error explicitly.
+	stagedBrokenLarge, err := env.files.StageUpload(bytes.NewReader(bytes.Repeat([]byte("a"), 70*1024)))
+	if err != nil {
+		t.Fatalf("StageUpload broken large: %v", err)
+	}
+	stagedBrokenLarge.Discard()
+	if _, err := env.files.CommitStagedUpload(ctx, env.ownerID, nil, "grande_io_err.txt", stagedBrokenLarge); err == nil {
+		t.Fatalf("expected explicit error when streaming UTF-8 validation fails IO, got nil")
+	}
+}

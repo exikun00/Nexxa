@@ -156,3 +156,93 @@ func TestBlobStoreSizeLimitSecurityAndListOlderThan(t *testing.T) {
 		t.Fatalf("ListBlobsOlderThan = %v, want [%s]", oldIDs, oldID)
 	}
 }
+
+func TestStagedBlobIsValidUTF8Stream(t *testing.T) {
+	store, err := NewBlobStore(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	const chunk = 32 * 1024
+
+	// 1. Valid multi-chunk UTF-8 with 2-, 3-, and 4-byte runes straddling 32 KiB boundaries.
+	for _, tc := range []struct {
+		name   string
+		prefix int
+		runeB  []byte
+	}{
+		{"2byte_at_boundary", chunk - 1, []byte("é")},       // 1 byte before, 1 after
+		{"3byte_1_2_split", chunk - 1, []byte("€")},         // 1 byte before, 2 after
+		{"3byte_2_1_split", chunk - 2, []byte("€")},         // 2 bytes before, 1 after
+		{"4byte_1_3_split", chunk - 1, []byte("😀")},        // 1 byte before, 3 after
+		{"4byte_2_2_split", chunk - 2, []byte("😀")},        // 2 bytes before, 2 after
+		{"4byte_3_1_split", chunk - 3, []byte("😀")},        // 3 bytes before, 1 after
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			buf.Write(bytes.Repeat([]byte("a"), tc.prefix))
+			buf.Write(tc.runeB)
+			buf.Write(bytes.Repeat([]byte("z"), chunk+1024))
+
+			staged, err := store.StageBytes(buf.Bytes(), int64(buf.Len()+1024))
+			if err != nil {
+				t.Fatalf("StageBytes: %v", err)
+			}
+			defer staged.Discard()
+
+			ok, err := staged.IsValidUTF8Stream()
+			if err != nil {
+				t.Fatalf("IsValidUTF8Stream error: %v", err)
+			}
+			if !ok {
+				t.Fatalf("expected valid UTF-8 stream for %s", tc.name)
+			}
+		})
+	}
+
+	// 2. NUL byte past the first 32 KiB chunk must be rejected as non-plain-text.
+	nulPayload := append(bytes.Repeat([]byte("a"), chunk+512), 0x00, 'b')
+	stagedNul, err := store.StageBytes(nulPayload, int64(len(nulPayload)+1024))
+	if err != nil {
+		t.Fatalf("StageBytes nul: %v", err)
+	}
+	defer stagedNul.Discard()
+	if ok, err := stagedNul.IsValidUTF8Stream(); err != nil || ok {
+		t.Fatalf("expected (false, nil) for stream with NUL byte, got (%v, %v)", ok, err)
+	}
+
+	// 3. Invalid UTF-8 byte past the first 32 KiB chunk must be rejected.
+	badUTF8 := append(bytes.Repeat([]byte("a"), chunk+512), 0xFF, 'b')
+	stagedBad, err := store.StageBytes(badUTF8, int64(len(badUTF8)+1024))
+	if err != nil {
+		t.Fatalf("StageBytes bad UTF-8: %v", err)
+	}
+	defer stagedBad.Discard()
+	if ok, err := stagedBad.IsValidUTF8Stream(); err != nil || ok {
+		t.Fatalf("expected (false, nil) for stream with invalid UTF-8 byte, got (%v, %v)", ok, err)
+	}
+
+	// 4. Truncated multi-byte rune at EOF must be rejected.
+	truncEOF := append(bytes.Repeat([]byte("a"), chunk-1), 0xE2, 0x82) // incomplete '€' at EOF
+	stagedTrunc, err := store.StageBytes(truncEOF, int64(len(truncEOF)+1024))
+	if err != nil {
+		t.Fatalf("StageBytes trunc EOF: %v", err)
+	}
+	defer stagedTrunc.Discard()
+	if ok, err := stagedTrunc.IsValidUTF8Stream(); err != nil || ok {
+		t.Fatalf("expected (false, nil) for truncated UTF-8 at EOF, got (%v, %v)", ok, err)
+	}
+
+	// 5. Missing/removed temp file returns an explicit IO error (never silent false/true).
+	stagedMissing, err := store.StageBytes([]byte("hello"), 1024)
+	if err != nil {
+		t.Fatalf("StageBytes missing: %v", err)
+	}
+	if err := os.Remove(stagedMissing.tempPath); err != nil {
+		t.Fatalf("remove tempPath: %v", err)
+	}
+	if ok, err := stagedMissing.IsValidUTF8Stream(); err == nil || ok {
+		t.Fatalf("expected IO error for missing temp file, got (%v, %v)", ok, err)
+	}
+	stagedMissing.Discard()
+}

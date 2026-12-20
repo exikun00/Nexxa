@@ -122,6 +122,7 @@ func (s *StorageService) GetStats(ctx context.Context) (StorageStats, error) {
 			if physSize, ok := s.blobs.StatSize(rec.BlobID); ok {
 				size = physSize
 			} else {
+				slog.Error("missing_physical_blob_in_quota_scan", "blob_id", rec.BlobID, "name", rec.Name)
 				size = 0
 			}
 		}

@@ -178,6 +178,13 @@ func (s *ShareService) Create(ctx context.Context, ownerID string, in CreateShar
 	var exp *time.Time
 	if in.ExpiresAt != nil {
 		t := in.ExpiresAt.UTC()
+		if !t.After(now) {
+			return ShareLinkView{}, domain.NewError(
+				http.StatusBadRequest,
+				domain.ErrCodeValidation,
+				"La fecha de expiración debe ser posterior al momento actual.",
+			)
+		}
 		exp = &t
 	}
 
@@ -213,6 +220,9 @@ func (s *ShareService) List(ctx context.Context, ownerID string) ([]ShareLinkVie
 	for _, l := range links {
 		name, err := s.resolveActiveTargetName(ctx, ownerID, l.TargetType, l.TargetID)
 		if err != nil {
+			if !isNotFoundAppError(err) {
+				return nil, err
+			}
 			name = "(eliminado)"
 		}
 		out = append(out, toShareLinkView(l, name))
@@ -236,6 +246,9 @@ func (s *ShareService) ListByTarget(ctx context.Context, ownerID string, targetT
 
 	targetName, err := s.resolveActiveTargetName(ctx, ownerID, targetType, targetID)
 	if err != nil {
+		if !isNotFoundAppError(err) {
+			return nil, err
+		}
 		targetName = "(eliminado)"
 	}
 
@@ -273,11 +286,19 @@ func (s *ShareService) Update(ctx context.Context, ownerID, shareID string, in U
 		link.PasswordHash = &h
 	}
 
+	now := s.nowFn().UTC()
 	if in.HasExpiresAt {
 		if in.ExpiresAt == nil {
 			link.ExpiresAt = nil
 		} else {
 			t := in.ExpiresAt.UTC()
+			if !t.After(now) {
+				return ShareLinkView{}, domain.NewError(
+					http.StatusBadRequest,
+					domain.ErrCodeValidation,
+					"La fecha de expiración debe ser posterior al momento actual.",
+				)
+			}
 			link.ExpiresAt = &t
 		}
 	}
@@ -289,7 +310,7 @@ func (s *ShareService) Update(ctx context.Context, ownerID, shareID string, in U
 		link.MaxDownloads = in.MaxDownloads
 	}
 
-	link.UpdatedAt = s.nowFn().UTC()
+	link.UpdatedAt = now
 	updated, err := s.shares.Update(ctx, link)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -300,6 +321,9 @@ func (s *ShareService) Update(ctx context.Context, ownerID, shareID string, in U
 
 	name, err := s.resolveActiveTargetName(ctx, ownerID, updated.TargetType, updated.TargetID)
 	if err != nil {
+		if !isNotFoundAppError(err) {
+			return ShareLinkView{}, err
+		}
 		name = "(eliminado)"
 	}
 	return toShareLinkView(updated, name), nil
@@ -498,6 +522,20 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 		}
 		if len(folders) == 0 {
 			return nil, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "La carpeta compartida ya no está disponible.")
+		}
+
+		// Verify all file blobs exist and are readable BEFORE consuming download_count.
+		checkedBlobs := make(map[string]struct{}, len(files))
+		for _, fi := range files {
+			if _, seen := checkedBlobs[fi.BlobID]; seen {
+				continue
+			}
+			f, err := s.blobs.Open(fi.BlobID)
+			if err != nil {
+				return nil, err
+			}
+			_ = f.Close()
+			checkedBlobs[fi.BlobID] = struct{}{}
 		}
 
 		ok, err := s.shares.IncrementDownloadCountAtomic(ctx, link.ID, s.nowFn().UTC())
@@ -753,7 +791,7 @@ func (s *ShareService) streamFolderZIP(w io.Writer, folders []domain.Folder, fil
 
 		hdr := &zip.FileHeader{
 			Name:     entryName,
-			Method:   zip.Deflate,
+			Method:   zipMethodForFile(entryName),
 			Modified: fi.UpdatedAt,
 		}
 		entryWriter, err := zw.CreateHeader(hdr)
@@ -784,6 +822,27 @@ func sanitizeZipSegment(name string) string {
 		return "item"
 	}
 	return clean
+}
+
+var precompressedZIPExtensions = map[string]bool{
+	".mp4": true, ".mkv": true, ".mov": true, ".webm": true,
+	".jpg": true, ".jpeg": true, ".png": true, ".webp": true, ".avif": true, ".gif": true,
+	".zip": true, ".gz": true, ".tgz": true, ".7z": true, ".rar": true, ".bz2": true, ".xz": true, ".zst": true,
+	".mp3": true, ".aac": true, ".m4a": true, ".ogg": true, ".opus": true,
+	".pdf": true, ".woff2": true,
+}
+
+func zipMethodForFile(filename string) uint16 {
+	ext := strings.ToLower(path.Ext(filename))
+	if precompressedZIPExtensions[ext] {
+		return zip.Store
+	}
+	return zip.Deflate
+}
+
+func isNotFoundAppError(err error) bool {
+	var appErr *domain.AppError
+	return errors.As(err, &appErr) && appErr.Code == domain.ErrCodeNotFound
 }
 
 func toShareLinkView(l domain.ShareLink, targetName string) ShareLinkView {

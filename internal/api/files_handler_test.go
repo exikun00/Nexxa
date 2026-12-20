@@ -517,8 +517,8 @@ func TestPreviewSVGFontZipEntriesAndTrashMetadata(t *testing.T) {
 	if pvErr.Error.Code != domain.ErrCodePreviewNotSupported {
 		t.Errorf("zip /preview error code = %q, want %q", pvErr.Error.Code, domain.ErrCodePreviewNotSupported)
 	}
-	if pvErr.Error.Message != "" {
-		t.Errorf("zip /preview error message = %q, want empty (no warning text)", pvErr.Error.Message)
+	if pvErr.Error.Message != "Este archivo no admite vista previa integrada." {
+		t.Errorf("zip /preview error message = %q, want %q", pvErr.Error.Message, "Este archivo no admite vista previa integrada.")
 	}
 
 	// GET /files/{id}/zip-entries lists the archive contents cleanly
@@ -589,7 +589,7 @@ func TestPreviewSVGFontZipEntriesAndTrashMetadata(t *testing.T) {
 		t.Errorf("trashed zip not found in GET /trash")
 	}
 
-	// Trashed ZIP on /trash/files/{id}/preview returns 415 PREVIEW_NOT_SUPPORTED with empty message.
+	// Trashed ZIP on /trash/files/{id}/preview returns 415 PREVIEW_NOT_SUPPORTED with non-empty message.
 	trashZipPvReq := httptest.NewRequest(http.MethodGet, "/api/v1/trash/files/"+zipFile.ID+"/preview", nil)
 	trashZipPvReq.Header.Set("Authorization", "Bearer "+token)
 	trashZipPvRec := httptest.NewRecorder()
@@ -599,8 +599,8 @@ func TestPreviewSVGFontZipEntriesAndTrashMetadata(t *testing.T) {
 	}
 	var trashPvErr ErrorEnvelope
 	_ = json.Unmarshal(trashZipPvRec.Body.Bytes(), &trashPvErr)
-	if trashPvErr.Error.Code != domain.ErrCodePreviewNotSupported || trashPvErr.Error.Message != "" {
-		t.Errorf("trashed zip /preview error = %+v, want code=%q message=\"\"", trashPvErr.Error, domain.ErrCodePreviewNotSupported)
+	if trashPvErr.Error.Code != domain.ErrCodePreviewNotSupported || trashPvErr.Error.Message != "Este archivo no admite vista previa integrada." {
+		t.Errorf("trashed zip /preview error = %+v, want code=%q message=%q", trashPvErr.Error, domain.ErrCodePreviewNotSupported, "Este archivo no admite vista previa integrada.")
 	}
 
 	// Trashed ZIP on active /files/{id}/zip-entries must return 404.

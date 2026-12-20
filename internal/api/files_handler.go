@@ -663,7 +663,7 @@ func (h *filesHandler) serveFileStream(w http.ResponseWriter, r *http.Request, a
 			WriteError(w, domain.NewError(
 				http.StatusUnsupportedMediaType,
 				domain.ErrCodePreviewNotSupported,
-				"",
+				"Este archivo no admite vista previa integrada.",
 			))
 			return
 		}
@@ -793,7 +793,7 @@ func (h *filesHandler) handlePreviewTrashedFile(w http.ResponseWriter, r *http.R
 		WriteError(w, domain.NewError(
 			http.StatusUnsupportedMediaType,
 			domain.ErrCodePreviewNotSupported,
-			"",
+			"Este archivo no admite vista previa integrada.",
 		))
 		return
 	}

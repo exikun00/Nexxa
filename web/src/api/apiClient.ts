@@ -410,8 +410,12 @@ export class ApiClient {
 async function parseApiError(res: Response): Promise<ApiError> {
   try {
     const data = (await res.json()) as Partial<ApiErrorEnvelope>;
-    if (data?.error?.code && data?.error?.message) {
-      return new ApiError(res.status, data.error.code, data.error.message, data.error.details);
+    if (data?.error?.code) {
+      const message =
+        data.error.message ||
+        res.statusText ||
+        translate(getCachedLocale(), 'common.serverCommunicationError');
+      return new ApiError(res.status, data.error.code, message, data.error.details);
     }
   } catch {
     // Non-JSON response fallback

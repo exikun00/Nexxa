@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/exikun00/Nexxa/internal/domain"
 )
@@ -82,6 +83,63 @@ func (b *StagedBlob) ReadAll(maxBytes int64) ([]byte, error) {
 		)
 	}
 	return data, nil
+}
+
+// IsValidUTF8Stream validates in streaming fashion (32 KiB chunks, preserving up to 3-byte
+// UTF-8 rune boundaries across reads) that the entire staged file contains no NUL bytes
+// and is valid UTF-8 without loading the file into memory.
+func (b *StagedBlob) IsValidUTF8Stream() (bool, error) {
+	if b == nil || b.done {
+		return false, errors.New("staged blob already finalized")
+	}
+	f, err := os.Open(b.tempPath)
+	if err != nil {
+		return false, fmt.Errorf("open staged blob: %w", err)
+	}
+	defer f.Close()
+
+	const chunkSize = 32 * 1024
+	buf := make([]byte, chunkSize+3)
+	carryLen := 0
+
+	for {
+		n, readErr := f.Read(buf[carryLen : carryLen+chunkSize])
+		data := buf[:carryLen+n]
+
+		if len(data) > 0 && bytes.IndexByte(data, 0) != -1 {
+			return false, nil
+		}
+
+		if readErr == io.EOF {
+			if !utf8.Valid(data) {
+				return false, nil
+			}
+			return true, nil
+		}
+		if readErr != nil {
+			return false, fmt.Errorf("read staged blob: %w", readErr)
+		}
+
+		split := len(data)
+		for i := 1; i <= 3 && i <= len(data); i++ {
+			c := data[len(data)-i]
+			if c&0xC0 != 0x80 {
+				if !utf8.FullRune(data[len(data)-i:]) {
+					split = len(data) - i
+				}
+				break
+			}
+		}
+
+		if !utf8.Valid(data[:split]) {
+			return false, nil
+		}
+
+		carryLen = len(data) - split
+		if carryLen > 0 {
+			copy(buf[:carryLen], data[split:])
+		}
+	}
 }
 
 // CommitCAS atomically moves the staged file into blobs/<sha256[:2]>/<sha256> if not already

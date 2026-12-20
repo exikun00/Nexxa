@@ -203,20 +203,24 @@ func TestShareExpirationLimitConcurrencyRevocationAndTrashedTarget(t *testing.T)
 
 	doc, _ := env.files.CreateTextFile(ctx, env.ownerID, nil, "limitado.txt", "solo 3 descargas")
 
-	// 1. Expired share returns 410 SHARE_EXPIRED
-	past := time.Now().UTC().Add(-time.Minute)
+	// 1. Expired share returns 410 SHARE_EXPIRED (create in future, then advance clock past expires_at)
+	baseNow := time.Now().UTC()
+	shareSvc.nowFn = func() time.Time { return baseNow }
+	futureExp := baseNow.Add(time.Minute)
 	expLink, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{
 		TargetType: domain.ShareTargetFile,
 		TargetID:   doc.ID,
-		ExpiresAt:  &past,
+		ExpiresAt:  &futureExp,
 	})
 	if err != nil {
-		t.Fatalf("Create expired share: %v", err)
+		t.Fatalf("Create future share: %v", err)
 	}
+	shareSvc.nowFn = func() time.Time { return baseNow.Add(2 * time.Minute) }
 	var appErr *domain.AppError
 	if _, err := shareSvc.InspectPublic(ctx, expLink.Token); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusGone {
 		t.Fatalf("expected 410 for expired share, got: %v", err)
 	}
+	shareSvc.nowFn = time.Now
 
 	// 2. Concurrent max_downloads=3 with 10 goroutines -> strictly 3 succeed, 7 fail with 410.
 	maxDL := 3
@@ -629,5 +633,193 @@ func TestSoftDeleteRevokesSharesPublishesSSEAndPreventsResurrection(t *testing.T
 		if _, err := shareSvc.InspectPublic(ctx, tok); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
 			t.Fatalf("expected 404 after restoring folder for revoked token %s, got: %v", tok, err)
 		}
+	}
+}
+
+func TestShareServiceStrictValidationBlobPrecheckZIPStoreAndDBErrors(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	shareSvc := newShareTestSvc(t, env)
+
+	fixedNow := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	shareSvc.nowFn = func() time.Time { return fixedNow }
+
+	// 1. Create and Update MUST reject expires_at <= now with 400 VALIDATION_ERROR.
+	doc, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "exp.txt", "contenido")
+	if err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+
+	var appErr *domain.AppError
+	for _, badTime := range []time.Time{fixedNow, fixedNow.Add(-time.Second), fixedNow.Add(-time.Hour)} {
+		tCopy := badTime
+		if _, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{
+			TargetType: domain.ShareTargetFile,
+			TargetID:   doc.ID,
+			ExpiresAt:  &tCopy,
+		}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeValidation {
+			t.Fatalf("Create with expires_at=%v: want 400 VALIDATION_ERROR, got %v", tCopy, err)
+		}
+	}
+
+	futureExp := fixedNow.Add(time.Hour)
+	link, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{
+		TargetType: domain.ShareTargetFile,
+		TargetID:   doc.ID,
+		ExpiresAt:  &futureExp,
+	})
+	if err != nil {
+		t.Fatalf("Create with future expires_at: %v", err)
+	}
+
+	for _, badTime := range []time.Time{fixedNow, fixedNow.Add(-time.Minute)} {
+		tCopy := badTime
+		if _, err := shareSvc.Update(ctx, env.ownerID, link.ID, UpdateShareInput{
+			HasExpiresAt: true,
+			ExpiresAt:    &tCopy,
+		}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeValidation {
+			t.Fatalf("Update with expires_at=%v: want 400 VALIDATION_ERROR, got %v", tCopy, err)
+		}
+	}
+	// Clearing expires_at (nil) and setting a later future expires_at still work.
+	if _, err := shareSvc.Update(ctx, env.ownerID, link.ID, UpdateShareInput{HasExpiresAt: true, ExpiresAt: nil}); err != nil {
+		t.Fatalf("Update clear expires_at: %v", err)
+	}
+
+	// 2. Folder ZIP: precompressed files use zip.Store while plain text/JSON use zip.Deflate,
+	// AND missing physical blob returns 404 WITHOUT burning max_downloads.
+	folder, err := env.files.CreateFolder(ctx, env.ownerID, "PaqueteZIP", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	if _, err := env.files.CreateTextFile(ctx, env.ownerID, &folder.ID, "notas.txt", "texto plano repetitivo repetitivo repetitivo"); err != nil {
+		t.Fatalf("CreateTextFile txt: %v", err)
+	}
+	if _, err := env.files.CreateTextFile(ctx, env.ownerID, &folder.ID, "config.json", `{"hello":"world","hello2":"world"}`); err != nil {
+		t.Fatalf("CreateTextFile json: %v", err)
+	}
+	jpgFile, err := env.files.UploadFile(ctx, env.ownerID, &folder.ID, "FOTO.JPG", bytes.NewReader([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10}))
+	if err != nil {
+		t.Fatalf("UploadFile jpg: %v", err)
+	}
+	if _, err := env.files.UploadFile(ctx, env.ownerID, &folder.ID, "video.mp4", bytes.NewReader([]byte("fake-mp4-data"))); err != nil {
+		t.Fatalf("UploadFile mp4: %v", err)
+	}
+	if _, err := env.files.UploadFile(ctx, env.ownerID, &folder.ID, "doc.pdf", bytes.NewReader([]byte("%PDF-1.7\nbody"))); err != nil {
+		t.Fatalf("UploadFile pdf: %v", err)
+	}
+	if _, err := env.files.UploadFile(ctx, env.ownerID, &folder.ID, "archivo.zip", bytes.NewReader([]byte("PK\x03\x04dummy"))); err != nil {
+		t.Fatalf("UploadFile zip: %v", err)
+	}
+
+	maxOne := 1
+	folderLink, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{
+		TargetType:   domain.ShareTargetFolder,
+		TargetID:     folder.ID,
+		MaxDownloads: &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("Create folder share: %v", err)
+	}
+
+	// Delete physical blob of jpgFile -> PrepareDownloadWithRange MUST return 404 and NOT burn download_count!
+	jpgPayload := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10}
+	if err := env.blobs.Delete(jpgFile.BlobID); err != nil {
+		t.Fatalf("delete jpg blob: %v", err)
+	}
+	if _, err := shareSvc.PrepareDownloadWithRange(ctx, folderLink.Token, "", ""); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound {
+		t.Fatalf("expected 404 when folder ZIP blob is missing, got: %v", err)
+	}
+	pubInfo, err := shareSvc.InspectPublic(ctx, folderLink.Token)
+	if err != nil {
+		t.Fatalf("InspectPublic after missing-blob folder download: %v", err)
+	}
+	if pubInfo.RemainingDownloads == nil || *pubInfo.RemainingDownloads != 1 {
+		t.Fatalf("remaining_downloads was burned on missing blob: got %v, want 1", pubInfo.RemainingDownloads)
+	}
+
+	// Restore physical blob -> download succeeds and uses zip.Store / zip.Deflate accurately.
+	stagedRestore, err := env.blobs.StageBytes(jpgPayload, 1024)
+	if err != nil {
+		t.Fatalf("StageBytes restore: %v", err)
+	}
+	if _, _, err := stagedRestore.CommitCAS(); err != nil {
+		t.Fatalf("CommitCAS restore: %v", err)
+	}
+
+	prep, err := shareSvc.PrepareDownloadWithRange(ctx, folderLink.Token, "", "")
+	if err != nil {
+		t.Fatalf("PrepareDownloadWithRange after restoring blob: %v", err)
+	}
+	var zipBuf bytes.Buffer
+	if err := prep.StreamZIP(&zipBuf); err != nil {
+		t.Fatalf("StreamZIP: %v", err)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(zipBuf.Bytes()), int64(zipBuf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader: %v", err)
+	}
+	methods := make(map[string]uint16, len(zr.File))
+	for _, zf := range zr.File {
+		methods[zf.Name] = zf.Method
+	}
+	for _, storeName := range []string{"FOTO.JPG", "video.mp4", "doc.pdf", "archivo.zip"} {
+		if methods[storeName] != zip.Store {
+			t.Errorf("zip entry %q method = %d, want zip.Store (%d)", storeName, methods[storeName], zip.Store)
+		}
+	}
+	for _, deflateName := range []string{"notas.txt", "config.json"} {
+		if methods[deflateName] != zip.Deflate {
+			t.Errorf("zip entry %q method = %d, want zip.Deflate (%d)", deflateName, methods[deflateName], zip.Deflate)
+		}
+	}
+
+	// 3. List, ListByTarget, and Update return "(eliminado)" ONLY on ErrCodeNotFound,
+	// and MUST propagate real SQLite errors instead of masking them as "(eliminado)".
+	env2 := newFilesTestEnv(t)
+	shareSvc2 := newShareTestSvc(t, env2)
+	targetDoc, err := env2.files.CreateTextFile(ctx, env2.ownerID, nil, "real.txt", "hola")
+	if err != nil {
+		t.Fatalf("CreateTextFile env2: %v", err)
+	}
+	link2, err := shareSvc2.Create(ctx, env2.ownerID, CreateShareInput{
+		TargetType: domain.ShareTargetFile,
+		TargetID:   targetDoc.ID,
+	})
+	if err != nil {
+		t.Fatalf("Create link2: %v", err)
+	}
+
+	// Simulate soft-deleted/missing target directly in files table (without revoking share_links) -> "(eliminado)".
+	if _, err := env2.db.Writer().ExecContext(ctx, `UPDATE files SET deleted_at = ? WHERE id = ?`, domain.FormatTime(time.Now().UTC()), targetDoc.ID); err != nil {
+		t.Fatalf("soft-delete targetDoc in SQL: %v", err)
+	}
+	listedDeleted, err := shareSvc2.List(ctx, env2.ownerID)
+	if err != nil || len(listedDeleted) != 1 || listedDeleted[0].TargetName != "(eliminado)" {
+		t.Fatalf("List with not-found target = (%+v, %v), want TargetName='(eliminado)'", listedDeleted, err)
+	}
+	byTargetDeleted, err := shareSvc2.ListByTarget(ctx, env2.ownerID, domain.ShareTargetFile, targetDoc.ID)
+	if err != nil || len(byTargetDeleted) != 1 || byTargetDeleted[0].TargetName != "(eliminado)" {
+		t.Fatalf("ListByTarget with not-found target = (%+v, %v), want TargetName='(eliminado)'", byTargetDeleted, err)
+	}
+	maxTwo := 2
+	updatedDeleted, err := shareSvc2.Update(ctx, env2.ownerID, link2.ID, UpdateShareInput{HasMaxDownloads: true, MaxDownloads: &maxTwo})
+	if err != nil || updatedDeleted.TargetName != "(eliminado)" {
+		t.Fatalf("Update with not-found target = (%+v, %v), want TargetName='(eliminado)'", updatedDeleted, err)
+	}
+
+	// Now simulate a real SQLite failure on files table while share_links queries still work.
+	if _, err := env2.db.Writer().ExecContext(ctx, `PRAGMA foreign_keys = OFF; DROP TABLE files;`); err != nil {
+		t.Fatalf("drop files table to simulate DB error: %v", err)
+	}
+	if _, err := shareSvc2.List(ctx, env2.ownerID); err == nil {
+		t.Fatalf("List MUST propagate real SQLite error instead of falling back to '(eliminado)'")
+	}
+	if _, err := shareSvc2.ListByTarget(ctx, env2.ownerID, domain.ShareTargetFile, targetDoc.ID); err == nil {
+		t.Fatalf("ListByTarget MUST propagate real SQLite error instead of falling back to '(eliminado)'")
+	}
+	maxThree := 3
+	if _, err := shareSvc2.Update(ctx, env2.ownerID, link2.ID, UpdateShareInput{HasMaxDownloads: true, MaxDownloads: &maxThree}); err == nil {
+		t.Fatalf("Update MUST propagate real SQLite error instead of falling back to '(eliminado)'")
 	}
 }

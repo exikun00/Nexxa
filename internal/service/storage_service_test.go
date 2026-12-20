@@ -234,3 +234,43 @@ func TestDeleteBlobIfUnreferencedSurvivesCanceledContext(t *testing.T) {
 	}
 	_ = os.ErrNotExist
 }
+
+func TestStorageServiceGetStatsLogsIntegrityErrorOnMissingPhysicalBlob(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	fileRepo := repository.NewFileRepository(env.db)
+	storageSvc := NewStorageService(fileRepo, env.blobs, 10*1024, 1024)
+	env.files.SetStorageService(storageSvc)
+
+	doc, err := env.files.UploadFile(ctx, env.ownerID, nil, "desaparecido.txt", bytes.NewReader([]byte("contenido perdido")))
+	if err != nil {
+		t.Fatalf("UploadFile: %v", err)
+	}
+
+	// Simulate physical blob corruption/disappearance while SQLite row still references it.
+	if err := env.blobs.Delete(doc.BlobID); err != nil {
+		t.Fatalf("blobs.Delete: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prevLogger)
+
+	stats, err := storageSvc.GetStats(ctx)
+	if err != nil {
+		t.Fatalf("GetStats: %v", err)
+	}
+	if stats.Files.UsedBytes != 0 {
+		t.Fatalf("UsedBytes = %d, want 0 when physical blob is missing", stats.Files.UsedBytes)
+	}
+
+	logged := logBuf.String()
+	if !strings.Contains(logged, "level=ERROR") ||
+		!strings.Contains(logged, "missing_physical_blob_in_quota_scan") ||
+		!strings.Contains(logged, doc.BlobID) ||
+		!strings.Contains(logged, "desaparecido.txt") {
+		t.Fatalf("expected slog.Error with missing_physical_blob_in_quota_scan, blob_id and name; got: %s", logged)
+	}
+}

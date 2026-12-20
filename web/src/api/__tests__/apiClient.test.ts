@@ -273,4 +273,64 @@ describe('ApiClient', () => {
     localStorage.setItem(LOCALE_STORAGE_KEY, 'en_US');
     await expect(client.get('/files', { skipAuthRefresh: true })).rejects.toThrow('Server communication error.');
   });
+
+  it('preserves error.code and details even when error.message is empty or omitted', async () => {
+    const client = makeClient();
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 'PREVIEW_NOT_SUPPORTED',
+            message: '',
+            details: { mime: 'application/zip' },
+          },
+        }),
+        {
+          status: 415,
+          statusText: 'Unsupported Media Type',
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    });
+
+    let caught: unknown;
+    try {
+      await client.get('/files/f1/preview', { skipAuthRefresh: true });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(415);
+    expect((caught as ApiError).code).toBe('PREVIEW_NOT_SUPPORTED');
+    expect((caught as ApiError).message).toBe('Unsupported Media Type');
+    expect((caught as ApiError).details).toEqual({ mime: 'application/zip' });
+
+    // When both message and statusText are empty, still preserve error.code with localized fallback message.
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(async () => {
+      return new Response(
+        JSON.stringify({
+          error: {
+            code: 'PREVIEW_NOT_SUPPORTED',
+          },
+        }),
+        {
+          status: 415,
+          statusText: '',
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    });
+
+    let caughtNoStatusText: unknown;
+    try {
+      await client.get('/files/f2/preview', { skipAuthRefresh: true });
+    } catch (err) {
+      caughtNoStatusText = err;
+    }
+
+    expect(caughtNoStatusText).toBeInstanceOf(ApiError);
+    expect((caughtNoStatusText as ApiError).code).toBe('PREVIEW_NOT_SUPPORTED');
+    expect((caughtNoStatusText as ApiError).message).toBe('Error de comunicación con el servidor.');
+  });
 });

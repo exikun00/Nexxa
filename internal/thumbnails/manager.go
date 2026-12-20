@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -387,8 +388,13 @@ func (m *Manager) ProcessFile(ctx context.Context, file domain.File) {
 		return
 	}
 
+	newVersion = prevVersion + 1
+	if newVersion < 1 {
+		newVersion = 1
+	}
+
 	shard := strings.ToLower(file.ID[:2])
-	relPath := shard + "/" + file.ID + artifact.Ext
+	relPath := shard + "/" + file.ID + "_v" + strconv.Itoa(newVersion) + artifact.Ext
 	fullPath, ok := m.safeFullPath(relPath)
 	if !ok {
 		m.mu.Unlock()
@@ -406,10 +412,6 @@ func (m *Manager) ProcessFile(ctx context.Context, file domain.File) {
 	}
 	artifact.TempPath = ""
 
-	newVersion = prevVersion + 1
-	if newVersion < 1 {
-		newVersion = 1
-	}
 	now = m.nowFn().UTC()
 
 	if _, err := m.db.Writer().ExecContext(
@@ -429,6 +431,7 @@ func (m *Manager) ProcessFile(ctx context.Context, file domain.File) {
 	); err != nil {
 		_ = os.Remove(fullPath)
 		m.mu.Unlock()
+		m.logger.Warn("persist thumbnail metadata failed", "file_id", file.ID, "error", err)
 		return
 	}
 
@@ -463,22 +466,11 @@ func (m *Manager) recordNonReadyStatus(ctx context.Context, ownerID, fileID stri
 		return
 	}
 	prevSize, prevRelPath, prevVersion, _ := m.loadExistingThumbLocked(ctx, fileID)
-	if prevRelPath != "" {
-		if oldFull, ok := m.safeFullPath(prevRelPath); ok {
-			_ = os.Remove(oldFull)
-		}
-		m.usedBytes -= prevSize
-		if m.usedBytes < 0 {
-			m.usedBytes = 0
-		}
-		removed = true
-		onRemoved = m.callbacks.OnThumbnailRemoved
-	}
 	ver := prevVersion
 	if ver < 1 {
 		ver = 1
 	}
-	_, _ = m.db.Writer().ExecContext(
+	if _, err := m.db.Writer().ExecContext(
 		ctx,
 		`INSERT INTO file_thumbnails (file_id, status, rel_path, mime_type, size_bytes, width, height, version, updated_at)
 		 VALUES (?, ?, '', '', 0, 0, 0, ?, ?)
@@ -491,7 +483,22 @@ func (m *Manager) recordNonReadyStatus(ctx context.Context, ownerID, fileID stri
 		   height = 0,
 		   updated_at = excluded.updated_at`,
 		fileID, string(status), ver, domain.FormatTime(m.nowFn().UTC()),
-	)
+	); err != nil {
+		m.mu.Unlock()
+		m.logger.Warn("persist non-ready thumbnail status failed", "file_id", fileID, "status", status, "error", err)
+		return
+	}
+	if prevRelPath != "" {
+		if oldFull, ok := m.safeFullPath(prevRelPath); ok {
+			_ = os.Remove(oldFull)
+		}
+		m.usedBytes -= prevSize
+		if m.usedBytes < 0 {
+			m.usedBytes = 0
+		}
+		removed = true
+		onRemoved = m.callbacks.OnThumbnailRemoved
+	}
 	m.mu.Unlock()
 
 	if removed && onRemoved != nil {
@@ -566,6 +573,13 @@ func (m *Manager) DeleteForFiles(ctx context.Context, fileIDs []string, relPaths
 			shard := strings.ToLower(id[:2])
 			for _, ext := range []string{".jpg", ".png", ".svg"} {
 				candidates[shard+"/"+id+ext] = struct{}{}
+			}
+			if matches, gerr := filepath.Glob(filepath.Join(m.baseDir, shard, id+"_v*")); gerr == nil {
+				for _, match := range matches {
+					if rel, rerr := filepath.Rel(m.baseDir, match); rerr == nil {
+						candidates[filepath.ToSlash(rel)] = struct{}{}
+					}
+				}
 			}
 		}
 		_, _ = m.db.Writer().ExecContext(cleanupCtx, `DELETE FROM file_thumbnails WHERE file_id = ?`, id)
