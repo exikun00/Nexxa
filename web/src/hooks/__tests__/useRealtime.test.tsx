@@ -90,4 +90,99 @@ describe('useRealtime', () => {
       expect(onRevoked).toHaveBeenCalledWith('remote_logout');
     });
   });
+
+  it('reconnects with backoff instead of revoking session when 401 refresh encounters transient 502/network error', async () => {
+    const encoder = new TextEncoder();
+    let eventAttempts = 0;
+    let refreshAttempts = 0;
+    let connectedStream = false;
+
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('/api/v1/events')) {
+        eventAttempts += 1;
+        if (eventAttempts === 1) {
+          return new Response(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'expired' } }), {
+            status: 401,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            connectedStream = true;
+            controller.enqueue(encoder.encode('event: connected\ndata: {"status":"active"}\n\n'));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      if (url.includes('/api/v1/auth/refresh')) {
+        refreshAttempts += 1;
+        return new Response('Bad Gateway', { status: 502, statusText: 'Bad Gateway' });
+      }
+      return new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    });
+
+    const onRevoked = vi.fn();
+    render(
+      <RealtimeProvider
+        userId="u1"
+        tokenVersion={0}
+        onSessionRevoked={onRevoked}
+        onPreferencesUpdated={vi.fn()}
+      >
+        <div />
+      </RealtimeProvider>
+    );
+
+    await waitFor(
+      () => {
+        expect(refreshAttempts).toBe(1);
+        expect(eventAttempts).toBeGreaterThanOrEqual(2);
+        expect(connectedStream).toBe(true);
+      },
+      { timeout: 4000 }
+    );
+
+    expect(onRevoked).not.toHaveBeenCalled();
+    expect(apiClient.getAccessToken()).toBe('test-jwt');
+  });
+
+  it('invokes onSessionRevoked when 401 refresh returns a real HTTP 401', async () => {
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('/api/v1/events')) {
+        return new Response(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'expired' } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (url.includes('/api/v1/auth/refresh')) {
+        return new Response(JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'revoked' } }), {
+          status: 401,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const onRevoked = vi.fn();
+    render(
+      <RealtimeProvider
+        userId="u1"
+        tokenVersion={0}
+        onSessionRevoked={onRevoked}
+        onPreferencesUpdated={vi.fn()}
+      >
+        <div />
+      </RealtimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(onRevoked).toHaveBeenCalledWith('session_revoked');
+    });
+    expect(apiClient.getAccessToken()).toBeNull();
+  });
 });

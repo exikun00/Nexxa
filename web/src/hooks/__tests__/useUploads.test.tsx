@@ -252,6 +252,50 @@ describe('useUploads & uploadFileWithProgress stability', () => {
     }
   });
 
+  it('propagates transient 503 refresh errors on XHR 401 without calling triggerUnauthorized', async () => {
+    class Always401XHR {
+      status = 401;
+      responseText = JSON.stringify({
+        error: { code: 'UNAUTHORIZED', message: 'Token expirado.' },
+      });
+      withCredentials = false;
+      upload: { onprogress: ((ev: ProgressEvent) => void) | null } = { onprogress: null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+      open() {}
+      setRequestHeader() {}
+      send() {
+        queueMicrotask(() => this.onload?.());
+      }
+      abort() {}
+    }
+
+    const originalXHR = globalThis.XMLHttpRequest;
+    globalThis.XMLHttpRequest = Always401XHR as unknown as typeof XMLHttpRequest;
+
+    try {
+      apiClient.setAccessToken('still-valid-memory-jwt');
+      const unauthorizedSpy = vi.spyOn(apiClient, 'triggerUnauthorized').mockImplementation(() => {});
+      const refreshSpy = vi
+        .spyOn(apiClient, 'refreshSession')
+        .mockRejectedValue(new ApiError(503, 'HTTP_ERROR', 'Service Unavailable'));
+
+      const handle = filesApi.uploadFileWithProgress(new File(['x'], 'doc.txt'), null, () => {});
+      await expect(handle.promise).rejects.toMatchObject({
+        name: 'ApiError',
+        status: 503,
+      });
+
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(unauthorizedSpy).not.toHaveBeenCalled();
+      expect(apiClient.getAccessToken()).toBe('still-valid-memory-jwt');
+    } finally {
+      apiClient.setAccessToken(null);
+      globalThis.XMLHttpRequest = originalXHR;
+    }
+  });
+
   it('shows a clear human alert on 507 STORAGE_QUOTA_EXCEEDED and marks task as error without retrying', async () => {
     const uploadSpy = vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation(() => ({
       promise: Promise.reject(

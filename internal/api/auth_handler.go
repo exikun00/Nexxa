@@ -109,7 +109,8 @@ func (h *authHandler) handleRefresh(w http.ResponseWriter, r *http.Request) {
 
 	res, err := h.auth.Refresh(r.Context(), rawRefresh, clientIP(r))
 	if err != nil {
-		if usedCookie {
+		var appErr *domain.AppError
+		if usedCookie && errors.As(err, &appErr) && appErr.HTTPStatus == http.StatusUnauthorized {
 			h.clearRefreshCookie(w, r)
 		}
 		WriteError(w, err)
@@ -362,16 +363,18 @@ func (h *authHandler) writeAuthTokenResponse(w http.ResponseWriter, r *http.Requ
 	}
 
 	if res.ClientType == domain.ClientTypeWeb {
-		http.SetCookie(w, &http.Cookie{
-			Name:     refreshCookieName,
-			Value:    res.RefreshToken,
-			Path:     refreshCookiePath,
-			MaxAge:   refreshCookieMaxAge,
-			HttpOnly: true,
-			Secure:   h.shouldSetSecureCookie(r),
-			SameSite: http.SameSiteLaxMode,
-		})
-	} else {
+		if !res.SkipRefreshCookie {
+			http.SetCookie(w, &http.Cookie{
+				Name:     refreshCookieName,
+				Value:    res.RefreshToken,
+				Path:     refreshCookiePath,
+				MaxAge:   refreshCookieMaxAge,
+				HttpOnly: true,
+				Secure:   h.shouldSetSecureCookie(r),
+				SameSite: http.SameSiteLaxMode,
+			})
+		}
+	} else if res.RefreshToken != "" {
 		tok := res.RefreshToken
 		payload.RefreshToken = &tok
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -172,6 +173,10 @@ func TestRefreshRotationAndReuseDetection(t *testing.T) {
 		t.Fatalf("Login: %v", err)
 	}
 
+	baseNow := time.Now().UTC()
+	currentNow := baseNow
+	svc.nowFn = func() time.Time { return currentNow }
+
 	// First rotation succeeds.
 	rot1, err := svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.2")
 	if err != nil {
@@ -181,17 +186,211 @@ func TestRefreshRotationAndReuseDetection(t *testing.T) {
 		t.Fatalf("expected rotated refresh token to differ from original")
 	}
 
-	// Replay attack: presenting the old refresh token revokes the entire session family.
+	// Late replay attack outside the 10s grace window revokes the entire session family.
+	currentNow = baseNow.Add(RefreshRotationGraceWindow + time.Second)
 	_, err = svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.99")
 	var appErr *domain.AppError
 	if !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
-		t.Fatalf("expected TOKEN_REUSE_DETECTED on replay, got: %v", err)
+		t.Fatalf("expected TOKEN_REUSE_DETECTED on late replay, got: %v", err)
 	}
 
 	// Even the newer rotated token must now be revoked because the family was compromised.
 	_, err = svc.Refresh(ctx, rot1.RefreshToken, "10.0.0.2")
 	if !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
 		t.Fatalf("expected newer token in compromised family to be revoked, got: %v", err)
+	}
+}
+
+func TestConcurrentMultiTabRefreshGraceWindowAndStrictReuse(t *testing.T) {
+	ctx := context.Background()
+	svc, tm := newTestAuthService(t)
+
+	var clockMu sync.Mutex
+	currentNow := time.Now().UTC()
+	svc.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return currentNow
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		currentNow = ts
+		clockMu.Unlock()
+	}
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	loginRes, err := svc.Login(ctx, LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeWeb,
+		DeviceName: "MultiTab Browser",
+		IPAddress:  "10.0.0.5",
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	origClaims, err := tm.ParseAccessToken(loginRes.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken orig: %v", err)
+	}
+
+	// Simulate 2 tabs refreshing simultaneously with the exact same refresh token.
+	start := make(chan struct{})
+	type refreshOutcome struct {
+		res AuthResult
+		err error
+	}
+	outcomes := make([]refreshOutcome, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			res, err := svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.5")
+			outcomes[idx] = refreshOutcome{res: res, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var winner, graceHit *AuthResult
+	for i := range outcomes {
+		if outcomes[i].err != nil {
+			t.Fatalf("concurrent Refresh[%d] failed unexpectedly: %v", i, outcomes[i].err)
+		}
+		if outcomes[i].res.SkipRefreshCookie {
+			graceHit = &outcomes[i].res
+		} else {
+			winner = &outcomes[i].res
+		}
+	}
+	if winner == nil || graceHit == nil {
+		t.Fatalf("expected 1 primary rotation and 1 grace hit, got outcomes=%+v", outcomes)
+	}
+	if winner.RefreshToken == "" || winner.RefreshToken == loginRes.RefreshToken {
+		t.Fatalf("winner must receive a newly rotated refresh token")
+	}
+	if graceHit.RefreshToken != "" {
+		t.Fatalf("grace hit must NOT emit a refresh token, got %q", graceHit.RefreshToken)
+	}
+
+	winnerClaims, err := tm.ParseAccessToken(winner.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken winner: %v", err)
+	}
+	graceClaims, err := tm.ParseAccessToken(graceHit.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken graceHit: %v", err)
+	}
+	if graceClaims.SessionID != winnerClaims.SessionID {
+		t.Fatalf("grace hit JWT session_id = %q, want successor %q", graceClaims.SessionID, winnerClaims.SessionID)
+	}
+
+	// Original session ID remains accepted within the 15s IsActive grace window (in-flight tab requests).
+	setNow(currentNow.Add(10 * time.Second))
+	if active, err := svc.IsSessionActive(ctx, loginRes.User.ID, origClaims.SessionID); err != nil || !active {
+		t.Fatalf("expected rotated predecessor to be active within 15s grace window, got active=%v err=%v", active, err)
+	}
+
+	// After 15s, the rotated predecessor is no longer accepted by IsSessionActive, while successor stays active.
+	setNow(currentNow.Add(6 * time.Second)) // +16s total
+	if active, err := svc.IsSessionActive(ctx, loginRes.User.ID, origClaims.SessionID); err != nil || active {
+		t.Fatalf("expected rotated predecessor to expire after 15s grace window, got active=%v err=%v", active, err)
+	}
+	if active, err := svc.IsSessionActive(ctx, loginRes.User.ID, winnerClaims.SessionID); err != nil || !active {
+		t.Fatalf("expected successor session to remain active, got active=%v err=%v", active, err)
+	}
+
+	// Rotate again (s2 -> s3) using winner's refresh token.
+	rot3, err := svc.Refresh(ctx, winner.RefreshToken, "10.0.0.5")
+	if err != nil {
+		t.Fatalf("second rotation with successor token failed: %v", err)
+	}
+
+	// Even if s1 were somehow presented immediately after s2 rotated to s3, s2 is no longer active
+	// so presenting an ancestor MUST revoke the entire family with TOKEN_REUSE_DETECTED.
+	_, err = svc.Refresh(ctx, loginRes.RefreshToken, "10.0.0.5")
+	var appErr *domain.AppError
+	if !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
+		t.Fatalf("expected TOKEN_REUSE_DETECTED for ancestor token, got: %v", err)
+	}
+	if _, err = svc.Refresh(ctx, rot3.RefreshToken, "10.0.0.5"); !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
+		t.Fatalf("expected entire family including s3 to be revoked, got: %v", err)
+	}
+}
+
+func TestExplicitRevocationHasZeroGraceWindow(t *testing.T) {
+	ctx := context.Background()
+	svc, tm := newTestAuthService(t)
+
+	now := time.Now().UTC()
+	svc.nowFn = func() time.Time { return now }
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+
+	// Session family A: rotate s1 -> s2, then revoke s2 explicitly.
+	loginA, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeWeb, DeviceName: "Tab A"})
+	if err != nil {
+		t.Fatalf("Login A: %v", err)
+	}
+	claimsA1, _ := tm.ParseAccessToken(loginA.AccessToken)
+	rotA2, err := svc.Refresh(ctx, loginA.RefreshToken, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Refresh A: %v", err)
+	}
+	claimsA2, _ := tm.ParseAccessToken(rotA2.AccessToken)
+
+	// Confirm grace window works before revocation (2s after rotation).
+	now = now.Add(2 * time.Second)
+	if active, err := svc.IsSessionActive(ctx, loginA.User.ID, claimsA1.SessionID); err != nil || !active {
+		t.Fatalf("expected s1 active in grace window before revocation, got active=%v err=%v", active, err)
+	}
+
+	// Explicit revocation of s2 must immediately invalidate BOTH s2 and s1 (0ms grace).
+	if err := svc.RevokeSession(ctx, loginA.User.ID, claimsA2.SessionID); err != nil {
+		t.Fatalf("RevokeSession A2: %v", err)
+	}
+	if active, err := svc.IsSessionActive(ctx, loginA.User.ID, claimsA2.SessionID); err != nil || active {
+		t.Fatalf("revoked s2 must be inactive immediately, got active=%v err=%v", active, err)
+	}
+	if active, err := svc.IsSessionActive(ctx, loginA.User.ID, claimsA1.SessionID); err != nil || active {
+		t.Fatalf("predecessor s1 must lose grace window immediately after s2 revocation, got active=%v err=%v", active, err)
+	}
+
+	// Presenting s1's refresh token immediately after s2 revocation must return TOKEN_REUSE_DETECTED.
+	var appErr *domain.AppError
+	if _, err := svc.Refresh(ctx, loginA.RefreshToken, "127.0.0.1"); !errors.As(err, &appErr) || appErr.Code != domain.ErrCodeTokenReuseDetected {
+		t.Fatalf("expected TOKEN_REUSE_DETECTED after explicit revocation, got: %v", err)
+	}
+
+	// Session family B: rotate s1 -> s2, then Logout using predecessor s1's session ID -> revokes s2 immediately too.
+	loginB, err := svc.Login(ctx, LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeWeb, DeviceName: "Tab B"})
+	if err != nil {
+		t.Fatalf("Login B: %v", err)
+	}
+	claimsB1, _ := tm.ParseAccessToken(loginB.AccessToken)
+	rotB2, err := svc.Refresh(ctx, loginB.RefreshToken, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("Refresh B: %v", err)
+	}
+	claimsB2, _ := tm.ParseAccessToken(rotB2.AccessToken)
+
+	if err := svc.Logout(ctx, loginB.User.ID, claimsB1.SessionID); err != nil {
+		t.Fatalf("Logout with predecessor session ID: %v", err)
+	}
+	if active, err := svc.IsSessionActive(ctx, loginB.User.ID, claimsB2.SessionID); err != nil || active {
+		t.Fatalf("successor s2 must be revoked when sibling tab logs out with s1, got active=%v err=%v", active, err)
+	}
+	if active, err := svc.IsSessionActive(ctx, loginB.User.ID, claimsB1.SessionID); err != nil || active {
+		t.Fatalf("logged-out s1 must be inactive immediately, got active=%v err=%v", active, err)
 	}
 }
 

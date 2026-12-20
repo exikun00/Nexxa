@@ -54,15 +54,25 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   userRef.current = user;
 
   const forceLogout = useCallback(
-    (reason?: string) => {
+    (reason?: string, broadcast = true) => {
       const prevUser = userRef.current;
       apiClient.setAccessToken(null);
       setUser(null);
+      if (broadcast) {
+        apiClient.broadcastLoggedOut(reason);
+      }
       if (prevUser !== null) {
         toast?.notify(revocationToastMessage(reason, prevUser.locale), 'warning');
       }
     },
     [toast]
+  );
+
+  const handleSessionRevoked = useCallback(
+    (reason: string) => {
+      forceLogout(reason, true);
+    },
+    [forceLogout]
   );
 
   const updateLocalPreferences = useCallback(
@@ -107,16 +117,26 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     apiClient.setOnUnauthorized((reason) => {
-      forceLogout(reason);
+      // triggerUnauthorized already broadcast logged_out across tabs.
+      forceLogout(reason, false);
     });
     apiClient.setOnTokenChange(() => {
       setTokenVersion((v) => v + 1);
     });
+    apiClient.setOnSessionSynced((synced) => {
+      setUser(synced.user);
+      syncFromProfile(synced.user.theme_color, synced.user.theme_mode);
+    });
+    apiClient.setOnRemoteLogout((reason) => {
+      forceLogout(reason, false);
+    });
     return () => {
       apiClient.setOnUnauthorized(null);
       apiClient.setOnTokenChange(null);
+      apiClient.setOnSessionSynced(null);
+      apiClient.setOnRemoteLogout(null);
     };
-  }, [forceLogout]);
+  }, [forceLogout, syncFromProfile]);
 
   useEffect(() => {
     let active = true;
@@ -127,6 +147,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           setUser(refreshed.user);
           syncFromProfile(refreshed.user.theme_color, refreshed.user.theme_mode);
         }
+      } catch {
+        // Transient network / 5xx error during initial session check:
+        // preserve any cross-tab synced token and do not emit a false logout toast.
       } finally {
         if (active) setIsLoading(false);
       }
@@ -182,6 +205,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         client_type: 'web',
       });
       apiClient.setAccessToken(res.access_token);
+      apiClient.broadcastTokenUpdated(res);
       setUser(res.user);
       syncFromProfile(res.user.theme_color, res.user.theme_mode);
       return res.user;
@@ -198,6 +222,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       // Ignore logout network failures
     } finally {
       apiClient.setAccessToken(null);
+      apiClient.broadcastLoggedOut('logout');
       setUser(null);
     }
   }, []);
@@ -210,6 +235,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }): Promise<UserProfile> => {
       const res = await apiClient.put<AuthTokenResponse>('/account/credentials', payload);
       apiClient.setAccessToken(res.access_token);
+      apiClient.broadcastTokenUpdated(res);
       setUser(res.user);
       syncFromProfile(res.user.theme_color, res.user.theme_mode);
       return res.user;
@@ -238,7 +264,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       <RealtimeProvider
         userId={user?.id ?? null}
         tokenVersion={tokenVersion}
-        onSessionRevoked={forceLogout}
+        onSessionRevoked={handleSessionRevoked}
         onPreferencesUpdated={updateLocalPreferences}
       >
         {children}

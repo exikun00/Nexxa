@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -397,5 +398,108 @@ func TestRemoteSessionRevocationImmediatelyBlocksAPIAndPushesSSE(t *testing.T) {
 	meBRec := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, devBResp.AccessToken)
 	if meBRec.Code != http.StatusOK {
 		t.Fatalf("Device B /auth/me status = %d, want 200", meBRec.Code)
+	}
+}
+
+func TestMultiTabConcurrentCookieRefreshPreservesCookieAndHonorsImmediateLogout(t *testing.T) {
+	router, tempPass := setupAuthTestRouter(t, 30)
+
+	// Initial web login gets HttpOnly refresh cookie c1 and JWT jwt1.
+	loginRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/login", map[string]any{
+		"username":    "admin",
+		"password":    tempPass,
+		"client_type": "web",
+	}, "")
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status = %d, body = %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginResp authTokenResponse
+	_ = json.Unmarshal(loginRec.Body.Bytes(), &loginResp)
+
+	var c1 *http.Cookie
+	for _, c := range loginRec.Result().Cookies() {
+		if c.Name == refreshCookieName {
+			c1 = c
+		}
+	}
+	if c1 == nil || c1.Value == "" {
+		t.Fatalf("expected initial refresh cookie")
+	}
+
+	// Simulate two browser tabs hitting POST /api/v1/auth/refresh concurrently with cookie c1.
+	start := make(chan struct{})
+	recs := make([]*httptest.ResponseRecorder, 2)
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			recs[idx] = doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", nil, "", c1)
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	var (
+		c2          *http.Cookie
+		cookieSets  int
+		skippedSets int
+		tokens      []string
+	)
+	for i, rec := range recs {
+		if rec.Code != http.StatusOK {
+			t.Fatalf("concurrent refresh[%d] status = %d, want 200 (body=%s)", i, rec.Code, rec.Body.String())
+		}
+		var resp authTokenResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.AccessToken == "" {
+			t.Fatalf("concurrent refresh[%d] invalid JSON: %s", i, rec.Body.String())
+		}
+		tokens = append(tokens, resp.AccessToken)
+
+		var found *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == refreshCookieName {
+				found = c
+			}
+		}
+		if found != nil {
+			cookieSets++
+			c2 = found
+		} else {
+			skippedSets++
+		}
+	}
+
+	if cookieSets != 1 || skippedSets != 1 || c2 == nil || c2.Value == "" || c2.Value == c1.Value {
+		t.Fatalf("expected exactly 1 Set-Cookie (rotated) and 1 skipped cookie, got sets=%d skipped=%d c2=%+v", cookieSets, skippedSets, c2)
+	}
+
+	// Both refreshed JWTs AND the pre-rotation JWT (within 15s grace) must succeed on /auth/me.
+	for idx, tok := range []string{loginResp.AccessToken, tokens[0], tokens[1]} {
+		meRec := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, tok)
+		if meRec.Code != http.StatusOK {
+			t.Fatalf("/auth/me with token[%d] status = %d, want 200 (body=%s)", idx, meRec.Code, meRec.Body.String())
+		}
+	}
+
+	// A subsequent refresh with c2 proves the session family remained healthy and intact.
+	nextRef := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/refresh", nil, "", c2)
+	if nextRef.Code != http.StatusOK {
+		t.Fatalf("subsequent refresh with c2 status = %d, want 200 (body=%s)", nextRef.Code, nextRef.Body.String())
+	}
+	var nextResp authTokenResponse
+	_ = json.Unmarshal(nextRef.Body.Bytes(), &nextResp)
+
+	// Explicit logout immediately invalidates both the current JWT and any rotated predecessor JWT (0ms grace).
+	logoutRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/logout", nil, nextResp.AccessToken)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204", logoutRec.Code)
+	}
+	for idx, tok := range []string{loginResp.AccessToken, tokens[0], nextResp.AccessToken} {
+		meAfter := doJSONReq(t, router, http.MethodGet, "/api/v1/auth/me", nil, tok)
+		if meAfter.Code != http.StatusUnauthorized {
+			t.Fatalf("/auth/me after logout for token[%d] status = %d, want 401", idx, meAfter.Code)
+		}
 	}
 }

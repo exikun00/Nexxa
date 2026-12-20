@@ -10,6 +10,11 @@ import (
 	"github.com/exikun00/Nexxa/internal/domain"
 )
 
+// SessionRotationActiveGraceWindow is the bounded window during which a legitimately
+// rotated session's access token remains accepted for in-flight sibling-tab requests,
+// strictly while its immediate successor session in the same family remains active.
+const SessionRotationActiveGraceWindow = 15 * time.Second
+
 // SessionRepository manages refresh-token sessions in SQLite.
 type SessionRepository struct {
 	db *database.DB
@@ -28,8 +33,8 @@ func (r *SessionRepository) Create(ctx context.Context, s domain.Session) error 
 	}
 	_, err := r.db.Writer().ExecContext(
 		ctx,
-		`INSERT INTO sessions (id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, expires_at, last_used_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		`INSERT INTO sessions (id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, rotated_at, replaced_by_session_id, expires_at, last_used_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		s.ID,
 		s.UserID,
 		s.FamilyID,
@@ -38,6 +43,8 @@ func (r *SessionRepository) Create(ctx context.Context, s domain.Session) error 
 		s.DeviceName,
 		s.IPAddress,
 		revoked,
+		nullableTime(s.RotatedAt),
+		nullableString(s.ReplacedBySessionID),
 		domain.FormatTime(s.ExpiresAt),
 		domain.FormatTime(s.LastUsedAt),
 		domain.FormatTime(s.CreatedAt),
@@ -52,22 +59,51 @@ func (r *SessionRepository) Create(ctx context.Context, s domain.Session) error 
 func (r *SessionRepository) GetByID(ctx context.Context, id string) (domain.Session, error) {
 	row := r.db.Reader().QueryRowContext(
 		ctx,
-		`SELECT id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, expires_at, last_used_at, created_at
+		`SELECT id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, rotated_at, replaced_by_session_id, expires_at, last_used_at, created_at
 		 FROM sessions WHERE id = ?`,
 		id,
 	)
 	return scanSession(row)
 }
 
-// IsActive reports whether sessionID exists for userID, is not revoked, and has not expired.
+// IsActive reports whether sessionID exists for userID and is either currently active
+// (not revoked and not expired) OR was legitimately rotated within SessionRotationActiveGraceWindow
+// and its immediate successor session in the same family is currently active.
+// Explicit revocations clear rotated_at=NULL and revoke the successor, taking effect immediately (0ms grace).
 func (r *SessionRepository) IsActive(ctx context.Context, userID, sessionID string, now time.Time) (bool, error) {
+	nowStr := domain.FormatTime(now)
+	graceCutoffStr := domain.FormatTime(now.Add(-SessionRotationActiveGraceWindow))
 	var exists int
 	err := r.db.Reader().QueryRowContext(
 		ctx,
-		`SELECT 1 FROM sessions WHERE id = ? AND user_id = ? AND is_revoked = 0 AND expires_at > ? LIMIT 1`,
+		`SELECT 1
+		 FROM sessions s
+		 WHERE s.id = ?
+		   AND s.user_id = ?
+		   AND (
+		     (s.is_revoked = 0 AND s.expires_at > ?)
+		     OR (
+		       s.is_revoked = 1
+		       AND s.rotated_at IS NOT NULL
+		       AND s.rotated_at > ?
+		       AND s.replaced_by_session_id IS NOT NULL
+		       AND EXISTS (
+		         SELECT 1
+		         FROM sessions next_s
+		         WHERE next_s.id = s.replaced_by_session_id
+		           AND next_s.user_id = s.user_id
+		           AND next_s.family_id = s.family_id
+		           AND next_s.is_revoked = 0
+		           AND next_s.expires_at > ?
+		       )
+		     )
+		   )
+		 LIMIT 1`,
 		sessionID,
 		userID,
-		domain.FormatTime(now),
+		nowStr,
+		graceCutoffStr,
+		nowStr,
 	).Scan(&exists)
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -82,15 +118,15 @@ func (r *SessionRepository) IsActive(ctx context.Context, userID, sessionID stri
 func (r *SessionRepository) GetByTokenHash(ctx context.Context, tokenHash string) (domain.Session, error) {
 	row := r.db.Reader().QueryRowContext(
 		ctx,
-		`SELECT id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, expires_at, last_used_at, created_at
+		`SELECT id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, rotated_at, replaced_by_session_id, expires_at, last_used_at, created_at
 		 FROM sessions WHERE refresh_token_hash = ?`,
 		tokenHash,
 	)
 	return scanSession(row)
 }
 
-// Rotate atomically marks oldID as revoked (only if currently active) and inserts newSess.
-// Returns rotated=false if oldID was already revoked (indicating concurrent or replay reuse).
+// Rotate atomically marks oldID as legitimately rotated (only if currently active) and inserts newSess.
+// Returns rotated=false if oldID was already revoked (indicating concurrent rotation or replay reuse).
 func (r *SessionRepository) Rotate(ctx context.Context, oldID string, newSess domain.Session) (bool, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
@@ -100,10 +136,15 @@ func (r *SessionRepository) Rotate(ctx context.Context, oldID string, newSess do
 		_ = tx.Rollback()
 	}()
 
+	rotatedAtStr := domain.FormatTime(newSess.LastUsedAt)
 	res, err := tx.ExecContext(
 		ctx,
-		`UPDATE sessions SET is_revoked = 1, last_used_at = ? WHERE id = ? AND is_revoked = 0`,
-		domain.FormatTime(newSess.LastUsedAt),
+		`UPDATE sessions
+		 SET is_revoked = 1, rotated_at = ?, replaced_by_session_id = ?, last_used_at = ?
+		 WHERE id = ? AND is_revoked = 0`,
+		rotatedAtStr,
+		newSess.ID,
+		rotatedAtStr,
 		oldID,
 	)
 	if err != nil {
@@ -119,8 +160,8 @@ func (r *SessionRepository) Rotate(ctx context.Context, oldID string, newSess do
 
 	if _, err := tx.ExecContext(
 		ctx,
-		`INSERT INTO sessions (id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, expires_at, last_used_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		`INSERT INTO sessions (id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, rotated_at, replaced_by_session_id, expires_at, last_used_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)`,
 		newSess.ID,
 		newSess.UserID,
 		newSess.FamilyID,
@@ -159,14 +200,18 @@ func (r *SessionRepository) ReplaceAllWithNew(ctx context.Context, userID string
 }
 
 func replaceAllSessionsWithNewTx(ctx context.Context, tx *sql.Tx, userID string, newSess domain.Session) error {
-	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET is_revoked = 1 WHERE user_id = ? AND is_revoked = 0`, userID); err != nil {
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE sessions SET is_revoked = 1, rotated_at = NULL WHERE user_id = ? AND (is_revoked = 0 OR rotated_at IS NOT NULL)`,
+		userID,
+	); err != nil {
 		return fmt.Errorf("revoke existing sessions: %w", err)
 	}
 
 	if _, err := tx.ExecContext(
 		ctx,
-		`INSERT INTO sessions (id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, expires_at, last_used_at, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`,
+		`INSERT INTO sessions (id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, rotated_at, replaced_by_session_id, expires_at, last_used_at, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?, ?)`,
 		newSess.ID,
 		newSess.UserID,
 		newSess.FamilyID,
@@ -184,11 +229,12 @@ func replaceAllSessionsWithNewTx(ctx context.Context, tx *sql.Tx, userID string,
 	return nil
 }
 
-// RevokeByID revokes a single session owned by userID. Returns true if an active row was revoked.
+// RevokeByID revokes a single session owned by userID and immediately invalidates any grace window
+// pointing to it. Returns true if an active row was revoked.
 func (r *SessionRepository) RevokeByID(ctx context.Context, userID, sessionID string) (bool, error) {
 	res, err := r.db.Writer().ExecContext(
 		ctx,
-		`UPDATE sessions SET is_revoked = 1 WHERE id = ? AND user_id = ? AND is_revoked = 0`,
+		`UPDATE sessions SET is_revoked = 1, rotated_at = NULL WHERE id = ? AND user_id = ? AND is_revoked = 0`,
 		sessionID,
 		userID,
 	)
@@ -199,14 +245,23 @@ func (r *SessionRepository) RevokeByID(ctx context.Context, userID, sessionID st
 	if err != nil {
 		return false, err
 	}
+	if rows > 0 {
+		_, _ = r.db.Writer().ExecContext(
+			ctx,
+			`UPDATE sessions SET rotated_at = NULL WHERE user_id = ? AND replaced_by_session_id = ? AND rotated_at IS NOT NULL`,
+			userID,
+			sessionID,
+		)
+	}
 	return rows > 0, nil
 }
 
-// RevokeFamily revokes every session belonging to familyID (used on refresh-token reuse detection).
+// RevokeFamily revokes every session belonging to familyID and clears rotated_at so any grace window
+// ends immediately (used on refresh-token reuse detection and family logout).
 func (r *SessionRepository) RevokeFamily(ctx context.Context, familyID string) error {
 	if _, err := r.db.Writer().ExecContext(
 		ctx,
-		`UPDATE sessions SET is_revoked = 1 WHERE family_id = ? AND is_revoked = 0`,
+		`UPDATE sessions SET is_revoked = 1, rotated_at = NULL WHERE family_id = ? AND (is_revoked = 0 OR rotated_at IS NOT NULL)`,
 		familyID,
 	); err != nil {
 		return fmt.Errorf("revoke session family %s: %w", familyID, err)
@@ -214,11 +269,11 @@ func (r *SessionRepository) RevokeFamily(ctx context.Context, familyID string) e
 	return nil
 }
 
-// RevokeAllExcept revokes all active sessions for userID except keepSessionID.
+// RevokeAllExcept revokes all active sessions for userID except keepSessionID and clears grace timestamps.
 func (r *SessionRepository) RevokeAllExcept(ctx context.Context, userID, keepSessionID string) error {
 	if _, err := r.db.Writer().ExecContext(
 		ctx,
-		`UPDATE sessions SET is_revoked = 1 WHERE user_id = ? AND id != ? AND is_revoked = 0`,
+		`UPDATE sessions SET is_revoked = 1, rotated_at = NULL WHERE user_id = ? AND id != ? AND (is_revoked = 0 OR rotated_at IS NOT NULL)`,
 		userID,
 		keepSessionID,
 	); err != nil {
@@ -231,7 +286,7 @@ func (r *SessionRepository) RevokeAllExcept(ctx context.Context, userID, keepSes
 func (r *SessionRepository) ListActiveByUser(ctx context.Context, userID string, now time.Time) ([]domain.Session, error) {
 	rows, err := r.db.Reader().QueryContext(
 		ctx,
-		`SELECT id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, expires_at, last_used_at, created_at
+		`SELECT id, user_id, family_id, refresh_token_hash, client_type, device_name, ip_address, is_revoked, rotated_at, replaced_by_session_id, expires_at, last_used_at, created_at
 		 FROM sessions
 		 WHERE user_id = ? AND is_revoked = 0 AND expires_at > ?
 		 ORDER BY last_used_at DESC`,
@@ -289,6 +344,8 @@ func scanSessionFrom(sc rowScanner) (domain.Session, error) {
 		s          domain.Session
 		clientType string
 		revoked    int
+		rotatedAt  sql.NullString
+		replacedBy sql.NullString
 		expiresAt  string
 		lastUsedAt string
 		createdAt  string
@@ -302,6 +359,8 @@ func scanSessionFrom(sc rowScanner) (domain.Session, error) {
 		&s.DeviceName,
 		&s.IPAddress,
 		&revoked,
+		&rotatedAt,
+		&replacedBy,
 		&expiresAt,
 		&lastUsedAt,
 		&createdAt,
@@ -312,6 +371,17 @@ func scanSessionFrom(sc rowScanner) (domain.Session, error) {
 	s.IsRevoked = revoked == 1
 
 	var err error
+	if rotatedAt.Valid && rotatedAt.String != "" {
+		t, err := parseDBTime(rotatedAt.String)
+		if err != nil {
+			return domain.Session{}, fmt.Errorf("parse session rotated_at: %w", err)
+		}
+		s.RotatedAt = &t
+	}
+	if replacedBy.Valid && replacedBy.String != "" {
+		v := replacedBy.String
+		s.ReplacedBySessionID = &v
+	}
 	if s.ExpiresAt, err = parseDBTime(expiresAt); err != nil {
 		return domain.Session{}, fmt.Errorf("parse session expires_at: %w", err)
 	}
@@ -322,4 +392,11 @@ func scanSessionFrom(sc rowScanner) (domain.Session, error) {
 		return domain.Session{}, fmt.Errorf("parse session created_at: %w", err)
 	}
 	return s, nil
+}
+
+func nullableTime(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return domain.FormatTime(*t)
 }

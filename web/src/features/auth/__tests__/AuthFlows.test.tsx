@@ -6,7 +6,7 @@ import { AppRoutes } from '../../../App';
 import { ThemeProvider } from '../../../hooks/useTheme';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { AuthProvider } from '../../../hooks/useAuth';
-import { apiClient, ApiError } from '../../../api/apiClient';
+import { apiClient, ApiError, AUTH_SYNC_CHANNEL_NAME } from '../../../api/apiClient';
 
 function renderAt(initialPath: string) {
   return render(
@@ -191,5 +191,54 @@ describe('Authentication & First-Boot Flows', () => {
     // Client is automatically kicked back to /login without page reload
     expect(await screen.findByText(/iniciar sesión en nexxa/i)).toBeInTheDocument();
     expect(apiClient.getAccessToken()).toBeNull();
+  });
+
+  it('syncs token_updated and logged_out across tabs via BroadcastChannel without storing JWT in storage', async () => {
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      folder: null,
+      breadcrumbs: [],
+      folders: [],
+      files: [],
+    });
+
+    const siblingChannel = new BroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+    try {
+      renderAt('/login');
+      expect(await screen.findByText(/iniciar sesión en nexxa/i)).toBeInTheDocument();
+
+      // Sibling tab logs in / rotates session and broadcasts token_updated.
+      siblingChannel.postMessage({
+        type: 'token_updated',
+        accessToken: 'synced-cross-tab-jwt',
+        expiresInSeconds: 900,
+        senderId: 'sibling-tab-1',
+        user: {
+          id: 'u1',
+          username: 'angel',
+          must_change_password: false,
+          theme_color: 'periwinkle',
+          theme_mode: 'light',
+          created_at: '2026-12-08T00:00:00Z',
+          updated_at: '2026-12-08T00:00:00Z',
+        },
+      });
+
+      expect(await screen.findByText(/mi espacio/i)).toBeInTheDocument();
+      expect(apiClient.getAccessToken()).toBe('synced-cross-tab-jwt');
+      expect(localStorage.getItem('access_token')).toBeNull();
+      expect(sessionStorage.length).toBe(0);
+
+      // Sibling tab logs out and broadcasts logged_out.
+      siblingChannel.postMessage({
+        type: 'logged_out',
+        reason: 'logout',
+        senderId: 'sibling-tab-1',
+      });
+
+      expect(await screen.findByText(/iniciar sesión en nexxa/i)).toBeInTheDocument();
+      expect(apiClient.getAccessToken()).toBeNull();
+    } finally {
+      siblingChannel.close();
+    }
   });
 });

@@ -98,8 +98,8 @@ func TestOpenPragmasAndIdempotentMigrate(t *testing.T) {
 	if err := db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 6 {
-		t.Errorf("schema_migrations count = %d, want 6", count)
+	if count != 7 {
+		t.Errorf("schema_migrations count = %d, want 7", count)
 	}
 
 	// Verify Reader pool enforces PRAGMA query_only = ON while Writer allows writes.

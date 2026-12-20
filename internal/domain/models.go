@@ -79,17 +79,19 @@ type User struct {
 
 // Session represents an authenticated refresh-token session.
 type Session struct {
-	ID               string     `json:"id"`
-	UserID           string     `json:"user_id"`
-	FamilyID         string     `json:"family_id"`
-	RefreshTokenHash string     `json:"-"`
-	ClientType       ClientType `json:"client_type"`
-	DeviceName       string     `json:"device_name"`
-	IPAddress        string     `json:"ip_address"`
-	IsRevoked        bool       `json:"is_revoked"`
-	ExpiresAt        time.Time  `json:"expires_at"`
-	LastUsedAt       time.Time  `json:"last_used_at"`
-	CreatedAt        time.Time  `json:"created_at"`
+	ID                  string     `json:"id"`
+	UserID              string     `json:"user_id"`
+	FamilyID            string     `json:"family_id"`
+	RefreshTokenHash    string     `json:"-"`
+	ClientType          ClientType `json:"client_type"`
+	DeviceName          string     `json:"device_name"`
+	IPAddress           string     `json:"ip_address"`
+	IsRevoked           bool       `json:"is_revoked"`
+	RotatedAt           *time.Time `json:"-"`
+	ReplacedBySessionID *string    `json:"-"`
+	ExpiresAt           time.Time  `json:"expires_at"`
+	LastUsedAt          time.Time  `json:"last_used_at"`
+	CreatedAt           time.Time  `json:"created_at"`
 }
 
 // Folder represents a virtual folder in the SQLite hierarchy.

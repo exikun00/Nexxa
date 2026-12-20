@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { ApiClient } from '../apiClient';
+import { ApiClient, ApiError, AUTH_REFRESH_LOCK_NAME } from '../apiClient';
 import { LOCALE_STORAGE_KEY } from '../../i18n';
+import type { UserProfile } from '../../types/api';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -9,18 +10,39 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+const sampleUser: UserProfile = {
+  id: 'u1',
+  username: 'angel',
+  must_change_password: false,
+  theme_color: 'periwinkle',
+  theme_mode: 'light',
+  created_at: '2026-12-08T00:00:00Z',
+  updated_at: '2026-12-08T00:00:00Z',
+};
+
 describe('ApiClient', () => {
+  const createdClients: ApiClient[] = [];
+
+  function makeClient(channelName: string | null = null): ApiClient {
+    const client = new ApiClient({ syncChannelName: channelName });
+    createdClients.push(client);
+    return client;
+  }
+
   beforeEach(() => {
     localStorage.clear();
     sessionStorage.clear();
   });
 
   afterEach(() => {
+    while (createdClients.length > 0) {
+      createdClients.pop()?.dispose();
+    }
     vi.restoreAllMocks();
   });
 
   it('refreshes silently on 401 and retries with the new token kept only in memory', async () => {
-    const client = new ApiClient();
+    const client = makeClient();
     client.setAccessToken('expired-jwt');
 
     let meCalls = 0;
@@ -57,7 +79,7 @@ describe('ApiClient', () => {
   });
 
   it('deduplicates concurrent 401 refresh calls so 3 parallel requests trigger exactly 1 refresh', async () => {
-    const client = new ApiClient();
+    const client = makeClient();
     client.setAccessToken('old-token');
 
     let refreshCalls = 0;
@@ -90,23 +112,156 @@ describe('ApiClient', () => {
     expect(results.map((r) => r.ok)).toEqual(['/api/v1/files', '/api/v1/notes', '/api/v1/shares']);
   });
 
-  it('clears token and invokes onUnauthorized when refresh fails', async () => {
-    const client = new ApiClient();
+  it('clears token and invokes onUnauthorized when refresh fails with HTTP 401', async () => {
+    const client = makeClient();
     client.setAccessToken('bad-token');
     const onUnauthorized = vi.fn();
     client.setOnUnauthorized(onUnauthorized);
 
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
-      return jsonResponse({ error: { code: 'UNAUTHORIZED', message: 'revoked' } }, 401);
+      return jsonResponse({ error: { code: 'TOKEN_REUSE_DETECTED', message: 'revoked' } }, 401);
     });
 
     await expect(client.get('/files')).rejects.toThrow('revoked');
     expect(client.getAccessToken()).toBeNull();
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
+    expect(onUnauthorized).toHaveBeenCalledWith('token_reuse_detected');
+  });
+
+  it('does NOT clear token or invoke onUnauthorized when refresh returns 502/503', async () => {
+    for (const status of [502, 503]) {
+      const client = makeClient();
+      client.setAccessToken('still-in-memory-jwt');
+      const onUnauthorized = vi.fn();
+      client.setOnUnauthorized(onUnauthorized);
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith('/auth/refresh')) {
+          return new Response('Bad Gateway', { status, statusText: 'Bad Gateway' });
+        }
+        return jsonResponse({ error: { code: 'UNAUTHORIZED', message: 'expired' } }, 401);
+      });
+
+      await expect(client.get('/files')).rejects.toMatchObject({
+        name: 'ApiError',
+        status,
+      });
+      expect(client.getAccessToken()).toBe('still-in-memory-jwt');
+      expect(onUnauthorized).not.toHaveBeenCalled();
+      expect(localStorage.length).toBe(0);
+      expect(sessionStorage.length).toBe(0);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('does NOT clear token or invoke onUnauthorized when refresh fails with a network TypeError', async () => {
+    const client = makeClient();
+    client.setAccessToken('still-in-memory-jwt');
+    const onUnauthorized = vi.fn();
+    client.setOnUnauthorized(onUnauthorized);
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        throw new TypeError('Failed to fetch');
+      }
+      return jsonResponse({ error: { code: 'UNAUTHORIZED', message: 'expired' } }, 401);
+    });
+
+    let caught: unknown;
+    try {
+      await client.get('/files');
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(0);
+    expect((caught as ApiError).code).toBe('NETWORK_ERROR');
+    expect(client.getAccessToken()).toBe('still-in-memory-jwt');
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
+  it('coordinates cross-tab refresh via BroadcastChannel and navigator.locks without storing JWT in Web Storage', async () => {
+    const channelName = `nexxa_auth_sync_test_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const tabA = makeClient(channelName);
+    const tabB = makeClient(channelName);
+
+    tabA.setAccessToken('shared-old-jwt');
+    tabB.setAccessToken('shared-old-jwt');
+
+    const tabBSynced = vi.fn();
+    const tabBRemoteLogout = vi.fn();
+    tabB.setOnSessionSynced(tabBSynced);
+    tabB.setOnRemoteLogout(tabBRemoteLogout);
+
+    // Serialize lock acquisitions across tabs just like browser navigator.locks.
+    let lockChain: Promise<unknown> = Promise.resolve();
+    const lockNames: string[] = [];
+    const mockLocks = {
+      request: <T,>(name: string, cb: () => Promise<T>): Promise<T> => {
+        lockNames.push(name);
+        const next = lockChain.then(async () => {
+          // Give BroadcastChannel message delivery a macrotask turn between lock holders,
+          // matching cross-tab message propagation in browsers.
+          await new Promise((r) => setTimeout(r, 15));
+          return cb();
+        });
+        lockChain = next.catch(() => {});
+        return next;
+      },
+    };
+    const originalLocks = (navigator as unknown as { locks?: unknown }).locks;
+    Object.defineProperty(navigator, 'locks', {
+      value: mockLocks,
+      configurable: true,
+    });
+
+    try {
+      let refreshCalls = 0;
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const url = String(input);
+        if (url.endsWith('/auth/refresh')) {
+          refreshCalls += 1;
+          await new Promise((r) => setTimeout(r, 10));
+          return jsonResponse({
+            access_token: 'coordinated-new-jwt',
+            expires_in_seconds: 900,
+            user: sampleUser,
+          });
+        }
+        return jsonResponse({}, 404);
+      });
+
+      const [resA, resB] = await Promise.all([tabA.refreshSession(), tabB.refreshSession()]);
+
+      expect(refreshCalls).toBe(1);
+      expect(lockNames).toEqual([AUTH_REFRESH_LOCK_NAME, AUTH_REFRESH_LOCK_NAME]);
+      expect(resA?.access_token).toBe('coordinated-new-jwt');
+      expect(resB?.access_token).toBe('coordinated-new-jwt');
+      expect(tabA.getAccessToken()).toBe('coordinated-new-jwt');
+      expect(tabB.getAccessToken()).toBe('coordinated-new-jwt');
+      expect(tabBSynced).toHaveBeenCalledTimes(1);
+      expect(localStorage.length).toBe(0);
+      expect(sessionStorage.length).toBe(0);
+
+      // Logout broadcast from Tab A propagates cleanly to Tab B.
+      tabA.broadcastLoggedOut('logout');
+      await vi.waitFor(() => {
+        expect(tabB.getAccessToken()).toBeNull();
+        expect(tabBRemoteLogout).toHaveBeenCalledWith('logout');
+      });
+    } finally {
+      Object.defineProperty(navigator, 'locks', {
+        value: originalLocks,
+        configurable: true,
+      });
+    }
   });
 
   it('uses localized fallback error message on non-JSON HTTP errors with empty statusText', async () => {
-    const client = new ApiClient();
+    const client = makeClient();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
       return new Response('<html>502</html>', { status: 502, statusText: '' });
     });

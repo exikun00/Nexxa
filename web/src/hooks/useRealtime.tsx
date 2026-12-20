@@ -169,13 +169,29 @@ export function RealtimeProvider({
         if (cancelled) return;
 
         if (res.status === 401) {
-          const refreshed = await apiClient.refreshSession();
-          if (!refreshed && !cancelled) {
-            setIsConnected(false);
-            onSessionRevokedRef.current('session_revoked');
+          const latestToken = apiClient.getAccessToken();
+          if (latestToken && latestToken !== currentToken) {
+            scheduleReconnect();
             return;
           }
-          scheduleReconnect();
+          try {
+            const refreshed = await apiClient.refreshSession();
+            if (!refreshed && !cancelled) {
+              setIsConnected(false);
+              onSessionRevokedRef.current(apiClient.getLastUnauthorizedReason() ?? 'session_revoked');
+              return;
+            }
+          } catch {
+            // Transient network or 5xx error during refresh: keep session alive and reconnect with backoff.
+            if (!cancelled) {
+              setIsConnected(false);
+              scheduleReconnect();
+            }
+            return;
+          }
+          if (!cancelled) {
+            scheduleReconnect();
+          }
           return;
         }
 
@@ -232,6 +248,13 @@ export function RealtimeProvider({
             }
 
             if (eventName === 'session.revoked' || eventName === 'revoked') {
+              const latestToken = apiClient.getAccessToken();
+              if (latestToken && latestToken !== currentToken) {
+                // This SSE stream belonged to a superseded token after a cross-tab rotation/update.
+                setIsConnected(false);
+                scheduleReconnect();
+                return;
+              }
               const reason = typeof payload.reason === 'string' && payload.reason ? payload.reason : 'session_revoked';
               setIsConnected(false);
               onSessionRevokedRef.current(reason);

@@ -19,12 +19,13 @@ import (
 )
 
 const (
-	RefreshTokenTTL      = 30 * 24 * time.Hour
-	TempPasswordLength   = 16
-	DefaultAdminUsername = "admin"
-	minPasswordLength    = 8
-	maxPasswordLength    = 128
-	maxDeviceNameLength  = 120
+	RefreshTokenTTL            = 30 * 24 * time.Hour
+	RefreshRotationGraceWindow = 10 * time.Second
+	TempPasswordLength         = 16
+	DefaultAdminUsername       = "admin"
+	minPasswordLength          = 8
+	maxPasswordLength          = 128
+	maxDeviceNameLength        = 120
 )
 
 var usernameRegex = regexp.MustCompile(`^[a-zA-Z0-9._-]{3,32}$`)
@@ -155,11 +156,12 @@ type LoginInput struct {
 
 // AuthResult holds freshly issued tokens and the authenticated user profile.
 type AuthResult struct {
-	AccessToken      string
-	RefreshToken     string
-	ClientType       domain.ClientType
-	ExpiresInSeconds int
-	User             domain.User
+	AccessToken       string
+	RefreshToken      string
+	SkipRefreshCookie bool
+	ClientType        domain.ClientType
+	ExpiresInSeconds  int
+	User              domain.User
 }
 
 // UpdateCredentialsInput carries fields for changing username and/or password.
@@ -336,19 +338,16 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken, ipAddress st
 		return AuthResult{}, err
 	}
 
-	// Reuse detection: a previously rotated or revoked token was presented again.
-	// Revoke and disconnect ONLY the compromised session family, preserving unrelated devices.
+	now := s.nowFn().UTC()
+
+	// Reuse detection vs bounded multi-tab concurrency grace:
+	// If the session was legitimately rotated within RefreshRotationGraceWindow and its
+	// immediate successor is still active, issue a fresh access token for the successor
+	// without re-rotating or overwriting the browser cookie. Otherwise revoke the entire family.
 	if sess.IsRevoked {
-		_ = s.sessions.RevokeFamily(ctx, sess.FamilyID)
-		s.hub.NotifyFamilyRevoked(sess.UserID, sess.FamilyID, "token_reuse_detected")
-		return AuthResult{}, domain.NewError(
-			http.StatusUnauthorized,
-			domain.ErrCodeTokenReuseDetected,
-			"Se detectó reutilización de token; la sesión fue revocada por seguridad.",
-		)
+		return s.handleRevokedRefresh(ctx, sess, now)
 	}
 
-	now := s.nowFn().UTC()
 	if now.After(sess.ExpiresAt) {
 		_, _ = s.sessions.RevokeByID(ctx, sess.UserID, sess.ID)
 		return AuthResult{}, domain.NewError(
@@ -390,13 +389,14 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken, ipAddress st
 		return AuthResult{}, err
 	}
 	if !rotated {
-		_ = s.sessions.RevokeFamily(ctx, sess.FamilyID)
-		s.hub.NotifyFamilyRevoked(sess.UserID, sess.FamilyID, "token_reuse_detected")
-		return AuthResult{}, domain.NewError(
-			http.StatusUnauthorized,
-			domain.ErrCodeTokenReuseDetected,
-			"Se detectó reutilización de token; la sesión fue revocada por seguridad.",
-		)
+		freshSess, lookupErr := s.sessions.GetByID(ctx, sess.ID)
+		if lookupErr != nil {
+			if errors.Is(lookupErr, sql.ErrNoRows) {
+				return s.revokeFamilyForReuse(ctx, sess)
+			}
+			return AuthResult{}, lookupErr
+		}
+		return s.handleRevokedRefresh(ctx, freshSess, s.nowFn().UTC())
 	}
 
 	accessToken, err := s.tokens.IssueAccessToken(user.ID, newSess.ID, user.MustChangePassword)
@@ -413,8 +413,66 @@ func (s *AuthService) Refresh(ctx context.Context, rawRefreshToken, ipAddress st
 	}, nil
 }
 
-// Logout revokes the current session.
+func (s *AuthService) handleRevokedRefresh(ctx context.Context, sess domain.Session, now time.Time) (AuthResult, error) {
+	if sess.RotatedAt != nil &&
+		sess.ReplacedBySessionID != nil &&
+		*sess.ReplacedBySessionID != "" &&
+		!now.After(sess.RotatedAt.Add(RefreshRotationGraceWindow)) {
+		successor, err := s.sessions.GetByID(ctx, *sess.ReplacedBySessionID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return AuthResult{}, err
+		}
+		if err == nil &&
+			successor.UserID == sess.UserID &&
+			successor.FamilyID == sess.FamilyID &&
+			!successor.IsRevoked &&
+			successor.ExpiresAt.After(now) {
+			user, userErr := s.users.GetByID(ctx, sess.UserID)
+			if userErr != nil {
+				if errors.Is(userErr, sql.ErrNoRows) {
+					return AuthResult{}, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Usuario no encontrado.")
+				}
+				return AuthResult{}, userErr
+			}
+
+			accessToken, tokErr := s.tokens.IssueAccessToken(user.ID, successor.ID, user.MustChangePassword)
+			if tokErr != nil {
+				return AuthResult{}, tokErr
+			}
+
+			return AuthResult{
+				AccessToken:       accessToken,
+				RefreshToken:      "",
+				SkipRefreshCookie: true,
+				ClientType:        successor.ClientType,
+				ExpiresInSeconds:  int(s.tokens.TTL().Seconds()),
+				User:              s.hydrateUserPreferences(user),
+			}, nil
+		}
+	}
+
+	return s.revokeFamilyForReuse(ctx, sess)
+}
+
+func (s *AuthService) revokeFamilyForReuse(ctx context.Context, sess domain.Session) (AuthResult, error) {
+	_ = s.sessions.RevokeFamily(ctx, sess.FamilyID)
+	s.hub.NotifyFamilyRevoked(sess.UserID, sess.FamilyID, "token_reuse_detected")
+	return AuthResult{}, domain.NewError(
+		http.StatusUnauthorized,
+		domain.ErrCodeTokenReuseDetected,
+		"Se detectó reutilización de token; la sesión fue revocada por seguridad.",
+	)
+}
+
+// Logout revokes the current session (and its browser family, including any recently rotated successor).
 func (s *AuthService) Logout(ctx context.Context, userID, sessionID string) error {
+	if sess, err := s.sessions.GetByID(ctx, sessionID); err == nil && sess.UserID == userID && sess.FamilyID != "" {
+		if err := s.sessions.RevokeFamily(ctx, sess.FamilyID); err != nil {
+			return err
+		}
+		s.hub.NotifyFamilyRevoked(userID, sess.FamilyID, "logout")
+		return nil
+	}
 	_, err := s.sessions.RevokeByID(ctx, userID, sessionID)
 	if err == nil {
 		s.hub.NotifySessionRevoked(sessionID, "logout")
@@ -729,6 +787,7 @@ func (s *AuthService) ListSessions(ctx context.Context, userID, currentSessionID
 
 // RevokeSession revokes a specific active session owned by userID.
 func (s *AuthService) RevokeSession(ctx context.Context, userID, sessionID string) error {
+	familyID, _ := s.GetSessionFamilyID(ctx, userID, sessionID)
 	revoked, err := s.sessions.RevokeByID(ctx, userID, sessionID)
 	if err != nil {
 		return err
@@ -736,7 +795,11 @@ func (s *AuthService) RevokeSession(ctx context.Context, userID, sessionID strin
 	if !revoked {
 		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Sesión no encontrada.")
 	}
-	s.hub.NotifySessionRevoked(sessionID, "session_revoked")
+	if familyID != "" {
+		s.hub.NotifyFamilyRevoked(userID, familyID, "session_revoked")
+	} else {
+		s.hub.NotifySessionRevoked(sessionID, "session_revoked")
+	}
 	return nil
 }
 

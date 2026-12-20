@@ -112,21 +112,36 @@ export function uploadFileWithProgress(
             reject(abortErr);
           };
 
-          void apiClient.refreshSession().then((refreshed) => {
-            rejectPendingRefresh = null;
-            if (settledByAbort) return;
-            if (aborted) {
-              reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
-              return;
+          void apiClient.refreshSession().then(
+            (refreshed) => {
+              rejectPendingRefresh = null;
+              if (settledByAbort) return;
+              if (aborted) {
+                reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
+                return;
+              }
+              if (refreshed) {
+                onProgress(0);
+                sendAttempt(true);
+                return;
+              }
+              apiClient.triggerUnauthorized(apiClient.getLastUnauthorizedReason() ?? 'session_revoked');
+              reject(initialError);
+            },
+            (err: unknown) => {
+              rejectPendingRefresh = null;
+              if (settledByAbort) return;
+              if (aborted) {
+                reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
+                return;
+              }
+              reject(
+                err instanceof ApiError
+                  ? err
+                  : new ApiError(0, 'NETWORK_ERROR', translate(getCachedLocale(), 'files.xhrNetworkError'))
+              );
             }
-            if (refreshed) {
-              onProgress(0);
-              sendAttempt(true);
-              return;
-            }
-            apiClient.triggerUnauthorized('session_revoked');
-            reject(initialError);
-          });
+          );
           return;
         }
 

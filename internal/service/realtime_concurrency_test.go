@@ -318,7 +318,10 @@ func TestEventHubSelectiveFamilyRevocationOverflowAndUserCap(t *testing.T) {
 	chB, unsubB := svc.EventHub().SubscribeUser(devB.User.ID, claimsB.SessionID, famB)
 	defer unsubB()
 
-	// Replay old refresh token from Device A -> triggers token_reuse_detected on family A ONLY.
+	// Advance clock past the multi-tab rotation grace window so replaying old refresh token
+	// from Device A triggers token_reuse_detected on family A ONLY.
+	pastGrace := time.Now().UTC().Add(RefreshRotationGraceWindow + time.Second)
+	svc.nowFn = func() time.Time { return pastGrace }
 	if _, err := svc.Refresh(ctx, devA.RefreshToken, "127.0.0.1"); err == nil {
 		t.Fatalf("expected token reuse error")
 	}
