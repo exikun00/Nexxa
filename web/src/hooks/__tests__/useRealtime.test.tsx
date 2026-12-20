@@ -1,7 +1,11 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, waitFor } from '@testing-library/react';
+import { act, render, waitFor } from '@testing-library/react';
 import { useEffect } from 'react';
-import { RealtimeProvider, useRealtime } from '../useRealtime';
+import {
+  EVICTED_RECONNECT_BASE_MS,
+  RealtimeProvider,
+  useRealtime,
+} from '../useRealtime';
 import { apiClient } from '../../api/apiClient';
 import type { PreferencesRealtimePayload } from '../../types/api';
 
@@ -184,5 +188,153 @@ describe('useRealtime', () => {
       expect(onRevoked).toHaveBeenCalledWith('session_revoked');
     });
     expect(apiClient.getAccessToken()).toBeNull();
+  });
+
+  it('handles stream.evicted by marking disconnected, emitting event, skipping 1.5s reconnect storm, and reconnecting on visibility/focus', async () => {
+    vi.useFakeTimers();
+    const origVisibilityDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
+    try {
+      const encoder = new TextEncoder();
+      let eventAttempts = 0;
+      const controllers: Array<ReadableStreamDefaultController<Uint8Array>> = [];
+
+      vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+        const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+        if (url.includes('/api/v1/events')) {
+          eventAttempts += 1;
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controllers.push(controller);
+              controller.enqueue(encoder.encode('event: connected\ndata: {"status":"active"}\n\n'));
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { 'Content-Type': 'text/event-stream' },
+          });
+        }
+        return new Response('{}', { status: 200 });
+      });
+
+      const onEvicted = vi.fn();
+      let latestConnected = false;
+
+      function Monitor() {
+        const { isConnected, subscribe } = useRealtime();
+        latestConnected = isConnected;
+        useEffect(() => subscribe('stream.evicted', onEvicted), [subscribe]);
+        return null;
+      }
+
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'hidden',
+      });
+
+      render(
+        <RealtimeProvider
+          userId="u1"
+          tokenVersion={0}
+          onSessionRevoked={vi.fn()}
+          onPreferencesUpdated={vi.fn()}
+        >
+          <Monitor />
+        </RealtimeProvider>
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(eventAttempts).toBe(1);
+      expect(latestConnected).toBe(true);
+
+      // Server evicts this SSE connection
+      await act(async () => {
+        controllers[0].enqueue(
+          encoder.encode('event: stream.evicted\ndata: {"reason":"max_connections"}\n\n')
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(latestConnected).toBe(false);
+      expect(onEvicted).toHaveBeenCalledWith({
+        type: 'stream.evicted',
+        data: { reason: 'max_connections' },
+      });
+
+      // Advancing past normal 1.5s reconnect and even 60s while tab is hidden MUST NOT reconnect
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(eventAttempts).toBe(1);
+
+      // Tab regains visibility -> reconnects immediately
+      Object.defineProperty(document, 'visibilityState', {
+        configurable: true,
+        get: () => 'visible',
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(eventAttempts).toBe(2);
+      expect(latestConnected).toBe(true);
+
+      // Evict again while tab IS visible: must NOT reconnect in 1.5s–10s, only after focus or long backoff
+      vi.spyOn(Math, 'random').mockReturnValue(0);
+      await act(async () => {
+        controllers[1].enqueue(
+          encoder.encode('event: stream.evicted\ndata: {"reason":"max_connections"}\n\n')
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      expect(latestConnected).toBe(false);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000);
+      });
+      expect(eventAttempts).toBe(2);
+
+      // Advancing to long backoff (30s) reconnects
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(EVICTED_RECONNECT_BASE_MS - 10_000);
+      });
+      expect(eventAttempts).toBe(3);
+
+      // Evict a third time while visible -> window focus triggers immediate reconnect
+      await act(async () => {
+        controllers[2].enqueue(
+          encoder.encode('event: stream.evicted\ndata: {"reason":"max_connections"}\n\n')
+        );
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(latestConnected).toBe(false);
+
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(eventAttempts).toBe(4);
+      expect(latestConnected).toBe(true);
+    } finally {
+      if (origVisibilityDescriptor) {
+        Object.defineProperty(document, 'visibilityState', origVisibilityDescriptor);
+      } else {
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          value: 'visible',
+        });
+      }
+      vi.useRealTimers();
+    }
   });
 });

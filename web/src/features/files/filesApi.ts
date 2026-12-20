@@ -63,7 +63,7 @@ export function uploadFileWithProgress(
   let rejectPendingRefresh: ((err: ApiError) => void) | null = null;
 
   const promise = new Promise<FileItem>((resolve, reject) => {
-    const sendAttempt = (hasRetried: boolean) => {
+    const sendAttempt = (hasRefreshed: boolean, hasRetriedRotated: boolean) => {
       if (aborted) {
         reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
         return;
@@ -81,9 +81,9 @@ export function uploadFileWithProgress(
       xhr.open('POST', '/api/v1/files/upload', true);
       xhr.withCredentials = true;
 
-      const token = apiClient.getAccessToken();
-      if (token) {
-        xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+      const tokenUsed = apiClient.getAccessToken();
+      if (tokenUsed) {
+        xhr.setRequestHeader('Authorization', `Bearer ${tokenUsed}`);
       }
 
       xhr.upload.onprogress = (ev) => {
@@ -104,48 +104,55 @@ export function uploadFileWithProgress(
           return;
         }
 
-        if (xhr.status === 401 && !hasRetried) {
-          const initialError = parseXhrError(xhr);
-          let settledByAbort = false;
-          rejectPendingRefresh = (abortErr) => {
-            settledByAbort = true;
-            reject(abortErr);
-          };
-
-          void apiClient.refreshSession().then(
-            (refreshed) => {
-              rejectPendingRefresh = null;
-              if (settledByAbort) return;
-              if (aborted) {
-                reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
-                return;
-              }
-              if (refreshed) {
-                onProgress(0);
-                sendAttempt(true);
-                return;
-              }
-              apiClient.triggerUnauthorized(apiClient.getLastUnauthorizedReason() ?? 'session_revoked');
-              reject(initialError);
-            },
-            (err: unknown) => {
-              rejectPendingRefresh = null;
-              if (settledByAbort) return;
-              if (aborted) {
-                reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
-                return;
-              }
-              reject(
-                err instanceof ApiError
-                  ? err
-                  : new ApiError(0, 'NETWORK_ERROR', translate(getCachedLocale(), 'files.xhrNetworkError'))
-              );
-            }
-          );
-          return;
-        }
-
         if (xhr.status === 401) {
+          const latestToken = apiClient.getAccessToken();
+          if (!hasRetriedRotated && !hasRefreshed && latestToken && latestToken !== tokenUsed) {
+            onProgress(0);
+            sendAttempt(false, true);
+            return;
+          }
+
+          if (!hasRefreshed) {
+            const initialError = parseXhrError(xhr);
+            let settledByAbort = false;
+            rejectPendingRefresh = (abortErr) => {
+              settledByAbort = true;
+              reject(abortErr);
+            };
+
+            void apiClient.refreshSession().then(
+              (refreshed) => {
+                rejectPendingRefresh = null;
+                if (settledByAbort) return;
+                if (aborted) {
+                  reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
+                  return;
+                }
+                if (refreshed) {
+                  onProgress(0);
+                  sendAttempt(true, hasRetriedRotated);
+                  return;
+                }
+                apiClient.triggerUnauthorized(apiClient.getLastUnauthorizedReason() ?? 'session_revoked');
+                reject(initialError);
+              },
+              (err: unknown) => {
+                rejectPendingRefresh = null;
+                if (settledByAbort) return;
+                if (aborted) {
+                  reject(new ApiError(0, 'ABORTED', translate(getCachedLocale(), 'files.xhrAborted')));
+                  return;
+                }
+                reject(
+                  err instanceof ApiError
+                    ? err
+                    : new ApiError(0, 'NETWORK_ERROR', translate(getCachedLocale(), 'files.xhrNetworkError'))
+                );
+              }
+            );
+            return;
+          }
+
           apiClient.triggerUnauthorized('session_revoked');
         }
 
@@ -164,7 +171,7 @@ export function uploadFileWithProgress(
       xhr.send(form);
     };
 
-    sendAttempt(false);
+    sendAttempt(false, false);
   });
 
   return {

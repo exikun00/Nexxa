@@ -51,6 +51,11 @@ export function TextFileEditor() {
   const versionRef = useRef<number | undefined>(undefined);
   const pendingNavigationRef = useRef<(() => void) | null>(null);
   const bypassNavigationGuardRef = useRef(false);
+  const allowNextPopstateRef = useRef(false);
+  const editorUrlRef = useRef<string>(typeof window !== 'undefined' ? window.location.href : '');
+  const editorHistoryStateRef = useRef<unknown>(
+    typeof window !== 'undefined' ? window.history.state : null
+  );
 
   const isDirty = content !== originalContent;
   isDirtyRef.current = isDirty;
@@ -213,13 +218,16 @@ export function TextFileEditor() {
     const origGo = navigator.go;
 
     const guardNavigation =
-      <T extends unknown[]>(origFn: (...args: T) => void) =>
+      <T extends unknown[]>(origFn: (...args: T) => void, allowsPopstate = false) =>
       (...args: T) => {
         if (bypassNavigationGuardRef.current || !isDirtyRef.current) {
           origFn.apply(navigator, args);
           return;
         }
         pendingNavigationRef.current = () => {
+          if (allowsPopstate) {
+            allowNextPopstateRef.current = true;
+          }
           bypassNavigationGuardRef.current = true;
           try {
             origFn.apply(navigator, args);
@@ -232,7 +240,7 @@ export function TextFileEditor() {
 
     navigator.push = guardNavigation(origPush);
     navigator.replace = guardNavigation(origReplace);
-    navigator.go = guardNavigation(origGo);
+    navigator.go = guardNavigation(origGo, true);
 
     return () => {
       navigator.push = origPush;
@@ -240,6 +248,43 @@ export function TextFileEditor() {
       navigator.go = origGo;
     };
   }, [navigationContext]);
+
+  // Guard browser Back/Forward (popstate) when dirty (BrowserRouter & MemoryRouter compatible)
+  useEffect(() => {
+    editorUrlRef.current = window.location.href;
+    editorHistoryStateRef.current = window.history.state;
+
+    const onPopState = (e: PopStateEvent) => {
+      if (allowNextPopstateRef.current) {
+        allowNextPopstateRef.current = false;
+        return;
+      }
+      if (bypassNavigationGuardRef.current || !isDirtyRef.current) {
+        return;
+      }
+
+      e.stopImmediatePropagation();
+      try {
+        window.history.pushState(editorHistoryStateRef.current, '', editorUrlRef.current);
+      } catch {
+        // Ignore history.pushState errors in restricted environments
+      }
+
+      pendingNavigationRef.current = () => {
+        allowNextPopstateRef.current = true;
+        bypassNavigationGuardRef.current = true;
+        try {
+          navigate(-1);
+        } finally {
+          bypassNavigationGuardRef.current = false;
+        }
+      };
+      setLeaveConfirmOpen(true);
+    };
+
+    window.addEventListener('popstate', onPopState, true);
+    return () => window.removeEventListener('popstate', onPopState, true);
+  }, [fileId, navigate]);
 
   // Warn before closing tab with unsaved changes
   useEffect(() => {
@@ -254,6 +299,7 @@ export function TextFileEditor() {
   const handleBack = () => {
     if (isDirty) {
       pendingNavigationRef.current = () => {
+        allowNextPopstateRef.current = true;
         bypassNavigationGuardRef.current = true;
         try {
           navigate(-1);
@@ -268,6 +314,7 @@ export function TextFileEditor() {
   };
 
   const handleCancelLeave = () => {
+    allowNextPopstateRef.current = false;
     pendingNavigationRef.current = null;
     setLeaveConfirmOpen(false);
   };
@@ -280,6 +327,7 @@ export function TextFileEditor() {
       proceed();
       return;
     }
+    allowNextPopstateRef.current = true;
     bypassNavigationGuardRef.current = true;
     try {
       navigate(-1);

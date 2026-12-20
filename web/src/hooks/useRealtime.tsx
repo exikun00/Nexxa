@@ -2,8 +2,14 @@ import React, { createContext, useCallback, useContext, useEffect, useMemo, useR
 import { apiClient } from '../api/apiClient';
 import type { PreferencesRealtimePayload, RealtimeEventType } from '../types/api';
 
+export type RealtimeSubscriptionKey = RealtimeEventType | 'stream.evicted';
+
+export const EVICTED_RECONNECT_BASE_MS = 30_000;
+export const EVICTED_RECONNECT_JITTER_MS = 15_000;
+export const EVICTED_RECONNECT_MAX_MS = 120_000;
+
 export interface RealtimeEvent<T = Record<string, unknown>> {
-  type: RealtimeEventType | string;
+  type: RealtimeSubscriptionKey | string;
   data: T;
 }
 
@@ -12,7 +18,7 @@ export type RealtimeEventHandler<T = Record<string, unknown>> = (event: Realtime
 export interface RealtimeContextValue {
   isConnected: boolean;
   subscribe: (
-    eventTypes: RealtimeEventType | RealtimeEventType[] | '*',
+    eventTypes: RealtimeSubscriptionKey | RealtimeSubscriptionKey[] | '*',
     handler: RealtimeEventHandler
   ) => () => void;
 }
@@ -83,7 +89,7 @@ export function RealtimeProvider({
   onPreferencesUpdatedRef.current = onPreferencesUpdated;
 
   const subscribe = useCallback(
-    (eventTypes: RealtimeEventType | RealtimeEventType[] | '*', handler: RealtimeEventHandler) => {
+    (eventTypes: RealtimeSubscriptionKey | RealtimeSubscriptionKey[] | '*', handler: RealtimeEventHandler) => {
       const keys = Array.isArray(eventTypes) ? eventTypes : [eventTypes];
       for (const key of keys) {
         let bucket = listenersRef.current.get(key);
@@ -145,17 +151,87 @@ export function RealtimeProvider({
 
     let cancelled = false;
     let reconnectTimer: number | null = null;
+    let clearEvictedListeners: (() => void) | null = null;
     let controller = new AbortController();
     let backoffMs = 1500;
+    let evictedBackoffMs = EVICTED_RECONNECT_BASE_MS;
+
+    const clearPendingReconnect = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (clearEvictedListeners) {
+        clearEvictedListeners();
+        clearEvictedListeners = null;
+      }
+    };
 
     const scheduleReconnect = () => {
       if (cancelled || !apiClient.getAccessToken()) return;
+      clearPendingReconnect();
       const jitter = Math.floor(Math.random() * 400);
       const delay = backoffMs + jitter;
       reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
         backoffMs = Math.min(backoffMs * 2, 30000);
         void connect();
       }, delay);
+    };
+
+    const scheduleEvictedReconnect = () => {
+      if (cancelled || !apiClient.getAccessToken()) return;
+      clearPendingReconnect();
+
+      const resumeConnection = () => {
+        if (cancelled || !apiClient.getAccessToken()) return;
+        clearPendingReconnect();
+        evictedBackoffMs = EVICTED_RECONNECT_BASE_MS;
+        backoffMs = 1500;
+        void connect();
+      };
+
+      const onVisibilityChange = () => {
+        if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+          resumeConnection();
+        }
+      };
+
+      const onFocus = () => {
+        if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+          resumeConnection();
+        }
+      };
+
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibilityChange);
+      }
+      if (typeof window !== 'undefined') {
+        window.addEventListener('focus', onFocus);
+      }
+      clearEvictedListeners = () => {
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibilityChange);
+        }
+        if (typeof window !== 'undefined') {
+          window.removeEventListener('focus', onFocus);
+        }
+      };
+
+      const isVisible = typeof document === 'undefined' || document.visibilityState !== 'hidden';
+      if (isVisible) {
+        const jitter = Math.floor(Math.random() * EVICTED_RECONNECT_JITTER_MS);
+        const delay = evictedBackoffMs + jitter;
+        reconnectTimer = window.setTimeout(() => {
+          reconnectTimer = null;
+          if (clearEvictedListeners) {
+            clearEvictedListeners();
+            clearEvictedListeners = null;
+          }
+          evictedBackoffMs = Math.min(evictedBackoffMs * 2, EVICTED_RECONNECT_MAX_MS);
+          void connect();
+        }, delay);
+      }
     };
 
     const connect = async () => {
@@ -261,6 +337,14 @@ export function RealtimeProvider({
               return;
             }
 
+            if (eventName === 'stream.evicted') {
+              setIsConnected(false);
+              emitEvent(eventName, payload);
+              void reader.cancel().catch(() => {});
+              scheduleEvictedReconnect();
+              return;
+            }
+
             if (eventName === 'preferences.updated') {
               onPreferencesUpdatedRef.current(payload as PreferencesRealtimePayload);
             }
@@ -285,9 +369,7 @@ export function RealtimeProvider({
     return () => {
       cancelled = true;
       controller.abort();
-      if (reconnectTimer !== null) {
-        window.clearTimeout(reconnectTimer);
-      }
+      clearPendingReconnect();
       setIsConnected(false);
     };
   }, [userId, tokenVersion, emitEvent]);
