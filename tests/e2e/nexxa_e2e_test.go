@@ -874,7 +874,7 @@ func TestNexxaE2EQuotasThumbnailsRealtimeTrashPreviewAndZip(t *testing.T) {
 	}
 	_, _ = io.Copy(io.Discard, tpResp.Body)
 	_ = tpResp.Body.Close()
-	if tpResp.StatusCode != http.StatusOK || tpResp.Header.Get("Content-Security-Policy") != "sandbox" || tpResp.Header.Get("X-Content-Type-Options") != "nosniff" {
+	if tpResp.StatusCode != http.StatusOK || tpResp.Header.Get("Content-Security-Policy") != "sandbox; frame-ancestors 'self'" || tpResp.Header.Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("trash preview headers/status unexpected: status=%d csp=%q nosniff=%q",
 			tpResp.StatusCode, tpResp.Header.Get("Content-Security-Policy"), tpResp.Header.Get("X-Content-Type-Options"))
 	}
