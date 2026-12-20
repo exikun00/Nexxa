@@ -321,15 +321,17 @@ export class ApiClient {
 
     const isAuthEndpoint = path.startsWith('/auth/login') || path.startsWith('/auth/refresh');
     if (res.status === 401 && !skipAuthRefresh && !isAuthEndpoint) {
-      if (this.accessToken && this.accessToken !== tokenUsed) {
-        res = await execute();
-      }
-      if (res.status === 401) {
-        const refreshed = await this.refreshSession();
-        if (refreshed) {
+      if (!(await isInvalidCredentialsResponse(res))) {
+        if (this.accessToken && this.accessToken !== tokenUsed) {
           res = await execute();
-        } else {
-          this.triggerUnauthorized(this.lastUnauthorizedReason);
+        }
+        if (res.status === 401 && !(await isInvalidCredentialsResponse(res))) {
+          const refreshed = await this.refreshSession();
+          if (refreshed) {
+            res = await execute();
+          } else {
+            this.triggerUnauthorized(this.lastUnauthorizedReason);
+          }
         }
       }
     }
@@ -367,11 +369,11 @@ export class ApiClient {
 
     const tokenUsed = this.accessToken;
     let res = await execute();
-    if (res.status === 401) {
+    if (res.status === 401 && !(await isInvalidCredentialsResponse(res))) {
       if (this.accessToken && this.accessToken !== tokenUsed) {
         res = await execute();
       }
-      if (res.status === 401) {
+      if (res.status === 401 && !(await isInvalidCredentialsResponse(res))) {
         const refreshed = await this.refreshSession();
         if (refreshed) {
           res = await execute();
@@ -404,6 +406,16 @@ export class ApiClient {
 
   delete<T = void>(path: string, options?: RequestOptions): Promise<T> {
     return this.request<T>(path, { ...options, method: 'DELETE' });
+  }
+}
+
+async function isInvalidCredentialsResponse(res: Response): Promise<boolean> {
+  if (res.status !== 401) return false;
+  try {
+    const data = (await res.clone().json()) as Partial<ApiErrorEnvelope>;
+    return data?.error?.code === 'INVALID_CREDENTIALS';
+  } catch {
+    return false;
   }
 }
 

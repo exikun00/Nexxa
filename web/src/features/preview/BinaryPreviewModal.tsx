@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -45,6 +45,8 @@ interface BinaryPreviewModalProps {
 
 const MAX_MARKDOWN_PREVIEW_BYTES = 500 * 1024;
 const MAX_CSV_PREVIEW_ROWS = 500;
+const MAX_CONSECUTIVE_MEDIA_RETRIES = 1;
+const MEDIA_TICKET_RENEW_COOLDOWN_MS = 2000;
 
 interface ParsedDelimitedTable {
   rows: string[][];
@@ -151,7 +153,17 @@ export function BinaryPreviewModal({
   const localeRef = useRef(locale);
   localeRef.current = locale;
 
+  const activeFileIdRef = useRef<string | null>(file?.id ?? null);
+  activeFileIdRef.current = file?.id ?? null;
+
+  const mediaRetryCountRef = useRef(0);
+  const mediaLastRenewAtRef = useRef(0);
+  const mediaRenewingRef = useRef(false);
+  const mediaRenewAbortRef = useRef<AbortController | null>(null);
+  const pendingMediaRestoreRef = useRef<{ currentTime: number; wasPlaying: boolean } | null>(null);
+
   const previewKind = file ? getNativePreviewKind(file.name, file.mime_type, file.is_plain_text) : null;
+  const isTrashed = Boolean(customPreviewPath?.startsWith('/trash/files/'));
   const canPreview = Boolean(
     file &&
       (previewKind === 'zip' ||
@@ -164,7 +176,20 @@ export function BinaryPreviewModal({
     setMaximized(false);
     setZoom(1);
     setUnsupportedByServer(false);
+    mediaRenewAbortRef.current?.abort();
+    mediaRenewAbortRef.current = null;
+    mediaRetryCountRef.current = 0;
+    mediaLastRenewAtRef.current = 0;
+    mediaRenewingRef.current = false;
+    pendingMediaRestoreRef.current = null;
   }, [file?.id]);
+
+  useEffect(() => {
+    return () => {
+      mediaRenewAbortRef.current?.abort();
+      mediaRenewAbortRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     if (!file) {
@@ -308,7 +333,6 @@ export function BinaryPreviewModal({
     // Real HTTP streaming (Range 206) for video, audio, and PDF via short-lived scoped preview tickets.
     // Never buffers the file in browser RAM via res.blob() or falls back silently.
     if (previewKind === 'video' || previewKind === 'audio' || previewKind === 'pdf') {
-      const isTrashed = Boolean(customPreviewPath?.startsWith('/trash/files/'));
       requestPreviewTicket(file.id, { trashed: isTrashed, signal: controller.signal })
         .then((res) => {
           if (cancelled) return;
@@ -330,6 +354,10 @@ export function BinaryPreviewModal({
       return () => {
         cancelled = true;
         controller.abort();
+        mediaRenewAbortRef.current?.abort();
+        mediaRenewAbortRef.current = null;
+        mediaRenewingRef.current = false;
+        pendingMediaRestoreRef.current = null;
       };
     }
 
@@ -362,7 +390,91 @@ export function BinaryPreviewModal({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [file, customPreviewPath, customContentPath, previewKind, canPreview]);
+  }, [file, customPreviewPath, customContentPath, previewKind, canPreview, isTrashed]);
+
+  const handleMediaError = useCallback(
+    (e: React.SyntheticEvent<HTMLMediaElement>) => {
+      if (!file || (previewKind !== 'video' && previewKind !== 'audio')) return;
+      if (mediaRenewingRef.current) return;
+      if (mediaRetryCountRef.current >= MAX_CONSECUTIVE_MEDIA_RETRIES) return;
+
+      const now = Date.now();
+      if (
+        mediaLastRenewAtRef.current > 0 &&
+        now - mediaLastRenewAtRef.current < MEDIA_TICKET_RENEW_COOLDOWN_MS
+      ) {
+        return;
+      }
+
+      const el = e.currentTarget;
+      const savedTime = Number.isFinite(el.currentTime) ? el.currentTime : 0;
+      const wasPlaying = !el.paused && !el.ended;
+      const targetFileId = file.id;
+
+      mediaRetryCountRef.current += 1;
+      mediaLastRenewAtRef.current = now;
+      mediaRenewingRef.current = true;
+      pendingMediaRestoreRef.current = { currentTime: savedTime, wasPlaying };
+
+      mediaRenewAbortRef.current?.abort();
+      const controller = new AbortController();
+      mediaRenewAbortRef.current = controller;
+
+      void requestPreviewTicket(targetFileId, { trashed: isTrashed, signal: controller.signal })
+        .then((res) => {
+          if (controller.signal.aborted || activeFileIdRef.current !== targetFileId) return;
+          setStreamUrl(res.preview_url);
+        })
+        .catch((err) => {
+          if (controller.signal.aborted || activeFileIdRef.current !== targetFileId) return;
+          pendingMediaRestoreRef.current = null;
+          if (isPreviewNotSupportedError(err)) {
+            setUnsupportedByServer(true);
+            onCloseRef.current();
+            return;
+          }
+          setError(err instanceof ApiError ? err.message : translate(localeRef.current, 'preview.loadError'));
+        })
+        .finally(() => {
+          if (mediaRenewAbortRef.current === controller) {
+            mediaRenewAbortRef.current = null;
+          }
+          mediaRenewingRef.current = false;
+        });
+    },
+    [file, previewKind, isTrashed]
+  );
+
+  const handleMediaLoadedMetadata = useCallback((e: React.SyntheticEvent<HTMLMediaElement>) => {
+    const pending = pendingMediaRestoreRef.current;
+    if (!pending) return;
+    pendingMediaRestoreRef.current = null;
+
+    const el = e.currentTarget;
+    if (pending.currentTime > 0) {
+      try {
+        el.currentTime = pending.currentTime;
+      } catch {
+        // Ignore seek failures if duration/seekable range isn't available yet
+      }
+    }
+    if (pending.wasPlaying) {
+      try {
+        const playPromise = el.play?.();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          void playPromise.catch(() => {
+            // Ignore autoplay policy rejections
+          });
+        }
+      } catch {
+        // Ignore play() errors in environments without media playback
+      }
+    }
+  }, []);
+
+  const handleMediaPlaybackReady = useCallback(() => {
+    mediaRetryCountRef.current = 0;
+  }, []);
 
   const parsedCsv = useMemo(() => {
     if (previewKind !== 'text' || textContent === null) return null;
@@ -536,6 +648,10 @@ export function BinaryPreviewModal({
                 aria-label={file.name}
                 draggable={false}
                 onDragStart={preventDragStart}
+                onError={handleMediaError}
+                onLoadedMetadata={handleMediaLoadedMetadata}
+                onCanPlay={handleMediaPlaybackReady}
+                onPlaying={handleMediaPlaybackReady}
               />
             </div>
           )}
@@ -549,6 +665,10 @@ export function BinaryPreviewModal({
                 src={streamUrl}
                 draggable={false}
                 onDragStart={preventDragStart}
+                onError={handleMediaError}
+                onLoadedMetadata={handleMediaLoadedMetadata}
+                onCanPlay={handleMediaPlaybackReady}
+                onPlaying={handleMediaPlaybackReady}
                 className={
                   maximized
                     ? 'w-full h-full max-h-[calc(100vh-11rem)] object-contain rounded-lg'

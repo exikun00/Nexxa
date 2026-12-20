@@ -333,4 +333,135 @@ describe('ApiClient', () => {
     expect((caughtNoStatusText as ApiError).code).toBe('PREVIEW_NOT_SUPPORTED');
     expect((caughtNoStatusText as ApiError).message).toBe('Error de comunicación con el servidor.');
   });
+
+  it('does NOT call /auth/refresh, triggerUnauthorized, or retry on 401 INVALID_CREDENTIALS (e.g. PUT /account/credentials)', async () => {
+    const client = makeClient();
+    client.setAccessToken('valid-jwt');
+    const onUnauthorized = vi.fn();
+    client.setOnUnauthorized(onUnauthorized);
+
+    let credentialsCalls = 0;
+    let refreshCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        refreshCalls += 1;
+        return jsonResponse({
+          access_token: 'should-not-rotate',
+          expires_in_seconds: 900,
+          user: sampleUser,
+        });
+      }
+      if (url.endsWith('/account/credentials')) {
+        credentialsCalls += 1;
+        return jsonResponse(
+          {
+            error: {
+              code: 'INVALID_CREDENTIALS',
+              message: 'La contraseña actual es incorrecta.',
+              details: { field: 'current_password' },
+            },
+          },
+          401
+        );
+      }
+      return jsonResponse({}, 404);
+    });
+
+    let caught: unknown;
+    try {
+      await client.put('/account/credentials', {
+        current_password: 'wrong-password',
+        new_password: 'new-strong-password',
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(ApiError);
+    expect((caught as ApiError).status).toBe(401);
+    expect((caught as ApiError).code).toBe('INVALID_CREDENTIALS');
+    expect((caught as ApiError).message).toBe('La contraseña actual es incorrecta.');
+    expect((caught as ApiError).details).toEqual({ field: 'current_password' });
+    expect(credentialsCalls).toBe(1);
+    expect(refreshCalls).toBe(0);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(client.getAccessToken()).toBe('valid-jwt');
+  });
+
+  it('still refreshes and retries PUT /account/credentials when 401 is UNAUTHORIZED (expired JWT)', async () => {
+    const client = makeClient();
+    client.setAccessToken('expired-jwt');
+
+    let credentialsCalls = 0;
+    let refreshCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        refreshCalls += 1;
+        return jsonResponse({
+          access_token: 'fresh-jwt',
+          expires_in_seconds: 900,
+          user: sampleUser,
+        });
+      }
+      if (url.endsWith('/account/credentials')) {
+        credentialsCalls += 1;
+        const auth = new Headers(init?.headers).get('Authorization');
+        if (auth === 'Bearer expired-jwt') {
+          return jsonResponse({ error: { code: 'UNAUTHORIZED', message: 'token expired' } }, 401);
+        }
+        return jsonResponse({
+          access_token: 'updated-jwt',
+          expires_in_seconds: 900,
+          user: sampleUser,
+        });
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const res = await client.put<{ access_token: string }>('/account/credentials', {
+      current_password: 'correct-password',
+      new_username: 'angel2',
+    });
+
+    expect(res.access_token).toBe('updated-jwt');
+    expect(refreshCalls).toBe(1);
+    expect(credentialsCalls).toBe(2);
+  });
+
+  it('does NOT call /auth/refresh or retry in fetchRaw on 401 INVALID_CREDENTIALS', async () => {
+    const client = makeClient();
+    client.setAccessToken('valid-jwt');
+    const onUnauthorized = vi.fn();
+    client.setOnUnauthorized(onUnauthorized);
+
+    let rawCalls = 0;
+    let refreshCalls = 0;
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const url = String(input);
+      if (url.endsWith('/auth/refresh')) {
+        refreshCalls += 1;
+        return jsonResponse({}, 200);
+      }
+      rawCalls += 1;
+      return jsonResponse(
+        { error: { code: 'INVALID_CREDENTIALS', message: 'Credenciales inválidas.' } },
+        401
+      );
+    });
+
+    await expect(client.fetchRaw('/protected/raw')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 401,
+      code: 'INVALID_CREDENTIALS',
+    });
+    expect(rawCalls).toBe(1);
+    expect(refreshCalls).toBe(0);
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(client.getAccessToken()).toBe('valid-jwt');
+  });
 });

@@ -302,4 +302,59 @@ describe('TextFileEditor', () => {
     });
     expect(screen.getByTestId('editor-deleted-remotely-alert')).toBeInTheDocument();
   });
+
+  it('guards browser popstate (Back/Forward) when dirty: preserves edits on cancel and leaves on confirm', async () => {
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      id: 'f-pop',
+      name: 'borrador-popstate.txt',
+      mime_type: 'text/plain',
+      content: 'Contenido inicial',
+      version: 1,
+      updated_at: '2026-12-08T10:00:00.000Z',
+    });
+
+    const pushStateSpy = vi.spyOn(window.history, 'pushState');
+    const user = userEvent.setup();
+    renderEditor('f-pop');
+
+    const editor = await screen.findByLabelText(/editor de contenido de texto plano/i);
+
+    // Clean state: popstate does NOT open leave confirmation dialog
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(pushStateSpy).not.toHaveBeenCalled();
+
+    // Dirty state: popstate intercepts navigation, restores URL via pushState, and opens confirmation modal
+    await user.type(editor, ' + cambios');
+    const bubbleListener = vi.fn();
+    window.addEventListener('popstate', bubbleListener);
+    try {
+      act(() => {
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+    } finally {
+      window.removeEventListener('popstate', bubbleListener);
+    }
+
+    expect(bubbleListener).not.toHaveBeenCalled();
+    expect(pushStateSpy).toHaveBeenCalledTimes(1);
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByText(/tienes cambios sin guardar/i)).toBeInTheDocument();
+
+    // Canceling keeps user on editor with unsaved changes intact
+    await user.click(within(dialog).getByRole('button', { name: /seguir editando/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(editor).toHaveValue('Contenido inicial + cambios');
+
+    // Triggering popstate again and confirming discards and navigates back to /files
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    const dialog2 = await screen.findByRole('dialog');
+    await user.click(within(dialog2).getByRole('button', { name: /descartar cambios y salir/i }));
+    expect(await screen.findByText('Files Root')).toBeInTheDocument();
+  });
 });

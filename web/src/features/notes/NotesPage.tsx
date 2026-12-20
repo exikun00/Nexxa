@@ -33,6 +33,28 @@ import type { NoteDetail, NoteRealtimePayload, NoteSummary, PaginatedResponse, T
 type EditorView = 'write' | 'split' | 'preview';
 type SaveStatus = 'idle' | 'dirty' | 'saving' | 'saved';
 
+interface SavedNoteSnapshot {
+  title: string;
+  content: string;
+  tags: string[];
+  isPinned: boolean;
+  updatedAt: string;
+  version?: number;
+}
+
+function isSameNoteContent(
+  a: { title: string; content: string; tags: string[]; isPinned: boolean },
+  b: { title: string; content: string; tags: string[]; isPinned: boolean }
+): boolean {
+  return (
+    a.title === b.title &&
+    a.content === b.content &&
+    a.isPinned === b.isPinned &&
+    a.tags.length === b.tags.length &&
+    a.tags.every((tag, idx) => tag === b.tags[idx])
+  );
+}
+
 export const LARGE_NOTE_THRESHOLD = 500_000;
 export const NOTES_PAGE_SIZE = 50;
 const NOTES_MAX_BACKEND_LIMIT = 200;
@@ -122,6 +144,7 @@ export function NotesPage() {
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
+  const isMountedRef = useRef(true);
   const autosaveTimer = useRef<number | null>(null);
   const listRefreshTimer = useRef<number | null>(null);
   const activeNoteIdRef = useRef<string | null>(null);
@@ -131,18 +154,21 @@ export function NotesPage() {
   const tagsRef = useRef<string[]>([]);
   const isPinnedRef = useRef(false);
   const saveStatusRef = useRef<SaveStatus>('idle');
+  const conflictOpenRef = useRef(false);
   const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
+  const inFlightSavesRef = useRef<Map<string, Promise<boolean>>>(new Map());
   const bypassNavigationGuardRef = useRef(false);
   const flushingNavigationRef = useRef(false);
   const loadedNotesCountRef = useRef(0);
   const listRequestIdRef = useRef(0);
-  const lastSavedRef = useRef<{
+  const lastSavedRef = useRef<SavedNoteSnapshot | null>(null);
+  const lastSavedByNoteRef = useRef<Map<string, SavedNoteSnapshot>>(new Map());
+  const lastKeepaliveFlushRef = useRef<{
+    id: string;
     title: string;
     content: string;
     tags: string[];
     isPinned: boolean;
-    updatedAt: string;
-    version?: number;
   } | null>(null);
 
   activeNoteIdRef.current = noteId ?? activeNote?.id ?? null;
@@ -152,6 +178,7 @@ export function NotesPage() {
   tagsRef.current = tags;
   isPinnedRef.current = isPinned;
   saveStatusRef.current = saveStatus;
+  conflictOpenRef.current = conflictOpen;
   loadedNotesCountRef.current = notes.length;
 
   const hasUnsavedChanges = useCallback((): boolean => {
@@ -310,7 +337,7 @@ export function NotesPage() {
         setTags(detail.tags ?? []);
         setIsPinned(detail.is_pinned);
         setSaveStatus('idle');
-        lastSavedRef.current = {
+        const snapshot: SavedNoteSnapshot = {
           title: detail.title,
           content: detail.content,
           tags: detail.tags ?? [],
@@ -318,6 +345,11 @@ export function NotesPage() {
           updatedAt: detail.updated_at,
           version: detail.version,
         };
+        lastSavedRef.current = snapshot;
+        lastSavedByNoteRef.current.set(detail.id, snapshot);
+        if (lastKeepaliveFlushRef.current?.id === detail.id) {
+          lastKeepaliveFlushRef.current = null;
+        }
       } catch (err) {
         if (!silent) {
           notify(err instanceof ApiError ? err.message : t('notes.notFound'), 'danger');
@@ -397,18 +429,55 @@ export function NotesPage() {
       nextContent: string,
       nextTags: string[],
       nextPinned: boolean,
-      forceOverwrite = false
+      forceOverwrite = false,
+      options?: { keepalive?: boolean }
     ): Promise<boolean> => {
-      if (activeNoteIdRef.current && activeNoteIdRef.current !== id) {
+      const keepalive = Boolean(options?.keepalive);
+      if (!keepalive && activeNoteIdRef.current && activeNoteIdRef.current !== id) {
         return false;
       }
-      const cleanTitle = nextTitle.trim() || t('notes.untitled');
-      saveStatusRef.current = 'saving';
-      setSaveStatus('saving');
-      setConflictOpen(false);
-      setConflictMessage(null);
 
-      const task = (async (): Promise<boolean> => {
+      const previousTask = inFlightSavesRef.current.get(id) ?? null;
+      const cleanTitle = nextTitle.trim() || t('notes.untitled');
+
+      let task: Promise<boolean> | null = null;
+      task = (async (): Promise<boolean> => {
+        if (previousTask) {
+          const prevOk = await previousTask;
+          if (!prevOk && !forceOverwrite) {
+            return false;
+          }
+        }
+
+        if (!keepalive && activeNoteIdRef.current && activeNoteIdRef.current !== id) {
+          return false;
+        }
+
+        const savedBaseline =
+          lastSavedByNoteRef.current.get(id) ??
+          (activeNoteIdRef.current === id ? lastSavedRef.current : null);
+
+        if (
+          keepalive &&
+          !forceOverwrite &&
+          savedBaseline &&
+          isSameNoteContent(savedBaseline, {
+            title: cleanTitle,
+            content: nextContent,
+            tags: nextTags,
+            isPinned: nextPinned,
+          })
+        ) {
+          return true;
+        }
+
+        if (isMountedRef.current && activeNoteIdRef.current === id) {
+          saveStatusRef.current = 'saving';
+          setSaveStatus('saving');
+          setConflictOpen(false);
+          setConflictMessage(null);
+        }
+
         try {
           const body: Record<string, unknown> = {
             title: cleanTitle,
@@ -416,17 +485,19 @@ export function NotesPage() {
             tags: nextTags,
             is_pinned: nextPinned,
           };
-          if (!forceOverwrite) {
-            if (typeof lastSavedRef.current?.version === 'number') {
-              body.expected_version = lastSavedRef.current.version;
+          if (!forceOverwrite && savedBaseline) {
+            if (typeof savedBaseline.version === 'number') {
+              body.expected_version = savedBaseline.version;
             }
-            if (lastSavedRef.current?.updatedAt) {
-              body.expected_updated_at = lastSavedRef.current.updatedAt;
+            if (savedBaseline.updatedAt) {
+              body.expected_updated_at = savedBaseline.updatedAt;
             }
           }
 
-          const updated = await apiClient.patch<NoteDetail>(`/notes/${id}`, body);
-          if (activeNoteIdRef.current !== id) return true;
+          const updated = keepalive
+            ? await apiClient.patch<NoteDetail>(`/notes/${id}`, body, { keepalive: true })
+            : await apiClient.patch<NoteDetail>(`/notes/${id}`, body);
+
           const resolvedTitle = typeof updated?.title === 'string' ? updated.title : cleanTitle;
           const resolvedContent = typeof updated?.content === 'string' ? updated.content : nextContent;
           const resolvedTags = Array.isArray(updated?.tags) ? updated.tags : nextTags;
@@ -434,9 +505,26 @@ export function NotesPage() {
           const resolvedUpdatedAt =
             typeof updated?.updated_at === 'string'
               ? updated.updated_at
-              : (lastSavedRef.current?.updatedAt ?? new Date().toISOString());
+              : (savedBaseline?.updatedAt ?? new Date().toISOString());
           const resolvedVersion =
-            typeof updated?.version === 'number' ? updated.version : lastSavedRef.current?.version;
+            typeof updated?.version === 'number' ? updated.version : savedBaseline?.version;
+
+          const nextSnapshot: SavedNoteSnapshot = {
+            title: resolvedTitle,
+            content: resolvedContent,
+            tags: resolvedTags,
+            isPinned: resolvedPinned,
+            updatedAt: resolvedUpdatedAt,
+            version: resolvedVersion,
+          };
+          lastSavedByNoteRef.current.set(id, nextSnapshot);
+          if (activeNoteIdRef.current === id) {
+            lastSavedRef.current = nextSnapshot;
+          }
+
+          if (!isMountedRef.current || activeNoteIdRef.current !== id) {
+            return true;
+          }
 
           const normalizedUpdated: NoteDetail = {
             id: updated?.id ?? id,
@@ -450,16 +538,10 @@ export function NotesPage() {
           };
 
           setActiveNote(normalizedUpdated);
-          lastSavedRef.current = {
-            title: resolvedTitle,
-            content: resolvedContent,
-            tags: resolvedTags,
-            isPinned: resolvedPinned,
-            updatedAt: resolvedUpdatedAt,
-            version: resolvedVersion,
-          };
-          saveStatusRef.current = 'saved';
-          setSaveStatus('saved');
+          if (inFlightSavesRef.current.get(id) === task) {
+            saveStatusRef.current = 'saved';
+            setSaveStatus('saved');
+          }
           setNotes((prev) =>
             prev.map((n) =>
               n.id === normalizedUpdated.id
@@ -477,7 +559,12 @@ export function NotesPage() {
           );
           return true;
         } catch (err) {
-          if (activeNoteIdRef.current !== id) return false;
+          if (lastKeepaliveFlushRef.current?.id === id) {
+            lastKeepaliveFlushRef.current = null;
+          }
+          if (!isMountedRef.current || activeNoteIdRef.current !== id) {
+            return false;
+          }
           saveStatusRef.current = 'dirty';
           setSaveStatus('dirty');
           if (err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT_MODIFIED')) {
@@ -490,10 +577,14 @@ export function NotesPage() {
         }
       })();
 
+      inFlightSavesRef.current.set(id, task);
       inFlightSaveRef.current = task;
       try {
         return await task;
       } finally {
+        if (inFlightSavesRef.current.get(id) === task) {
+          inFlightSavesRef.current.delete(id);
+        }
         if (inFlightSaveRef.current === task) {
           inFlightSaveRef.current = null;
         }
@@ -503,15 +594,17 @@ export function NotesPage() {
   );
 
   const flushActiveNote = useCallback(async (): Promise<boolean> => {
-    if (!activeNoteRef.current) return true;
+    const currentNote = activeNoteRef.current;
+    if (!currentNote) return true;
     clearAutosaveTimer();
 
-    if (inFlightSaveRef.current) {
-      const inFlightOk = await inFlightSaveRef.current;
+    const currentInFlight = inFlightSavesRef.current.get(currentNote.id) ?? inFlightSaveRef.current;
+    if (currentInFlight) {
+      const inFlightOk = await currentInFlight;
       if (!inFlightOk) return false;
     }
 
-    if (!activeNoteRef.current) return true;
+    if (!activeNoteRef.current || activeNoteRef.current.id !== currentNote.id) return true;
     if (!hasUnsavedChanges()) return true;
 
     return persistNote(
@@ -523,6 +616,46 @@ export function NotesPage() {
       false
     );
   }, [clearAutosaveTimer, hasUnsavedChanges, persistNote]);
+
+  const flushDirtyWithKeepalive = useCallback(() => {
+    const note = activeNoteRef.current;
+    if (!note || conflictOpenRef.current || !hasUnsavedChanges()) return;
+
+    const cleanTitle = titleRef.current.trim() || t('notes.untitled');
+    const currentContent = contentRef.current;
+    const currentTags = [...tagsRef.current];
+    const currentPinned = isPinnedRef.current;
+
+    const lastFlushed = lastKeepaliveFlushRef.current;
+    if (
+      lastFlushed &&
+      lastFlushed.id === note.id &&
+      isSameNoteContent(lastFlushed, {
+        title: cleanTitle,
+        content: currentContent,
+        tags: currentTags,
+        isPinned: currentPinned,
+      })
+    ) {
+      return;
+    }
+
+    lastKeepaliveFlushRef.current = {
+      id: note.id,
+      title: cleanTitle,
+      content: currentContent,
+      tags: currentTags,
+      isPinned: currentPinned,
+    };
+
+    clearAutosaveTimer();
+    void persistNote(note.id, titleRef.current, currentContent, currentTags, currentPinned, false, {
+      keepalive: true,
+    });
+  }, [clearAutosaveTimer, hasUnsavedChanges, persistNote, t]);
+
+  const flushDirtyWithKeepaliveRef = useRef(flushDirtyWithKeepalive);
+  flushDirtyWithKeepaliveRef.current = flushDirtyWithKeepalive;
 
   const navigateWithFlush = useCallback(
     async (to: string, options?: { replace?: boolean }) => {
@@ -597,6 +730,15 @@ export function NotesPage() {
     };
   }, [navigationContext, flushActiveNote, hasUnsavedChanges]);
 
+  // Flush dirty edits with keepalive on browser Back/Forward (popstate) before router unmounts or switches notes
+  useEffect(() => {
+    const onPopState = () => {
+      flushDirtyWithKeepaliveRef.current();
+    };
+    window.addEventListener('popstate', onPopState, true);
+    return () => window.removeEventListener('popstate', onPopState, true);
+  }, []);
+
   // Warn before closing tab with unsaved note changes
   useEffect(() => {
     if (saveStatus !== 'dirty') return;
@@ -621,11 +763,15 @@ export function NotesPage() {
   );
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       clearAutosaveTimer();
       if (listRefreshTimer.current !== null) {
         window.clearTimeout(listRefreshTimer.current);
+        listRefreshTimer.current = null;
       }
+      flushDirtyWithKeepaliveRef.current();
     };
   }, [clearAutosaveTimer]);
 
@@ -722,14 +868,22 @@ export function NotesPage() {
     const prevPinned = isPinned;
     const prevSaveStatus = saveStatus;
     const nextPinned = !isPinned;
+    isPinnedRef.current = nextPinned;
     setIsPinned(nextPinned);
     clearAutosaveTimer();
-    const ok = await persistNote(currentId, title, content, tags, nextPinned, false);
-    if (activeNoteIdRef.current !== currentId) return;
+    const ok = await persistNote(
+      currentId,
+      titleRef.current,
+      contentRef.current,
+      tagsRef.current,
+      nextPinned,
+      false
+    );
+    if (!isMountedRef.current || activeNoteIdRef.current !== currentId) return;
     if (!ok) {
       isPinnedRef.current = prevPinned;
       setIsPinned(prevPinned);
-      if (prevSaveStatus !== 'dirty') {
+      if (prevSaveStatus !== 'dirty' && prevSaveStatus !== 'saving' && !hasUnsavedChanges()) {
         saveStatusRef.current = prevSaveStatus;
         setSaveStatus(prevSaveStatus);
       }
@@ -750,15 +904,23 @@ export function NotesPage() {
     const prevTags = tags;
     const prevSaveStatus = saveStatus;
     const nextTags = [...tags, clean];
+    tagsRef.current = nextTags;
     setTags(nextTags);
     setTagInput('');
     clearAutosaveTimer();
-    const ok = await persistNote(currentId, title, content, nextTags, isPinned, false);
-    if (activeNoteIdRef.current !== currentId) return;
+    const ok = await persistNote(
+      currentId,
+      titleRef.current,
+      contentRef.current,
+      nextTags,
+      isPinnedRef.current,
+      false
+    );
+    if (!isMountedRef.current || activeNoteIdRef.current !== currentId) return;
     if (!ok) {
       tagsRef.current = prevTags;
       setTags(prevTags);
-      if (prevSaveStatus !== 'dirty') {
+      if (prevSaveStatus !== 'dirty' && prevSaveStatus !== 'saving' && !hasUnsavedChanges()) {
         saveStatusRef.current = prevSaveStatus;
         setSaveStatus(prevSaveStatus);
       }
@@ -773,14 +935,22 @@ export function NotesPage() {
     const prevTags = tags;
     const prevSaveStatus = saveStatus;
     const nextTags = tags.filter((item) => item !== tagToRemove);
+    tagsRef.current = nextTags;
     setTags(nextTags);
     clearAutosaveTimer();
-    const ok = await persistNote(currentId, title, content, nextTags, isPinned, false);
-    if (activeNoteIdRef.current !== currentId) return;
+    const ok = await persistNote(
+      currentId,
+      titleRef.current,
+      contentRef.current,
+      nextTags,
+      isPinnedRef.current,
+      false
+    );
+    if (!isMountedRef.current || activeNoteIdRef.current !== currentId) return;
     if (!ok) {
       tagsRef.current = prevTags;
       setTags(prevTags);
-      if (prevSaveStatus !== 'dirty') {
+      if (prevSaveStatus !== 'dirty' && prevSaveStatus !== 'saving' && !hasUnsavedChanges()) {
         saveStatusRef.current = prevSaveStatus;
         setSaveStatus(prevSaveStatus);
       }

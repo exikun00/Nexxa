@@ -353,4 +353,147 @@ describe('BinaryPreviewModal & Portal Modal', () => {
     expect(screen.getByRole('button', { name: /download/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /maximize/i })).toBeInTheDocument();
   });
+
+  it('renews preview ticket on <video> error, restores currentTime and resumes playback on loadedmetadata, and caps retries to prevent loops', async () => {
+    let now = 10_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+
+    const postSpy = vi
+      .spyOn(apiClient, 'post')
+      .mockResolvedValueOnce({
+        ticket: 'vid-tok-1',
+        expires_in_seconds: 60,
+        preview_url: '/api/v1/files/vid-long/preview?ticket=vid-tok-1',
+      })
+      .mockResolvedValueOnce({
+        ticket: 'vid-tok-2',
+        expires_in_seconds: 60,
+        preview_url: '/api/v1/files/vid-long/preview?ticket=vid-tok-2',
+      })
+      .mockResolvedValueOnce({
+        ticket: 'vid-tok-3',
+        expires_in_seconds: 60,
+        preview_url: '/api/v1/files/vid-long/preview?ticket=vid-tok-3',
+      });
+
+    render(
+      <BinaryPreviewModal
+        file={makeFile('pelicula.mp4', 'video/mp4', { id: 'vid-long' })}
+        onClose={() => {}}
+      />
+    );
+
+    let video: HTMLVideoElement | null = null;
+    await waitFor(() => {
+      video = document.querySelector('video');
+      expect(video?.getAttribute('src')).toBe('/api/v1/files/vid-long/preview?ticket=vid-tok-1');
+    });
+
+    // Simulate active playback at 75.5s when the 60s preview ticket expires
+    let storedTime = 75.5;
+    const playMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(video!, 'currentTime', {
+      configurable: true,
+      get: () => storedTime,
+      set: (val: number) => {
+        storedTime = val;
+      },
+    });
+    Object.defineProperty(video!, 'paused', { configurable: true, get: () => false });
+    Object.defineProperty(video!, 'ended', { configurable: true, get: () => false });
+    video!.play = playMock;
+
+    fireEvent.error(video!);
+
+    await waitFor(() => {
+      expect(video!.getAttribute('src')).toBe('/api/v1/files/vid-long/preview?ticket=vid-tok-2');
+    });
+    expect(postSpy).toHaveBeenCalledTimes(2);
+
+    // Browser resets currentTime to 0 when src reloads, then loadedmetadata restores 75.5 and calls play()
+    storedTime = 0;
+    fireEvent.loadedMetadata(video!);
+    expect(storedTime).toBe(75.5);
+    expect(playMock).toHaveBeenCalledTimes(1);
+
+    // A second consecutive error (e.g. genuinely corrupt media) without canplay/playing MUST NOT loop
+    now += 5_000;
+    fireEvent.error(video!);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(postSpy).toHaveBeenCalledTimes(2);
+
+    // Once playback succeeds (onCanPlay), consecutive counter resets — but cooldown (2s) still applies
+    fireEvent.canPlay(video!);
+    now = 10_500; // only 500ms after first renewal at 10_000 -> blocked by 2s cooldown
+    fireEvent.error(video!);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(postSpy).toHaveBeenCalledTimes(2);
+
+    // After cooldown (>2s) passes, another ticket expiry renews cleanly
+    now = 13_000;
+    fireEvent.error(video!);
+    await waitFor(() => {
+      expect(video!.getAttribute('src')).toBe('/api/v1/files/vid-long/preview?ticket=vid-tok-3');
+    });
+    expect(postSpy).toHaveBeenCalledTimes(3);
+  });
+
+  it('renews preview ticket on <audio> error preserving trashed scope and restores currentTime without auto-playing if paused', async () => {
+    const postSpy = vi
+      .spyOn(apiClient, 'post')
+      .mockResolvedValueOnce({
+        ticket: 'aud-tok-1',
+        expires_in_seconds: 60,
+        preview_url: '/api/v1/trash/files/aud-long/preview?ticket=aud-tok-1',
+      })
+      .mockResolvedValueOnce({
+        ticket: 'aud-tok-2',
+        expires_in_seconds: 60,
+        preview_url: '/api/v1/trash/files/aud-long/preview?ticket=aud-tok-2',
+      });
+
+    render(
+      <BinaryPreviewModal
+        file={makeFile('podcast.mp3', 'audio/mpeg', { id: 'aud-long' })}
+        customPreviewPath="/trash/files/aud-long/preview"
+        onClose={() => {}}
+      />
+    );
+
+    let audio: HTMLAudioElement | null = null;
+    await waitFor(() => {
+      audio = document.querySelector('audio');
+      expect(audio?.getAttribute('src')).toBe('/api/v1/trash/files/aud-long/preview?ticket=aud-tok-1');
+    });
+
+    let storedTime = 120;
+    const playMock = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(audio!, 'currentTime', {
+      configurable: true,
+      get: () => storedTime,
+      set: (val: number) => {
+        storedTime = val;
+      },
+    });
+    Object.defineProperty(audio!, 'paused', { configurable: true, get: () => true });
+    Object.defineProperty(audio!, 'ended', { configurable: true, get: () => false });
+    audio!.play = playMock;
+
+    fireEvent.error(audio!);
+
+    await waitFor(() => {
+      expect(audio!.getAttribute('src')).toBe('/api/v1/trash/files/aud-long/preview?ticket=aud-tok-2');
+    });
+    expect(postSpy).toHaveBeenNthCalledWith(
+      2,
+      '/trash/files/aud-long/preview-ticket',
+      undefined,
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+
+    storedTime = 0;
+    fireEvent.loadedMetadata(audio!);
+    expect(storedTime).toBe(120);
+    expect(playMock).not.toHaveBeenCalled();
+  });
 });

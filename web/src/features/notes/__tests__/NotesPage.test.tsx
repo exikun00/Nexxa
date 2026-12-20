@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
 import { LARGE_NOTE_THRESHOLD, NOTES_PAGE_SIZE, NotesPage } from '../NotesPage';
@@ -694,5 +694,267 @@ describe('NotesPage', () => {
     await user.click(screen.getByRole('button', { name: /quitar etiqueta trabajo/i }));
     expect(await screen.findByText('Error quitando etiqueta.')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /quitar etiqueta trabajo/i })).toBeInTheDocument();
+  });
+
+  it('serializes in-flight autosave with concurrent Ctrl+S, Pin, and Tag edits using the new version without self-409', async () => {
+    const noteDetail = {
+      id: 'n1',
+      title: 'Nota serializada',
+      content: 'Base',
+      is_pinned: false,
+      tags: ['uno'],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [{ tag: 'uno', count: 1 }] };
+      if (path === '/notes/n1') return noteDetail;
+      return {
+        items: [{ ...noteDetail, excerpt: 'Base' }],
+        total: 1,
+        limit: 50,
+        offset: 0,
+      };
+    });
+
+    let resolveFirstPatch!: (val: unknown) => void;
+    const firstPatchPromise = new Promise((resolve) => {
+      resolveFirstPatch = resolve;
+    });
+
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockImplementation(async (_path, body) => {
+      const payload = { ...(body as Record<string, unknown>) };
+      sentPayloads.push(payload);
+      if (sentPayloads.length === 1) {
+        return firstPatchPromise;
+      }
+      const nextVersion = Number(payload.expected_version ?? 1) + 1;
+      return {
+        ...noteDetail,
+        title: String(payload.title),
+        content: String(payload.content),
+        tags: payload.tags as string[],
+        is_pinned: Boolean(payload.is_pinned),
+        version: nextVersion,
+        updated_at: `2026-12-08T10:0${nextVersion}:00.000Z`,
+      };
+    });
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n1');
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, ' + texto');
+
+    // Wait for debounced autosave (#1) to be in flight with expected_version: 1
+    await waitFor(
+      () => {
+        expect(patchSpy).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 2500 }
+    );
+    expect(sentPayloads[0]).toMatchObject({
+      content: 'Base + texto',
+      expected_version: 1,
+      expected_updated_at: '2026-12-08T10:00:00.000Z',
+    });
+
+    // While autosave #1 is STILL in flight, trigger Pin, Add Tag, and Ctrl+S
+    await user.click(screen.getByRole('button', { name: /^fijar nota$/i }));
+    const tagInput = screen.getByLabelText(/añadir etiqueta/i);
+    await user.type(tagInput, 'dos{Enter}');
+    fireEvent.keyDown(window, { key: 's', ctrlKey: true });
+
+    // None of the follow-up writes should have fired in parallel while #1 is in flight!
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // Resolve autosave #1 returning version: 2
+    await act(async () => {
+      resolveFirstPatch({
+        ...noteDetail,
+        content: 'Base + texto',
+        version: 2,
+        updated_at: '2026-12-08T10:02:00.000Z',
+      });
+      await Promise.resolve();
+    });
+
+    // Chained writes execute sequentially with monotonically increasing expected_version (2 -> 3 -> 4)
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(4);
+    });
+
+    expect(sentPayloads[1]).toMatchObject({
+      is_pinned: true,
+      expected_version: 2,
+      expected_updated_at: '2026-12-08T10:02:00.000Z',
+    });
+    expect(sentPayloads[2]).toMatchObject({
+      is_pinned: true,
+      tags: ['uno', 'dos'],
+      expected_version: 3,
+      expected_updated_at: '2026-12-08T10:03:00.000Z',
+    });
+    expect(sentPayloads[3]).toMatchObject({
+      expected_version: 4,
+      expected_updated_at: '2026-12-08T10:04:00.000Z',
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('aborts queued chained writes and reverts optimistic pin when the in-flight save fails with a real 409', async () => {
+    const noteDetail = {
+      id: 'n1',
+      title: 'Nota conflicto',
+      content: 'Original',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') return noteDetail;
+      return { items: [{ ...noteDetail, excerpt: 'Original' }], total: 1, limit: 50, offset: 0 };
+    });
+
+    let rejectFirstPatch!: (err: unknown) => void;
+    const firstPatchPromise = new Promise((_resolve, reject) => {
+      rejectFirstPatch = reject;
+    });
+
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockImplementationOnce(() => firstPatchPromise);
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n1');
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, ' editado');
+
+    await waitFor(
+      () => {
+        expect(patchSpy).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 2500 }
+    );
+
+    // Click Pin while autosave #1 is still in flight
+    await user.click(screen.getByRole('button', { name: /^fijar nota$/i }));
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    // Autosave #1 fails with a real 409 conflict
+    await act(async () => {
+      rejectFirstPatch(new ApiError(409, 'CONFLICT_MODIFIED', 'Editada en otro dispositivo.'));
+      await Promise.resolve();
+    });
+
+    // Conflict dialog opens, chained Pin PATCH is aborted (still only 1 PATCH), and Pin reverts to unpinned
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /modificada desde otro dispositivo/i })).toBeInTheDocument();
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+
+    await user.click(within(dialog).getByRole('button', { name: /cerrar/i }));
+    expect(screen.getByRole('button', { name: /^fijar nota$/i })).toBeInTheDocument();
+    expect(screen.getByText(/cambios sin guardar/i)).toBeInTheDocument();
+  });
+
+  it('flushes dirty changes with keepalive on popstate and unmount without duplicate PATCH or post-unmount errors', async () => {
+    const noteDetail = {
+      id: 'n1',
+      title: 'Nota popstate',
+      content: 'Inicial',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') return noteDetail;
+      return { items: [{ ...noteDetail, excerpt: 'Inicial' }], total: 1, limit: 50, offset: 0 };
+    });
+
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({
+      ...noteDetail,
+      content: 'Inicial + popstate',
+      version: 2,
+      updated_at: '2026-12-08T10:05:00.000Z',
+    });
+
+    const user = userEvent.setup();
+    const { unmount } = renderNotes('/notes/n1');
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, ' + popstate');
+
+    // Fire browser Back/Forward popstate BEFORE debounce expires, then immediately unmount
+    act(() => {
+      window.dispatchEvent(new PopStateEvent('popstate'));
+    });
+    unmount();
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(patchSpy).toHaveBeenCalledWith(
+      '/notes/n1',
+      expect.objectContaining({
+        content: 'Inicial + popstate',
+        expected_version: 1,
+      }),
+      { keepalive: true }
+    );
+  });
+
+  it('flushes dirty changes with keepalive on direct unmount without popstate', async () => {
+    const noteDetail = {
+      id: 'n1',
+      title: 'Nota unmount',
+      content: 'Inicio',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n1') return noteDetail;
+      return { items: [{ ...noteDetail, excerpt: 'Inicio' }], total: 1, limit: 50, offset: 0 };
+    });
+
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({
+      ...noteDetail,
+      content: 'Inicio + unmount',
+      version: 2,
+      updated_at: '2026-12-08T10:05:00.000Z',
+    });
+
+    const user = userEvent.setup();
+    const { unmount } = renderNotes('/notes/n1');
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, ' + unmount');
+    unmount();
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(patchSpy).toHaveBeenCalledWith(
+      '/notes/n1',
+      expect.objectContaining({
+        content: 'Inicio + unmount',
+        expected_version: 1,
+      }),
+      { keepalive: true }
+    );
   });
 });

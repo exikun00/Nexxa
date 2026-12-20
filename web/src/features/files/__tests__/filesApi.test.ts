@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, ApiError } from '../../../api/apiClient';
-import { downloadAuthenticatedFile, requestPreviewTicket } from '../filesApi';
+import { downloadAuthenticatedFile, requestPreviewTicket, uploadFileWithProgress } from '../filesApi';
 
 describe('downloadAuthenticatedFile', () => {
   beforeEach(() => {
@@ -167,5 +167,166 @@ describe('requestPreviewTicket', () => {
       status: 500,
       code: 'INVALID_PREVIEW_TICKET',
     });
+  });
+});
+
+describe('uploadFileWithProgress', () => {
+  const OriginalXHR = globalThis.XMLHttpRequest;
+
+  afterEach(() => {
+    globalThis.XMLHttpRequest = OriginalXHR;
+    apiClient.setAccessToken(null);
+    vi.restoreAllMocks();
+  });
+
+  it('retries directly with a token rotated by another tab before calling refreshSession()', async () => {
+    apiClient.setAccessToken('old-tab-token');
+    const refreshSpy = vi.spyOn(apiClient, 'refreshSession');
+
+    const seenAuthHeaders: Array<string | undefined> = [];
+    const uploadedItem = {
+      id: 'file-up-1',
+      folder_id: null,
+      name: 'video.mp4',
+      mime_type: 'video/mp4',
+      size_bytes: 128,
+      sha256: 'abc',
+      is_plain_text: false,
+      is_previewable: true,
+      created_at: '2026-12-20T00:00:00Z',
+      updated_at: '2026-12-20T00:00:00Z',
+    };
+
+    class MockXHR {
+      status = 0;
+      responseText = '';
+      withCredentials = false;
+      headers: Record<string, string> = {};
+      upload = { onprogress: null as ((ev: ProgressEvent) => void) | null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open() {}
+      setRequestHeader(k: string, v: string) {
+        this.headers[k] = v;
+      }
+      abort() {}
+      send() {
+        seenAuthHeaders.push(this.headers['Authorization']);
+        if (seenAuthHeaders.length === 1) {
+          // Another tab rotates the token while this long upload is in flight
+          apiClient.setAccessToken('rotated-by-other-tab');
+          this.status = 401;
+          this.responseText = JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'expired' } });
+          this.onload?.();
+          return;
+        }
+        this.status = 201;
+        this.responseText = JSON.stringify(uploadedItem);
+        this.onload?.();
+      }
+    }
+
+    globalThis.XMLHttpRequest = MockXHR as unknown as typeof XMLHttpRequest;
+    const progressValues: number[] = [];
+
+    const handle = uploadFileWithProgress(
+      new File(['hello'], 'video.mp4', { type: 'video/mp4' }),
+      null,
+      (p) => progressValues.push(p)
+    );
+
+    const result = await handle.promise;
+    expect(result.id).toBe('file-up-1');
+    expect(seenAuthHeaders).toEqual(['Bearer old-tab-token', 'Bearer rotated-by-other-tab']);
+    expect(refreshSpy).not.toHaveBeenCalled();
+    expect(progressValues).toEqual([0, 100]);
+  });
+
+  it('falls back to refreshSession() if the rotated-token retry also returns 401', async () => {
+    apiClient.setAccessToken('token-v1');
+    const refreshSpy = vi.spyOn(apiClient, 'refreshSession').mockImplementation(async () => {
+      apiClient.setAccessToken('token-v3-refreshed');
+      return {
+        access_token: 'token-v3-refreshed',
+        expires_in_seconds: 900,
+        user: {
+          id: 'u1',
+          username: 'angel',
+          must_change_password: false,
+          theme_color: 'periwinkle',
+          theme_mode: 'light',
+          created_at: '2026-12-08T00:00:00Z',
+          updated_at: '2026-12-08T00:00:00Z',
+        },
+      };
+    });
+
+    const seenAuthHeaders: Array<string | undefined> = [];
+    const uploadedItem = {
+      id: 'file-up-2',
+      folder_id: null,
+      name: 'doc.pdf',
+      mime_type: 'application/pdf',
+      size_bytes: 64,
+      sha256: 'def',
+      is_plain_text: false,
+      is_previewable: true,
+      created_at: '2026-12-20T00:00:00Z',
+      updated_at: '2026-12-20T00:00:00Z',
+    };
+
+    class MockXHR {
+      status = 0;
+      responseText = '';
+      withCredentials = false;
+      headers: Record<string, string> = {};
+      upload = { onprogress: null as ((ev: ProgressEvent) => void) | null };
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      onabort: (() => void) | null = null;
+
+      open() {}
+      setRequestHeader(k: string, v: string) {
+        this.headers[k] = v;
+      }
+      abort() {}
+      send() {
+        seenAuthHeaders.push(this.headers['Authorization']);
+        if (seenAuthHeaders.length === 1) {
+          apiClient.setAccessToken('token-v2-stale');
+          this.status = 401;
+          this.responseText = JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'expired' } });
+          this.onload?.();
+          return;
+        }
+        if (seenAuthHeaders.length === 2) {
+          this.status = 401;
+          this.responseText = JSON.stringify({ error: { code: 'UNAUTHORIZED', message: 'also expired' } });
+          this.onload?.();
+          return;
+        }
+        this.status = 201;
+        this.responseText = JSON.stringify(uploadedItem);
+        this.onload?.();
+      }
+    }
+
+    globalThis.XMLHttpRequest = MockXHR as unknown as typeof XMLHttpRequest;
+
+    const result = await uploadFileWithProgress(
+      new File(['pdf'], 'doc.pdf', { type: 'application/pdf' }),
+      null,
+      () => {}
+    ).promise;
+
+    expect(result.id).toBe('file-up-2');
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(seenAuthHeaders).toEqual([
+      'Bearer token-v1',
+      'Bearer token-v2-stale',
+      'Bearer token-v3-refreshed',
+    ]);
   });
 });
