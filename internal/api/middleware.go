@@ -89,7 +89,7 @@ func RequestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
 				"status", status,
 				"bytes", ww.BytesWritten(),
 				"duration_ms", time.Since(start).Milliseconds(),
-				"remote_addr", r.RemoteAddr,
+				"remote_addr", clientIP(r),
 			)
 		})
 	}

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"math"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -63,6 +64,7 @@ type Config struct {
 	TrashRetentionDays int
 	CookieSecure       string
 	TrustProxy         bool
+	TrustedProxies     []string
 	LogLevel           string
 	CORSOrigins        []string
 	ShowVersion        bool
@@ -175,6 +177,7 @@ func LoadWithOutput(args []string, getenv func(string) string, out io.Writer) (C
 	}
 
 	corsRaw := strings.TrimSpace(getenv("NEXXA_CORS_ORIGINS"))
+	trustedProxiesRaw := strings.TrimSpace(getenv("NEXXA_TRUSTED_PROXIES"))
 
 	fs := flag.NewFlagSet("nexxa", flag.ContinueOnError)
 	fs.SetOutput(out)
@@ -196,6 +199,7 @@ func LoadWithOutput(args []string, getenv func(string) string, out io.Writer) (C
 	fs.IntVar(&cfg.TrashRetentionDays, "trash-retention-days", cfg.TrashRetentionDays, "Default days before automatic trash purge (>= 1)")
 	fs.StringVar(&cfg.CookieSecure, "cookie-secure", cfg.CookieSecure, "Cookie Secure flag: auto, true, or false")
 	fs.BoolVar(&cfg.TrustProxy, "trust-proxy", cfg.TrustProxy, "Trust X-Forwarded-* headers from reverse proxy")
+	fs.StringVar(&trustedProxiesRaw, "trusted-proxies", trustedProxiesRaw, "Comma-separated trusted reverse proxy IPs or CIDRs (requires --trust-proxy)")
 	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log level: debug, info, warn, error")
 	fs.StringVar(&corsRaw, "cors-origins", corsRaw, "Comma-separated allowed CORS origins")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version, author, license, and repository information and exit")
@@ -217,6 +221,7 @@ func LoadWithOutput(args []string, getenv func(string) string, out io.Writer) (C
 	cfg.CookieSecure = strings.ToLower(strings.TrimSpace(cfg.CookieSecure))
 	cfg.LogLevel = strings.ToLower(strings.TrimSpace(cfg.LogLevel))
 	cfg.CORSOrigins = parseCSV(corsRaw)
+	cfg.TrustedProxies = parseCSV(trustedProxiesRaw)
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -269,6 +274,14 @@ func (c Config) Validate() error {
 	case "debug", "info", "warn", "error":
 	default:
 		return fmt.Errorf("log-level must be one of debug, info, warn, error; got %q", c.LogLevel)
+	}
+	if len(c.TrustedProxies) > 0 && !c.TrustProxy {
+		return errors.New("trusted-proxies requires trust-proxy=true")
+	}
+	for _, entry := range c.TrustedProxies {
+		if _, err := parseTrustedProxyEntry(entry); err != nil {
+			return fmt.Errorf("trusted-proxies contains invalid IP or CIDR %q: %w", entry, err)
+		}
 	}
 	return nil
 }
@@ -353,6 +366,32 @@ func (c Config) EnsureDataDirs() error {
 		return fmt.Errorf("create thumbnails dir %q: %w", c.ThumbnailsDir(), err)
 	}
 	return nil
+}
+
+func parseTrustedProxyEntry(raw string) (netip.Prefix, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return netip.Prefix{}, errors.New("entry must not be empty")
+	}
+	if strings.Contains(s, "/") {
+		p, err := netip.ParsePrefix(s)
+		if err != nil {
+			return netip.Prefix{}, err
+		}
+		if p.Addr().Is4In6() && p.Bits() >= 96 {
+			return netip.PrefixFrom(p.Addr().Unmap(), p.Bits()-96).Masked(), nil
+		}
+		return p.Masked(), nil
+	}
+	addr, err := netip.ParseAddr(s)
+	if err != nil {
+		return netip.Prefix{}, err
+	}
+	if addr.Zone() != "" {
+		return netip.Prefix{}, errors.New("zone identifiers are not allowed")
+	}
+	addr = addr.Unmap()
+	return netip.PrefixFrom(addr, addr.BitLen()), nil
 }
 
 func parseCSV(raw string) []string {

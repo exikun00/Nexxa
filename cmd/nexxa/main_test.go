@@ -25,3 +25,26 @@ func TestRunVersionFlag(t *testing.T) {
 		}
 	}
 }
+
+func TestRunRejectsInvalidTrustedProxies(t *testing.T) {
+	var stdout bytes.Buffer
+	if err := run(context.Background(), []string{"--trusted-proxies", "127.0.0.1/32"}, func(string) string { return "" }, &stdout); err == nil {
+		t.Fatal("expected error when --trusted-proxies is set without --trust-proxy")
+	}
+	if err := run(context.Background(), []string{"--trust-proxy", "--trusted-proxies", "not-a-cidr"}, func(string) string { return "" }, &stdout); err == nil {
+		t.Fatal("expected error for invalid --trusted-proxies entry")
+	}
+}
+
+func TestRunWarnsWhenTrustProxyWithoutExplicitTrustedProxies(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	var stdout bytes.Buffer
+	_ = run(ctx, []string{"--trust-proxy", "--data-dir", t.TempDir()}, func(string) string { return "" }, &stdout)
+
+	out := stdout.String()
+	if !strings.Contains(out, "level=WARN") || !strings.Contains(out, "trusted-proxies") {
+		t.Errorf("expected startup WARN recommending --trusted-proxies, got:\n%s", out)
+	}
+}

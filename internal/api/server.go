@@ -26,6 +26,7 @@ type HealthChecker interface {
 type ServerConfig struct {
 	Version            string
 	TrustProxy         bool
+	TrustedProxies     []string
 	CookieSecure       string
 	CORSOrigins        []string
 	Logger             *slog.Logger
@@ -79,11 +80,15 @@ func NewRouter(cfg ServerConfig) chi.Router {
 		spa = SPAHandler(cfg.StaticFS)
 	}
 
+	ipResolver, err := NewClientIPResolver(cfg.TrustProxy, cfg.TrustedProxies)
+	if err != nil {
+		cfg.Logger.Error("invalid trusted proxy configuration; disabling proxy header trust", "error", err)
+		ipResolver = &ClientIPResolver{}
+	}
+
 	r := chi.NewRouter()
 	r.Use(middleware.RequestID)
-	if cfg.TrustProxy {
-		r.Use(middleware.RealIP)
-	}
+	r.Use(ClientIPMiddleware(ipResolver))
 	r.Use(RequestLogger(cfg.Logger))
 	r.Use(middleware.Recoverer)
 	r.Use(SecurityHeaders)
@@ -131,7 +136,7 @@ func NewRouter(cfg ServerConfig) chi.Router {
 			r.Get("/public/shares/{token}", sh.handleInspectPublicShare)
 			r.Get("/public/shares/{token}/events", sh.handlePublicShareEvents)
 			r.With(RateLimitMiddleware(unlockLimiter, func(r *http.Request) string {
-				return "share_unlock:" + clientIP(r) + ":" + chi.URLParam(r, "token")
+				return "share_unlock:" + rateLimitIPKey(clientIP(r)) + ":" + chi.URLParam(r, "token")
 			})).Post("/public/shares/{token}/unlock", sh.handleUnlockPublicShare)
 			r.Get("/public/shares/{token}/download", sh.handleDownloadPublicShare)
 		}
@@ -150,7 +155,7 @@ func NewRouter(cfg ServerConfig) chi.Router {
 
 			// Public auth endpoints
 			r.With(RateLimitMiddleware(loginLimiter, func(r *http.Request) string {
-				return "login:" + clientIP(r)
+				return "login:" + rateLimitIPKey(clientIP(r))
 			})).Post("/auth/login", ah.handleLogin)
 			r.Post("/auth/refresh", ah.handleRefresh)
 
@@ -168,9 +173,9 @@ func NewRouter(cfg ServerConfig) chi.Router {
 				r.Get("/events", ah.handleEvents)
 				r.With(RateLimitMiddleware(credentialsLimiter, func(r *http.Request) string {
 					if ac, ok := AuthFromContext(r.Context()); ok {
-						return "credentials:" + ac.UserID + ":" + clientIP(r)
+						return "credentials:" + ac.UserID + ":" + rateLimitIPKey(clientIP(r))
 					}
-					return "credentials:" + clientIP(r)
+					return "credentials:" + rateLimitIPKey(clientIP(r))
 				})).Put("/account/credentials", ah.handleUpdateCredentials)
 			})
 

@@ -209,7 +209,7 @@ func (h *shareHandler) handlePublicShareEvents(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	ch, unsubscribe, err := h.hub.SubscribePublicShare(link.Token, link.OwnerID, clientIP(r))
+	ch, unsubscribe, err := h.hub.SubscribePublicShare(link.Token, link.OwnerID, rateLimitIPKey(clientIP(r)))
 	if err != nil {
 		WriteError(w, err)
 		return
@@ -347,7 +347,7 @@ func (h *shareHandler) shouldSetSecureCookie(r *http.Request) bool {
 		if r.TLS != nil {
 			return true
 		}
-		if h.trustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		if h.trustProxy && isFromTrustedProxy(r) && isForwardedHTTPS(r) {
 			return true
 		}
 		return false

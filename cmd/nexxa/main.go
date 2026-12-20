@@ -64,6 +64,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	if cfg.MaxNoteMB > 10 {
 		logger.Warn("max-note-mb exceeds recommended upper bound of 10 MiB", "max_note_mb", cfg.MaxNoteMB)
 	}
+	if cfg.TrustProxy && len(cfg.TrustedProxies) == 0 {
+		logger.Warn("trust-proxy is enabled without explicit trusted-proxies; defaulting to loopback and private ranges — configure --trusted-proxies explicitly in production",
+			"default_trusted_proxies", api.DefaultTrustedProxyCIDRs,
+		)
+	}
 
 	if err := cfg.EnsureDataDirs(); err != nil {
 		return err
@@ -193,6 +198,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	router := api.NewRouter(api.ServerConfig{
 		Version:            version,
 		TrustProxy:         cfg.TrustProxy,
+		TrustedProxies:     cfg.TrustedProxies,
 		CookieSecure:       cfg.CookieSecure,
 		CORSOrigins:        cfg.CORSOrigins,
 		Logger:             logger,

@@ -62,6 +62,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.TrustProxy != DefaultTrustProxy {
 		t.Errorf("TrustProxy = %v, want %v", cfg.TrustProxy, DefaultTrustProxy)
 	}
+	if len(cfg.TrustedProxies) != 0 {
+		t.Errorf("TrustedProxies = %v, want empty", cfg.TrustedProxies)
+	}
 	if cfg.LogLevel != DefaultLogLevel {
 		t.Errorf("LogLevel = %q, want %q", cfg.LogLevel, DefaultLogLevel)
 	}
@@ -84,6 +87,7 @@ func TestLoadCLIFlagsOverrideEnv(t *testing.T) {
 		"NEXXA_TRASH_RETENTION_DAYS": "15",
 		"NEXXA_COOKIE_SECURE":        "true",
 		"NEXXA_TRUST_PROXY":          "true",
+		"NEXXA_TRUSTED_PROXIES":      "127.0.0.1/32, ::1/128",
 		"NEXXA_LOG_LEVEL":            "warn",
 		"NEXXA_CORS_ORIGINS":         "http://localhost:5173, https://nexxa.local",
 	}
@@ -99,6 +103,7 @@ func TestLoadCLIFlagsOverrideEnv(t *testing.T) {
 		"--trash-retention-days", "45",
 		"--log-level", "debug",
 		"--cookie-secure", "false",
+		"--trusted-proxies", "10.0.0.0/8, 192.168.1.10, fc00::/7",
 	}
 
 	cfg, err := Load(args, getenv)
@@ -138,6 +143,10 @@ func TestLoadCLIFlagsOverrideEnv(t *testing.T) {
 	}
 	if !cfg.TrustProxy {
 		t.Errorf("TrustProxy = false, want true")
+	}
+	wantProxies := []string{"10.0.0.0/8", "192.168.1.10", "fc00::/7"}
+	if !slices.Equal(cfg.TrustedProxies, wantProxies) {
+		t.Errorf("TrustedProxies = %v, want %v", cfg.TrustedProxies, wantProxies)
 	}
 	if cfg.MaxUploadMB != 256 || cfg.MaxTextEditMB != 10 {
 		t.Errorf("unexpected env numeric values: upload=%d text=%d", cfg.MaxUploadMB, cfg.MaxTextEditMB)
@@ -186,7 +195,7 @@ func TestLoadHelpOutputsCleanUsage(t *testing.T) {
 		t.Fatalf("LoadWithOutput(--help) err = %v, want flag.ErrHelp", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"Usage: nexxa", "exikun00", "-version", "-max-storage-gb", "-max-thumbnail-mb", "-max-note-mb", "-default-locale", "-trash-retention-days"} {
+	for _, want := range []string{"Usage: nexxa", "exikun00", "-version", "-max-storage-gb", "-max-thumbnail-mb", "-max-note-mb", "-default-locale", "-trash-retention-days", "-trusted-proxies"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("help output missing %q:\n%s", want, out)
 		}
@@ -234,6 +243,14 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "empty data dir", args: []string{"--data-dir", "   "}},
 		{name: "short jwt secret", args: []string{"--jwt-secret", "too-short"}},
 		{name: "invalid trust proxy env", env: map[string]string{"NEXXA_TRUST_PROXY": "notabool"}},
+		{name: "trusted proxies without trust proxy flag", args: []string{"--trusted-proxies", "127.0.0.1/32"}},
+		{name: "trusted proxies without trust proxy env", env: map[string]string{"NEXXA_TRUSTED_PROXIES": "10.0.0.0/8"}},
+		{name: "trusted proxies invalid entry flag", args: []string{"--trust-proxy", "--trusted-proxies", "127.0.0.1/32,not-an-ip"}},
+		{name: "trusted proxies invalid entry env", env: map[string]string{"NEXXA_TRUST_PROXY": "true", "NEXXA_TRUSTED_PROXIES": "bad-cidr/24"}},
+		{name: "trusted proxies invalid ipv4 mask", args: []string{"--trust-proxy", "--trusted-proxies", "10.0.0.1/33"}},
+		{name: "trusted proxies invalid ipv6 mask", args: []string{"--trust-proxy", "--trusted-proxies", "2001:db8::/129"}},
+		{name: "trusted proxies host with port", args: []string{"--trust-proxy", "--trusted-proxies", "10.0.0.1:8080"}},
+		{name: "trusted proxies ipv6 zone", args: []string{"--trust-proxy", "--trusted-proxies", "fe80::1%eth0"}},
 	}
 
 	for _, tc := range tests {
@@ -287,5 +304,21 @@ func TestIsSupportedLocaleStrictCatalog(t *testing.T) {
 		if IsSupportedLocale(invalid) {
 			t.Errorf("IsSupportedLocale(%q) = true, want false", invalid)
 		}
+	}
+}
+
+func TestConfigValidateTrustedProxiesDirect(t *testing.T) {
+	cfg, err := Load([]string{"--trust-proxy"}, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load() unexpected error: %v", err)
+	}
+	cfg.TrustedProxies = []string{"127.0.0.1/32", "   "}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected Validate() error for empty TrustedProxies entry")
+	}
+
+	cfg.TrustedProxies = []string{"::ffff:10.0.0.0/104", "::ffff:192.168.1.5", "2001:db8::/32"}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected valid IPv4-mapped/IPv6 trusted proxies, got error: %v", err)
 	}
 }

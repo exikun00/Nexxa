@@ -401,7 +401,7 @@ func (h *authHandler) shouldSetSecureCookie(r *http.Request) bool {
 		if r.TLS != nil {
 			return true
 		}
-		if h.trustProxy && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		if h.trustProxy && isFromTrustedProxy(r) && isForwardedHTTPS(r) {
 			return true
 		}
 		return false
