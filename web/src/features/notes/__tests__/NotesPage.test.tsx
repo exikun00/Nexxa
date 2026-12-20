@@ -2,7 +2,7 @@ import { describe, expect, it, vi, afterEach } from 'vitest';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { LARGE_NOTE_THRESHOLD, NotesPage } from '../NotesPage';
+import { LARGE_NOTE_THRESHOLD, NOTES_PAGE_SIZE, NotesPage } from '../NotesPage';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { I18nProvider, LOCALE_STORAGE_KEY } from '../../../i18n';
 import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
@@ -442,4 +442,96 @@ describe('NotesPage', () => {
     expect(screen.getByRole('button', { name: /expand editor/i })).toBeInTheDocument();
     expect(screen.getByLabelText(/note markdown content/i)).toBeInTheDocument();
   });
+
+  it('paginates notes beyond 100 items with Load more, deduplicates by id, preserves loaded window on SSE refresh, and resets offset on filter change', async () => {
+    const allNotes = Array.from({ length: 120 }, (_, i) => ({
+      id: `note-${i + 1}`,
+      title: `Nota #${i + 1}`,
+      excerpt: `Contenido ${i + 1}`,
+      is_pinned: false,
+      tags: i % 2 === 0 ? ['trabajo'] : ['personal'],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    }));
+
+    const rt = createMockRealtime();
+    const getSpy = vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') {
+        return {
+          items: [
+            { tag: 'trabajo', count: 60 },
+            { tag: 'personal', count: 60 },
+          ],
+        };
+      }
+      if (path.startsWith('/notes?')) {
+        const qs = new URLSearchParams(path.split('?')[1] ?? '');
+        const tag = qs.get('tag');
+        const limit = Number.parseInt(qs.get('limit') ?? String(NOTES_PAGE_SIZE), 10);
+        const offset = Number.parseInt(qs.get('offset') ?? '0', 10);
+        const pool = tag ? allNotes.filter((n) => n.tags.includes(tag)) : allNotes;
+        let slice = pool.slice(offset, offset + limit);
+        // Simulate an overlapping item on page 2 to verify deduplication by id
+        if (!tag && offset === 50 && slice.length > 0) {
+          slice = [pool[49], ...slice];
+        }
+        return {
+          items: slice,
+          total: pool.length,
+          limit,
+          offset,
+        };
+      }
+      return { items: [], total: 0, limit: NOTES_PAGE_SIZE, offset: 0 };
+    });
+
+    const user = userEvent.setup();
+    renderNotes('/notes', rt.value);
+
+    // Page 1: 50 of 120
+    expect(await screen.findByText('Nota #1')).toBeInTheDocument();
+    expect(screen.getByText('Nota #50')).toBeInTheDocument();
+    expect(screen.queryByText('Nota #51')).not.toBeInTheDocument();
+    const footer = screen.getByTestId('notes-pagination-footer');
+    expect(footer).toHaveTextContent(/mostrando 50 de 120 notas/i);
+
+    const loadMoreBtn = within(footer).getByRole('button', { name: /cargar más/i });
+    expect(loadMoreBtn).toBeInTheDocument();
+
+    // Load page 2 -> 100 of 120 (deduplicates overlapping Nota #50)
+    await user.click(loadMoreBtn);
+    expect(await screen.findByText('Nota #100')).toBeInTheDocument();
+    expect(screen.getAllByText('Nota #50')).toHaveLength(1);
+    expect(screen.getByTestId('notes-pagination-footer')).toHaveTextContent(/mostrando 100 de 120 notas/i);
+
+    // Load page 3 -> all 120 notes including #101..#120, Load more button disappears
+    await user.click(within(screen.getByTestId('notes-pagination-footer')).getByRole('button', { name: /cargar más/i }));
+    expect(await screen.findByText('Nota #101')).toBeInTheDocument();
+    expect(screen.getByText('Nota #120')).toBeInTheDocument();
+    expect(screen.getByTestId('notes-pagination-footer')).toHaveTextContent(/mostrando 120 de 120 notas/i);
+    expect(within(screen.getByTestId('notes-pagination-footer')).queryByRole('button', { name: /cargar más/i })).not.toBeInTheDocument();
+
+    // Silent SSE refresh preserves all 120 loaded notes (limit=120, offset=0)
+    act(() => {
+      rt.emit('note.updated', { note_id: 'note-1', version: 2 });
+    });
+
+    await waitFor(() => {
+      const urls = getSpy.mock.calls.map((c) => c[0]);
+      expect(urls.some((u) => u === '/notes?limit=120&offset=0')).toBe(true);
+    });
+    expect(screen.getByText('Nota #120')).toBeInTheDocument();
+
+    // Switching tag filter resets pagination back to offset=0, limit=50
+    await user.click(screen.getByText('#trabajo (60)'));
+
+    await waitFor(() => {
+      const urls = getSpy.mock.calls.map((c) => c[0]);
+      expect(urls.some((u) => u === '/notes?tag=trabajo&limit=50&offset=0')).toBe(true);
+    });
+    const filteredFooter = await screen.findByTestId('notes-pagination-footer');
+    expect(filteredFooter).toHaveTextContent(/mostrando 50 de 60 notas/i);
+    expect(within(filteredFooter).getByRole('button', { name: /cargar más/i })).toBeInTheDocument();
+  }, 15_000);
 });

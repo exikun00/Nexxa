@@ -8,7 +8,7 @@ import { FileClipboardProvider } from '../../../hooks/useFileClipboard';
 import { FileHistoryProvider } from '../../../hooks/useFileHistory';
 import { I18nProvider } from '../../../i18n';
 import { UploadProvider } from '../../../hooks/useUploads';
-import { apiClient } from '../../../api/apiClient';
+import { apiClient, ApiError } from '../../../api/apiClient';
 import * as filesApi from '../filesApi';
 import { dispatchFilesRealtimeEvent } from '../filesApi';
 
@@ -1119,5 +1119,50 @@ describe('FilesPage (Square Cards, Floating Info Panel, Mobile Toolbar, Selectio
     expect(within(dialog).getByText(/my space \(root\)/i)).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /new folder/i })).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /copy here/i })).toBeInTheDocument();
+  });
+
+  it('shows storage stats error banner with Retry when /storage/stats fails, recovers on retry, and ignores AbortError', async () => {
+    let statsCalls = 0;
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path.startsWith('/storage/stats')) {
+        statsCalls += 1;
+        if (statsCalls === 1) {
+          throw new ApiError(500, 'STORAGE_STATS_ERROR', 'Error consultando cuota de archivos.');
+        }
+        return {
+          files: { max_bytes: 1000, used_bytes: 100, remaining_bytes: 900, usage_percent: 10, over_quota: false, uploads_disabled: false },
+          categories: { images_bytes: 0, videos_bytes: 0, text_bytes: 100, other_bytes: 0 },
+          thumbnails: { max_bytes: 100, used_bytes: 0, remaining_bytes: 100, threshold_percent: 90, threshold_reached: false, disabled: false },
+        };
+      }
+      return mockContents;
+    });
+
+    const user = userEvent.setup();
+    const { unmount } = renderFilesPage();
+
+    const errBanner = await screen.findByTestId('files-storage-stats-error');
+    expect(errBanner).toHaveTextContent('Error consultando cuota de archivos.');
+
+    await user.click(within(errBanner).getByRole('button', { name: /reintentar/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('files-storage-stats-error')).not.toBeInTheDocument();
+    });
+    expect(statsCalls).toBe(2);
+
+    unmount();
+
+    // AbortError must be ignored silently without displaying an error banner
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path.startsWith('/storage/stats')) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      return mockContents;
+    });
+
+    renderFilesPage();
+    expect(await screen.findByText('notas.txt')).toBeInTheDocument();
+    expect(screen.queryByTestId('files-storage-stats-error')).not.toBeInTheDocument();
   });
 });

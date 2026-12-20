@@ -296,6 +296,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
     files: [],
   });
   const [storageStats, setStorageStats] = useState<FilesStorageStats | null>(null);
+  const [storageStatsError, setStorageStatsError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [viewMode, setViewModeState] = useState<'list' | 'grid'>('grid');
   const [filter, setFilter] = useState('');
@@ -317,6 +318,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
   const silentRefreshTimerRef = useRef<number | null>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
   const loadRequestIdRef = useRef(0);
+  const storageAbortRef = useRef<AbortController | null>(null);
 
   // Context menu state
   const [contextMenu, setContextMenu] = useState<{
@@ -385,21 +387,36 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
     };
   }, []);
 
-  const loadStorageStats = useCallback(async (signal?: AbortSignal) => {
+  const loadStorageStats = useCallback(async () => {
+    storageAbortRef.current?.abort();
+    const controller = new AbortController();
+    storageAbortRef.current = controller;
+    setStorageStatsError(null);
     try {
-      const res = await apiClient.get<FilesStorageStats>('/storage/stats', { signal });
+      const res = await apiClient.get<FilesStorageStats>('/storage/stats', { signal: controller.signal });
+      if (controller.signal.aborted) return;
       if (res && typeof res === 'object' && 'files' in res && res.files && typeof res.files.over_quota === 'boolean') {
         setStorageStats(res);
       }
-    } catch {
-      // Optional banner: ignore unavailable or aborted stats fetches cleanly
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === 'AbortError') ||
+        (err instanceof Error && err.name === 'AbortError')
+      ) {
+        return;
+      }
+      setStorageStatsError(
+        err instanceof ApiError ? err.message : translate(localeRef.current, 'files.storageStatsLoadError')
+      );
     }
   }, []);
 
   useEffect(() => {
-    const controller = new AbortController();
-    void loadStorageStats(controller.signal);
-    return () => controller.abort();
+    void loadStorageStats();
+    return () => {
+      storageAbortRef.current?.abort();
+    };
   }, [loadStorageStats]);
 
   const loadContents = useCallback(
@@ -1611,6 +1628,27 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
         onChange={handleFolderInputChange}
         aria-label={t('files.selectFolderAria')}
       />
+
+      {storageStatsError && (
+        <div
+          role="alert"
+          data-testid="files-storage-stats-error"
+          className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-medium"
+          style={{
+            backgroundColor: 'var(--status-danger-bg)',
+            color: 'var(--status-danger-fg)',
+            borderRadius: 'var(--radius-card)',
+          }}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+            <span>{storageStatsError}</span>
+          </div>
+          <Button size="sm" variant="secondary" onClick={() => void loadStorageStats()}>
+            {t('common.retry')}
+          </Button>
+        </div>
+      )}
 
       <FilesToolbar
         currentFolderId={currentFolderId}

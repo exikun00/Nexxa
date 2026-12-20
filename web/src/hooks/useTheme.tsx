@@ -1,5 +1,7 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
-import { apiClient } from '../api/apiClient';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { apiClient, ApiError } from '../api/apiClient';
+import { useOptionalToast } from '../components/ui/Toast';
+import { getCachedLocale, translate } from '../i18n';
 import { THEME_OPTIONS, type ThemeColor, type ThemeMode } from '../types/api';
 
 const THEME_CACHE_KEY = 'nexxa_theme_cache';
@@ -59,14 +61,29 @@ function applyToDOM(color: ThemeColor, mode: ThemeMode): void {
 
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const initial = readCachedTheme();
+  const optionalToast = useOptionalToast();
   const [themeColor, setThemeColorState] = useState<ThemeColor>(initial.color);
   const [themeMode, setThemeModeState] = useState<ThemeMode>(initial.mode);
+  const themeColorRef = useRef<ThemeColor>(initial.color);
+  const themeModeRef = useRef<ThemeMode>(initial.mode);
+  const persistedColorRef = useRef<ThemeColor>(initial.color);
+  const persistedModeRef = useRef<ThemeMode>(initial.mode);
+  const colorRequestIdRef = useRef(0);
+  const modeRequestIdRef = useRef(0);
 
   useEffect(() => {
+    themeColorRef.current = themeColor;
+    themeModeRef.current = themeMode;
     applyToDOM(themeColor, themeMode);
   }, [themeColor, themeMode]);
 
   const syncFromProfile = useCallback((color: ThemeColor, mode: ThemeMode) => {
+    colorRequestIdRef.current += 1;
+    modeRequestIdRef.current += 1;
+    themeColorRef.current = color;
+    themeModeRef.current = mode;
+    persistedColorRef.current = color;
+    persistedModeRef.current = mode;
     setThemeColorState(color);
     setThemeModeState(mode);
     applyToDOM(color, mode);
@@ -74,41 +91,81 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
 
   const persistPreference = useCallback(async (payload: { theme_color?: ThemeColor; theme_mode?: ThemeMode }) => {
     if (!apiClient.getAccessToken()) return;
-    try {
-      await apiClient.patch('/account/preferences', payload);
-    } catch {
-      // Non-fatal: UI keeps immediate local preference
-    }
+    await apiClient.patch('/account/preferences', payload);
   }, []);
 
   const setThemeColor = useCallback(
     async (color: ThemeColor, persist = true) => {
+      const prevColor = persistedColorRef.current;
+      const reqId = ++colorRequestIdRef.current;
+      themeColorRef.current = color;
       setThemeColorState(color);
-      applyToDOM(color, themeMode);
-      if (persist) {
+      applyToDOM(color, themeModeRef.current);
+
+      if (!persist) {
+        persistedColorRef.current = color;
+        return;
+      }
+
+      try {
         await persistPreference({ theme_color: color });
+        if (reqId === colorRequestIdRef.current) {
+          persistedColorRef.current = color;
+        }
+      } catch (err) {
+        if (reqId === colorRequestIdRef.current) {
+          themeColorRef.current = prevColor;
+          setThemeColorState(prevColor);
+          applyToDOM(prevColor, themeModeRef.current);
+        }
+        const message =
+          err instanceof ApiError ? err.message : translate(getCachedLocale(), 'settings.themeSaveError');
+        optionalToast?.notify(message, 'danger');
+        throw err;
       }
     },
-    [themeMode, persistPreference]
+    [persistPreference, optionalToast]
   );
 
   const setThemeMode = useCallback(
     async (mode: ThemeMode, persist = true) => {
+      const prevMode = persistedModeRef.current;
+      const reqId = ++modeRequestIdRef.current;
+      themeModeRef.current = mode;
       setThemeModeState(mode);
-      applyToDOM(themeColor, mode);
-      if (persist) {
+      applyToDOM(themeColorRef.current, mode);
+
+      if (!persist) {
+        persistedModeRef.current = mode;
+        return;
+      }
+
+      try {
         await persistPreference({ theme_mode: mode });
+        if (reqId === modeRequestIdRef.current) {
+          persistedModeRef.current = mode;
+        }
+      } catch (err) {
+        if (reqId === modeRequestIdRef.current) {
+          themeModeRef.current = prevMode;
+          setThemeModeState(prevMode);
+          applyToDOM(themeColorRef.current, prevMode);
+        }
+        const message =
+          err instanceof ApiError ? err.message : translate(getCachedLocale(), 'settings.themeSaveError');
+        optionalToast?.notify(message, 'danger');
+        throw err;
       }
     },
-    [themeColor, persistPreference]
+    [persistPreference, optionalToast]
   );
 
   const toggleMode = useCallback(
     async (persist = true) => {
-      const next: ThemeMode = themeMode === 'light' ? 'dark' : 'light';
+      const next: ThemeMode = themeModeRef.current === 'light' ? 'dark' : 'light';
       await setThemeMode(next, persist);
     },
-    [themeMode, setThemeMode]
+    [setThemeMode]
   );
 
   return (

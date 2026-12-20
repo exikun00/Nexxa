@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Monitor,
   Smartphone,
@@ -37,6 +37,8 @@ import {
   THEME_OPTIONS,
   type SessionInfo,
   type StorageStats,
+  type ThemeColor,
+  type ThemeMode,
   type TimeFormat,
 } from '../../types/api';
 
@@ -72,8 +74,10 @@ export function SettingsPage() {
   // Storage stats state
   const [storageStats, setStorageStats] = useState<StorageStats | null>(null);
   const [loadingStorage, setLoadingStorage] = useState(true);
+  const [storageError, setStorageError] = useState<string | null>(null);
   const [confirmClearThumbs, setConfirmClearThumbs] = useState(false);
   const [clearingThumbs, setClearingThumbs] = useState(false);
+  const storageAbortRef = useRef<AbortController | null>(null);
 
   // Language & Time preferences form state
   const [locale, setLocale] = useState<SupportedLocale>(() => normalizeLocale(prefs.locale));
@@ -107,18 +111,47 @@ export function SettingsPage() {
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(true);
 
-  const loadStorage = useCallback(async (silent = false) => {
-    if (!silent) setLoadingStorage(true);
-    try {
-      const data = await apiClient.get<StorageStats>('/storage/stats');
-      if (isValidStorageStats(data)) {
-        setStorageStats(data);
+  const loadStorage = useCallback(
+    async (silent = false) => {
+      storageAbortRef.current?.abort();
+      const controller = new AbortController();
+      storageAbortRef.current = controller;
+
+      if (!silent) {
+        setLoadingStorage(true);
+        setStorageError(null);
       }
-    } catch {
-      // Non-fatal; storage panel displays unavailable state if request fails
-    } finally {
-      if (!silent) setLoadingStorage(false);
-    }
+      try {
+        const data = await apiClient.get<StorageStats>('/storage/stats', { signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if (isValidStorageStats(data)) {
+          setStorageStats(data);
+          setStorageError(null);
+        } else {
+          setStorageError(t('settings.storageLoadError'));
+        }
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          (err instanceof Error && err.name === 'AbortError')
+        ) {
+          return;
+        }
+        setStorageError(err instanceof ApiError ? err.message : t('settings.storageLoadError'));
+      } finally {
+        if (!silent && !controller.signal.aborted) {
+          setLoadingStorage(false);
+        }
+      }
+    },
+    [t]
+  );
+
+  useEffect(() => {
+    return () => {
+      storageAbortRef.current?.abort();
+    };
   }, []);
 
   const loadSessions = useCallback(async () => {
@@ -148,6 +181,22 @@ export function SettingsPage() {
       }
     );
   }, [realtime, loadStorage]);
+
+  const handleSelectThemeColor = async (color: ThemeColor) => {
+    try {
+      await setThemeColor(color);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t('settings.themeSaveError'), 'danger');
+    }
+  };
+
+  const handleSelectThemeMode = async (mode: ThemeMode) => {
+    try {
+      await setThemeMode(mode);
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t('settings.themeSaveError'), 'danger');
+    }
+  };
 
   const handleSaveRegionalPreferences = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -312,7 +361,7 @@ export function SettingsPage() {
               <button
                 key={opt.id}
                 type="button"
-                onClick={() => void setThemeColor(opt.id)}
+                onClick={() => void handleSelectThemeColor(opt.id)}
                 aria-pressed={active}
                 style={{
                   backgroundColor: active ? 'var(--accent-surface)' : 'var(--bg-canvas)',
@@ -343,7 +392,7 @@ export function SettingsPage() {
           <Button
             variant={themeMode === 'light' ? 'primary' : 'secondary'}
             size="sm"
-            onClick={() => void setThemeMode('light')}
+            onClick={() => void handleSelectThemeMode('light')}
           >
             <Sun className="h-4 w-4" strokeWidth={1.75} />
             {t('settings.lightMode')}
@@ -351,7 +400,7 @@ export function SettingsPage() {
           <Button
             variant={themeMode === 'dark' ? 'primary' : 'secondary'}
             size="sm"
-            onClick={() => void setThemeMode('dark')}
+            onClick={() => void handleSelectThemeMode('dark')}
           >
             <Moon className="h-4 w-4" strokeWidth={1.75} />
             {t('settings.darkMode')}
@@ -378,12 +427,56 @@ export function SettingsPage() {
           <div className="py-6 flex justify-center">
             <Spinner />
           </div>
+        ) : storageError && !storageStats ? (
+          <div
+            role="alert"
+            data-testid="settings-storage-error"
+            className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-medium"
+            style={{
+              backgroundColor: 'var(--status-danger-bg)',
+              color: 'var(--status-danger-fg)',
+              borderRadius: 'var(--radius-control)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+              <span>{storageError}</span>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => void loadStorage(false)}>
+              {t('common.retry')}
+            </Button>
+          </div>
         ) : !storageStats ? (
-          <p className="text-xs m-0" style={{ color: 'var(--text-muted)' }}>
-            {t('settings.storageUnavailable')}
-          </p>
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs m-0" style={{ color: 'var(--text-muted)' }}>
+              {t('settings.storageUnavailable')}
+            </p>
+            <Button size="sm" variant="secondary" onClick={() => void loadStorage(false)}>
+              {t('common.retry')}
+            </Button>
+          </div>
         ) : (
           <div className="flex flex-col gap-5">
+            {storageError && (
+              <div
+                role="alert"
+                data-testid="settings-storage-error"
+                className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-medium"
+                style={{
+                  backgroundColor: 'var(--status-danger-bg)',
+                  color: 'var(--status-danger-fg)',
+                  borderRadius: 'var(--radius-control)',
+                }}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                  <span>{storageError}</span>
+                </div>
+                <Button size="sm" variant="secondary" onClick={() => void loadStorage(false)}>
+                  {t('common.retry')}
+                </Button>
+              </div>
+            )}
             {/* Over-quota warning ONLY (no remediation advice) */}
             {storageStats.files.over_quota && (
               <div

@@ -34,7 +34,21 @@ type EditorView = 'write' | 'split' | 'preview';
 type SaveStatus = 'idle' | 'dirty' | 'saving' | 'saved';
 
 export const LARGE_NOTE_THRESHOLD = 500_000;
+export const NOTES_PAGE_SIZE = 50;
+const NOTES_MAX_BACKEND_LIMIT = 200;
 const EXCERPT_SCAN_LIMIT = 2048;
+
+function mergeNotesUnique(existing: NoteSummary[], incoming: NoteSummary[]): NoteSummary[] {
+  const seen = new Set(existing.map((n) => n.id));
+  const merged = [...existing];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
 
 /**
  * Strips Markdown formatting and HTML tags so unopened note cards display clean plain text.
@@ -80,8 +94,10 @@ export function NotesPage() {
 
   // List & filter state
   const [notes, setNotes] = useState<NoteSummary[]>([]);
+  const [totalNotes, setTotalNotes] = useState(0);
   const [allTags, setAllTags] = useState<TagCount[]>([]);
   const [loadingList, setLoadingList] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [selectedTag, setSelectedTag] = useState('');
   const [showDateFilter, setShowDateFilter] = useState(false);
   const [dateFrom, setDateFrom] = useState('');
@@ -109,6 +125,8 @@ export function NotesPage() {
   const listRefreshTimer = useRef<number | null>(null);
   const activeNoteIdRef = useRef<string | null>(null);
   const saveStatusRef = useRef<SaveStatus>('idle');
+  const loadedNotesCountRef = useRef(0);
+  const listRequestIdRef = useRef(0);
   const lastSavedRef = useRef<{
     title: string;
     content: string;
@@ -120,6 +138,7 @@ export function NotesPage() {
 
   activeNoteIdRef.current = noteId ?? activeNote?.id ?? null;
   saveStatusRef.current = saveStatus;
+  loadedNotesCountRef.current = notes.length;
 
   const isLargeNote = content.length > LARGE_NOTE_THRESHOLD;
   const effectiveEditorView: EditorView =
@@ -132,32 +151,98 @@ export function NotesPage() {
     }
   }, []);
 
+  const buildNotesQuery = useCallback(
+    (limit: number, offset: number) => {
+      const params = new URLSearchParams();
+      if (selectedTag) params.set('tag', selectedTag);
+      if (dateFrom) params.set('date_from', dateFrom);
+      if (dateTo) params.set('date_to', dateTo);
+      params.set('limit', String(limit));
+      params.set('offset', String(offset));
+      return params.toString();
+    },
+    [selectedTag, dateFrom, dateTo]
+  );
+
   const loadList = useCallback(
     async (silent = false) => {
-      if (!silent) setLoadingList(true);
+      const reqId = ++listRequestIdRef.current;
+      if (!silent) {
+        loadedNotesCountRef.current = 0;
+        setLoadingList(true);
+        setLoadingMore(false);
+      }
       try {
-        const params = new URLSearchParams();
-        if (selectedTag) params.set('tag', selectedTag);
-        if (dateFrom) params.set('date_from', dateFrom);
-        if (dateTo) params.set('date_to', dateTo);
-        params.set('limit', '100');
+        const targetCount = silent ? Math.max(NOTES_PAGE_SIZE, loadedNotesCountRef.current) : NOTES_PAGE_SIZE;
+        const firstLimit = Math.min(targetCount, NOTES_MAX_BACKEND_LIMIT);
 
-        const [notesRes, tagsRes] = await Promise.all([
-          apiClient.get<PaginatedResponse<NoteSummary>>(`/notes?${params.toString()}`),
+        const [firstNotesRes, tagsRes] = await Promise.all([
+          apiClient.get<PaginatedResponse<NoteSummary>>(`/notes?${buildNotesQuery(firstLimit, 0)}`),
           apiClient.get<{ items: TagCount[] }>('/notes/tags'),
         ]);
-        setNotes(notesRes.items ?? []);
+        if (reqId !== listRequestIdRef.current) return;
+
+        let collected = mergeNotesUnique([], firstNotesRes.items ?? []);
+        let total = typeof firstNotesRes.total === 'number' ? firstNotesRes.total : collected.length;
+
+        while (silent && collected.length < targetCount && collected.length < total) {
+          const remaining = targetCount - collected.length;
+          const chunkLimit = Math.min(remaining, NOTES_MAX_BACKEND_LIMIT);
+          const nextRes = await apiClient.get<PaginatedResponse<NoteSummary>>(
+            `/notes?${buildNotesQuery(chunkLimit, collected.length)}`
+          );
+          if (reqId !== listRequestIdRef.current) return;
+          const nextItems = nextRes.items ?? [];
+          if (typeof nextRes.total === 'number') {
+            total = nextRes.total;
+          }
+          if (nextItems.length === 0) break;
+          const prevLen = collected.length;
+          collected = mergeNotesUnique(collected, nextItems);
+          if (collected.length === prevLen) break;
+        }
+
+        setNotes(collected);
+        setTotalNotes(total);
         setAllTags(tagsRes.items ?? []);
       } catch (err) {
+        if (reqId !== listRequestIdRef.current) return;
         if (!silent) {
           notify(err instanceof ApiError ? err.message : t('notes.loadListError'), 'danger');
         }
       } finally {
-        if (!silent) setLoadingList(false);
+        if (!silent && reqId === listRequestIdRef.current) {
+          setLoadingList(false);
+        }
       }
     },
-    [selectedTag, dateFrom, dateTo, notify, t]
+    [buildNotesQuery, notify, t]
   );
+
+  const handleLoadMore = useCallback(async () => {
+    if (loadingMore || loadingList || notes.length >= totalNotes) return;
+    const reqId = listRequestIdRef.current;
+    const nextOffset = notes.length;
+    setLoadingMore(true);
+    try {
+      const res = await apiClient.get<PaginatedResponse<NoteSummary>>(
+        `/notes?${buildNotesQuery(NOTES_PAGE_SIZE, nextOffset)}`
+      );
+      if (reqId !== listRequestIdRef.current) return;
+      const incoming = res.items ?? [];
+      setNotes((prev) => mergeNotesUnique(prev, incoming));
+      setTotalNotes((prevTotal) =>
+        typeof res.total === 'number' ? res.total : Math.max(prevTotal, nextOffset + incoming.length)
+      );
+    } catch (err) {
+      if (reqId !== listRequestIdRef.current) return;
+      notify(err instanceof ApiError ? err.message : t('notes.loadListError'), 'danger');
+    } finally {
+      if (reqId === listRequestIdRef.current) {
+        setLoadingMore(false);
+      }
+    }
+  }, [loadingMore, loadingList, notes.length, totalNotes, buildNotesQuery, notify, t]);
 
   useEffect(() => {
     void loadList(false);
@@ -617,6 +702,30 @@ export function NotesPage() {
                 </button>
               );
             })}
+
+            {totalNotes > 0 && (
+              <div
+                data-testid="notes-pagination-footer"
+                className="pt-2 flex flex-col items-center gap-2"
+              >
+                <p className="text-xs m-0" style={{ color: 'var(--text-muted)' }}>
+                  {totalNotes === 1
+                    ? t('notes.showingCountSingular', { shown: notes.length, total: totalNotes })
+                    : t('notes.showingCount', { shown: notes.length, total: totalNotes })}
+                </p>
+                {notes.length < totalNotes && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={loadingMore}
+                    onClick={() => void handleLoadMore()}
+                    className="w-full"
+                  >
+                    {t('notes.loadMore')}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         )}
         </section>

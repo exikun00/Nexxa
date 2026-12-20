@@ -45,6 +45,7 @@ export const filesEs = {
 
   // Files operations & toasts
   'files.loadError': 'No se pudo cargar la carpeta.',
+  'files.storageStatsLoadError': 'No se pudo consultar el estado del almacenamiento.',
   'files.folderCreated': 'Carpeta creada.',
   'files.folderCreateError': 'No se pudo crear la carpeta.',
   'files.folderCreateNamedError': 'No se pudo crear la carpeta "{name}".',
@@ -285,6 +286,7 @@ export const filesEn: Record<FilesTranslationKey, string> = {
 
   // Files operations & toasts
   'files.loadError': 'Could not load folder.',
+  'files.storageStatsLoadError': 'Could not load storage status.',
   'files.folderCreated': 'Folder created.',
   'files.folderCreateError': 'Could not create folder.',
   'files.folderCreateNamedError': 'Could not create folder "{name}".',

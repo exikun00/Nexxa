@@ -353,4 +353,46 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/expirado o alcanzó su límite/i);
   });
+
+  it('shows inline error with Retry in CreateShareModal instead of pretending 0 active links when GET /shares fails', async () => {
+    const getSpy = vi
+      .spyOn(apiClient, 'get')
+      .mockRejectedValueOnce(new ApiError(500, 'INTERNAL_ERROR', 'Error consultando enlaces en el servidor.'))
+      .mockResolvedValueOnce({
+        items: [
+          {
+            id: 'sh-recovered',
+            token: 'recovered-tok',
+            url: '/s/recovered-tok',
+            target_type: 'file',
+            target_id: 'f-99',
+            target_name: 'reporte.pdf',
+            has_password: false,
+            max_downloads: null,
+            download_count: 1,
+            expires_at: null,
+            is_revoked: false,
+            created_at: '2026-12-08T10:00:00Z',
+          },
+        ],
+      });
+
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <CreateShareModal target={{ type: 'file', id: 'f-99', name: 'reporte.pdf' }} onClose={() => {}} />
+      </ToastProvider>
+    );
+
+    const errBanner = await screen.findByTestId('share-links-error');
+    expect(errBanner).toHaveTextContent('Error consultando enlaces en el servidor.');
+    expect(screen.queryByText(/todavía no tiene enlaces activos/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/enlaces activos \(0\)/i)).not.toBeInTheDocument();
+
+    await user.click(within(errBanner).getByRole('button', { name: /reintentar/i }));
+
+    expect(await screen.findByText(/\/s\/recovered-tok/)).toBeInTheDocument();
+    expect(screen.queryByTestId('share-links-error')).not.toBeInTheDocument();
+    expect(getSpy).toHaveBeenCalledTimes(2);
+  });
 });

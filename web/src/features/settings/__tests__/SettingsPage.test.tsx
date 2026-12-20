@@ -7,7 +7,7 @@ import { ThemeProvider } from '../../../hooks/useTheme';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { AuthProvider } from '../../../hooks/useAuth';
 import { I18nProvider } from '../../../i18n';
-import { apiClient } from '../../../api/apiClient';
+import { apiClient, ApiError } from '../../../api/apiClient';
 import type { StorageStats } from '../../../types/api';
 
 const mockStorageStats: StorageStats = {
@@ -257,5 +257,57 @@ describe('SettingsPage', () => {
     });
     expect(screen.getByRole('heading', { name: /^ajustes$/i })).toBeInTheDocument();
     expect(document.documentElement.lang).toBe('es-ES');
+  });
+
+  it('shows real storage error with Retry button when /storage/stats fails and recovers on retry', async () => {
+    let storageAttempts = 0;
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') {
+        storageAttempts += 1;
+        if (storageAttempts === 1) {
+          throw new ApiError(500, 'STORAGE_ERROR', 'Fallo leyendo cuota en disco.');
+        }
+        return mockStorageStats;
+      }
+      return { items: [] };
+    });
+
+    const user = userEvent.setup();
+    renderSettings();
+
+    const errBanner = await screen.findByTestId('settings-storage-error');
+    expect(errBanner).toHaveTextContent('Fallo leyendo cuota en disco.');
+
+    await user.click(within(errBanner).getByRole('button', { name: /reintentar/i }));
+
+    expect(await screen.findByTestId('over-quota-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('settings-storage-error')).not.toBeInTheDocument();
+    expect(storageAttempts).toBe(2);
+  });
+
+  it('reverts theme selection and displays danger toast when PATCH /account/preferences fails in SettingsPage', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') return mockStorageStats;
+      return { items: [] };
+    });
+    vi.spyOn(apiClient, 'patch').mockRejectedValue(
+      new ApiError(500, 'PREFS_ERROR', 'No se pudo guardar el tema en el servidor.')
+    );
+
+    const user = userEvent.setup();
+    renderSettings();
+
+    const periwinkleBtn = await screen.findByRole('button', { name: /periwinkle mist/i });
+    const mintBtn = screen.getByRole('button', { name: /mint sage/i });
+    await waitFor(() => {
+      expect(periwinkleBtn).toHaveAttribute('aria-pressed', 'true');
+    });
+
+    await user.click(mintBtn);
+
+    expect(await screen.findByText('No se pudo guardar el tema en el servidor.')).toBeInTheDocument();
+    expect(periwinkleBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(mintBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(document.documentElement.dataset.theme).toBe('periwinkle');
   });
 });

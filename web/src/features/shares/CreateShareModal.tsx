@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Copy, Check, Eye, EyeOff, Lock, Unlock, Trash2, Link2, Ban } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Copy, Check, Eye, EyeOff, Lock, Unlock, Trash2, Link2, Ban, AlertTriangle } from 'lucide-react';
 import { apiClient, ApiError } from '../../api/apiClient';
 import { usePreferences } from '../../hooks/useAuth';
 import { useI18n } from '../../i18n';
@@ -25,8 +25,10 @@ export function CreateShareModal({ target, onClose, onCreated }: CreateShareModa
 
   const [existingLinks, setExistingLinks] = useState<ShareLink[]>([]);
   const [loadingLinks, setLoadingLinks] = useState(false);
+  const [linksError, setLinksError] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [revokingAll, setRevokingAll] = useState(false);
+  const linksRequestIdRef = useRef(0);
 
   const [protectWithPassword, setProtectWithPassword] = useState(false);
   const [password, setPassword] = useState('');
@@ -38,34 +40,47 @@ export function CreateShareModal({ target, onClose, onCreated }: CreateShareModa
   const [createdLink, setCreatedLink] = useState<ShareLink | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const loadExistingLinks = useCallback(async (t: { type: 'file' | 'folder'; id: string }) => {
-    setLoadingLinks(true);
-    try {
-      const qs = new URLSearchParams({ target_type: t.type, target_id: t.id });
-      const res = await apiClient.get<{ items: ShareLink[] }>(`/shares?${qs.toString()}`);
-      setExistingLinks(res.items ?? []);
-    } catch {
-      setExistingLinks([]);
-    } finally {
-      setLoadingLinks(false);
-    }
-  }, []);
+  const loadExistingLinks = useCallback(
+    async (shareTarget: { type: 'file' | 'folder'; id: string }) => {
+      const reqId = ++linksRequestIdRef.current;
+      setLoadingLinks(true);
+      setLinksError(null);
+      try {
+        const qs = new URLSearchParams({ target_type: shareTarget.type, target_id: shareTarget.id });
+        const res = await apiClient.get<{ items: ShareLink[] }>(`/shares?${qs.toString()}`);
+        if (reqId !== linksRequestIdRef.current) return;
+        setExistingLinks(res.items ?? []);
+      } catch (err) {
+        if (reqId !== linksRequestIdRef.current) return;
+        setLinksError(err instanceof ApiError ? err.message : t('shares.loadError'));
+      } finally {
+        if (reqId === linksRequestIdRef.current) {
+          setLoadingLinks(false);
+        }
+      }
+    },
+    [t]
+  );
 
   useEffect(() => {
     if (!target) return;
     setCreatedLink(null);
     setError(null);
+    setLinksError(null);
+    setExistingLinks([]);
     setCopiedId(null);
     void loadExistingLinks(target);
   }, [target, loadExistingLinks]);
 
   const resetAndClose = () => {
+    linksRequestIdRef.current += 1;
     setProtectWithPassword(false);
     setPassword('');
     setShowPassword(false);
     setExpiresLocal('');
     setMaxDownloads('');
     setError(null);
+    setLinksError(null);
     setCreatedLink(null);
     setCopiedId(null);
     setExistingLinks([]);
@@ -230,9 +245,11 @@ export function CreateShareModal({ target, onClose, onCreated }: CreateShareModa
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <h3 className="text-xs font-semibold uppercase tracking-wider m-0 flex items-center gap-1.5" style={{ color: 'var(--text-muted)' }}>
               <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              {t('shares.activeLinksCount', { count: activeLinks.length })}
+              {linksError
+                ? t('shares.activeLinksTitle')
+                : t('shares.activeLinksCount', { count: activeLinks.length })}
             </h3>
-            {activeLinks.length > 0 && (
+            {!linksError && activeLinks.length > 0 && (
               <Button
                 size="sm"
                 variant="danger-ghost"
@@ -248,6 +265,29 @@ export function CreateShareModal({ target, onClose, onCreated }: CreateShareModa
           {loadingLinks ? (
             <div className="py-4 flex justify-center">
               <Spinner />
+            </div>
+          ) : linksError ? (
+            <div
+              role="alert"
+              data-testid="share-links-error"
+              className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-medium"
+              style={{
+                backgroundColor: 'var(--status-danger-bg)',
+                color: 'var(--status-danger-fg)',
+                borderRadius: 'var(--radius-control)',
+              }}
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                <span>{linksError}</span>
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void loadExistingLinks(target)}
+              >
+                {t('common.retry')}
+              </Button>
             </div>
           ) : activeLinks.length === 0 ? (
             <p className="text-xs m-0 py-2" style={{ color: 'var(--text-muted)' }}>
