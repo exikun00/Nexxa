@@ -1197,6 +1197,9 @@ paths:
     get:
       tags: [PublicShares]
       summary: Descargar archivo individual o carpeta completa como .zip en streaming
+      description: |
+        Si el enlace tiene `max_downloads`, la descarga cuenta atómicamente y deshabilita `Range` (`Accept-Ranges: none`)
+        para evitar evasión de cuota; los enlaces sin límite conservan soporte completo de `Range` (`206`).
       security: []
       parameters:
         - name: token

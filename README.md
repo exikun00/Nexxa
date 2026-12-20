@@ -86,9 +86,10 @@ Al iniciar por primera vez se mostrará en consola un banner con las credenciale
 | `--max-upload-mb` | `512` | Tamaño máximo por archivo subido (en MiB). |
 | `--max-text-edit-mb` | `5` | Tamaño máximo de un archivo de texto plano para edición en línea e indexación FTS5 (en MiB). |
 | `--max-note-mb` | `2` | Tamaño máximo permitido por nota Markdown (en MiB; debe ser `>0`). |
-| `--default-locale` | `es_DO` | Configuración regional predeterminada (24 locales soportados: `es_DO`, `es_ES`, `es_MX`, `es_CO`, `es_AR`, `es_US`, `es_CL`, `es_PE`, `es_VE`, `es_PR`, `es_CR`, `es_PA`, `es_EC`, `es_UY`, `es_GT`, `en_US`, `en_GB`, `en_CA`, `en_AU`, `pt_BR`, `pt_PT`, `fr_FR`, `de_DE`, `it_IT`). |
+| `--default-locale` | `es_DO` | Configuración regional predeterminada (3 locales soportados: `es_DO`, `es_ES`, `en_US`). |
 | `--trash-retention-days` | `30` | Días predeterminados antes de purgar definitivamente elementos de la Papelera (`>=1`; cada usuario puede personalizarlo en Ajustes). |
-| `--trust-proxy` | `false` | Confiar en `X-Forwarded-For` y `X-Forwarded-Proto` (activar solo detrás de Nginx/Caddy/Traefik). |
+| `--trust-proxy` | `false` | Confiar en cabeceras de proxy (`X-Forwarded-For`, `CF-Connecting-IP`, `X-Real-IP`, `X-Forwarded-Proto`) únicamente desde peers TCP confiables (activar solo detrás de Nginx/Caddy/Traefik/Cloudflare). |
+| `--trusted-proxies` | *(vacío)* | Lista separada por comas de IPs o CIDRs IPv4/IPv6 de proxies confiables (requiere `--trust-proxy=true`). Si se omite con `--trust-proxy=true`, usa por defecto rangos loopback/privados (`127.0.0.1/32,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7`) con advertencia al arrancar. |
 | `--cookie-secure` | `auto` | Bandera `Secure` en cookies `HttpOnly`: `auto` (detecta HTTPS), `true` (siempre HTTPS) o `false`. |
 | `--log-level` | `info` | Nivel de logs estructurados: `debug`, `info`, `warn` o `error`. |
 | `--jwt-secret` | *(autogenerado)* | Clave de firma HS256 (mín. 32 bytes). Si se omite, se genera aleatoriamente y se guarda en `nexxa.db`. |
@@ -201,6 +202,7 @@ services:
       # - NEXXA_MAX_STORAGE_GB=15
       # - NEXXA_MAX_UPLOAD_MB=512
       # - NEXXA_TRUST_PROXY=true      # Activar detrás de Cloudflare Tunnel / Nginx / Caddy
+      # - NEXXA_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12  # IPs/CIDRs de tus proxies confiables en producción
       # - NEXXA_COOKIE_SECURE=auto
 ```
 
@@ -284,13 +286,36 @@ Todas las variables son opcionales: si se omiten o permanecen comentadas en [doc
 | `NEXXA_MAX_UPLOAD_MB` | `512` | Tamaño máximo permitido por archivo subido (en MiB). |
 | `NEXXA_MAX_TEXT_EDIT_MB` | `5` | Tamaño máximo editable e indexable para archivos de texto plano (en MiB). |
 | `NEXXA_MAX_NOTE_MB` | `2` | Tamaño máximo permitido por nota Markdown (en MiB; debe ser `>0`). |
-| `NEXXA_DEFAULT_LOCALE` | `es_DO` | Configuración regional predeterminada (cualquiera de los 24 locales soportados, p. ej. `es_DO`, `es_ES`,`en_US`). |
+| `NEXXA_DEFAULT_LOCALE` | `es_DO` | Configuración regional predeterminada (3 locales soportados: `es_DO`, `es_ES`, `en_US`). |
 | `NEXXA_TRASH_RETENTION_DAYS` | `30` | Días predeterminados de retención en la Papelera antes de la purga física automática. |
-| `NEXXA_TRUST_PROXY` | `false` | Activar (`true`) solo detrás de un reverse proxy para leer IP y protocolo HTTPS reales. |
+| `NEXXA_TRUST_PROXY` | `false` | Activar (`true`) solo detrás de un reverse proxy confiable para leer IP real y protocolo HTTPS. |
+| `NEXXA_TRUSTED_PROXIES` | *(vacío)* | Lista separada por comas de IPs/CIDRs IPv4/IPv6 de proxies confiables (requiere `NEXXA_TRUST_PROXY=true`; recomendado configurarla explícitamente en producción). |
 | `NEXXA_COOKIE_SECURE` | `auto` | Política `Secure` de cookies `HttpOnly` (`auto`, `true`, `false`). |
 | `NEXXA_LOG_LEVEL` | `info` | Verbosidad de logs (`debug`, `info`, `warn`, `error`). |
 | `NEXXA_JWT_SECRET` | *(autogenerado en `nexxa.db`)* | Secreto HS256 manual (mín. 32 caracteres); opcional. |
 | `NEXXA_CORS_ORIGINS` | *(desactivado)* | Lista separada por comas de orígenes CORS permitidos; opcional. |
+
+---
+
+## Seguridad y Operación en Producción
+
+### Reverse proxy, resolución de IP real (IPv4/IPv6) y rate limiting `/64`
+
+- **Sin proxy (`--trust-proxy=false`, valor por defecto):** Nexxa usa estrictamente la dirección IP del peer TCP (`r.RemoteAddr`) normalizada con `netip.Addr.Unmap()` (convirtiendo direcciones IPv4 mapeadas en IPv6 `::ffff:` a IPv4 canónico) e ignora cualquier cabecera `X-Forwarded-*`, `CF-Connecting-IP` o `X-Real-IP`.
+- **Detrás de Nginx / Caddy / Traefik / Cloudflare (`--trust-proxy=true`):** configura `--trusted-proxies` / `NEXXA_TRUSTED_PROXIES` con las IPs o subredes CIDR exactas de tus proxies (por ejemplo `127.0.0.1/32,::1/128,172.18.0.2/32`). Solo se aceptan cabeceras de reenvío cuando el peer TCP coincide con esa lista blanca:
+  - `X-Forwarded-For` se evalúa **de derecha a izquierda** a través de todas las líneas de cabecera, saltando únicamente proxies confiables y deteniéndose ante cualquier token malformado para evitar suplantación (*spoofing*).
+  - Como respaldo (si `X-Forwarded-For` no está presente), se acepta una IP válida en `CF-Connecting-IP` o `X-Real-IP` únicamente desde un proxy confiable.
+  - La detección automática de HTTPS (`--cookie-secure=auto` vía `X-Forwarded-Proto: https`) también exige que la conexión provenga de un proxy confiable.
+  - Si `--trust-proxy=true` se habilita sin `--trusted-proxies`, Nexxa aplica por defecto los rangos loopback/privados (`127.0.0.1/32`, `::1/128`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) y registra una advertencia en los logs de arranque.
+- **Rate limiting consciente de IPv6:** los limitadores de login, cambio de credenciales, desbloqueo de enlaces compartidos y conexiones SSE públicas usan la dirección exacta `/32` en IPv4 y el prefijo canónico `/64` en IPv6, evitando evasiones mediante rotación de direcciones dentro de una misma subred `/64`.
+
+### Descargas autenticadas en streaming y seguridad de enlaces compartidos
+
+- **Tickets criptográficos de descarga en streaming:** el cliente web solicita un ticket de un solo uso vía `POST /api/v1/files/{id}/download-ticket` (TTL de 60 s, almacenado únicamente como hash SHA-256 en memoria acotada) y dispara la descarga directa contra `GET /api/v1/files/{id}/download?ticket=...` sin cargar el archivo completo en la memoria RAM del navegador. El endpoint mantiene compatibilidad con `Authorization: Bearer <jwt>` y peticiones `Range`.
+- **Enlaces públicos endurecidos (`/s/:token`):**
+  - Cuando un enlace define `max_downloads`, el contador se incrementa atómicamente y las descargas se sirven completas (`Accept-Ranges: none`) para impedir evasiones del límite mediante peticiones parciales `Range`; los enlaces sin límite conservan soporte completo de `Range` (`206 Partial Content`).
+  - Los tokens de desbloqueo de enlaces con contraseña están vinculados criptográficamente al hash de la contraseña vigente: cambiar o eliminar la contraseña invalida al instante cualquier token emitido previamente.
+  - Enviar un archivo o carpeta a la **Papelera** revoca inmediatamente todos sus enlaces públicos asociados y notifica a los clientes SSE; el *janitor* purga además enlaces expirados o agotados con más de 24 horas de antigüedad.
 
 ---
 

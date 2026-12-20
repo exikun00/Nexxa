@@ -24,6 +24,7 @@ services:
       # - NEXXA_DEFAULT_LOCALE=es_DO
       # - NEXXA_TRASH_RETENTION_DAYS=30
       # - NEXXA_TRUST_PROXY=false
+      # - NEXXA_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12  # Recomendado en producción cuando NEXXA_TRUST_PROXY=true (IPs/CIDRs separados por coma)
       # - NEXXA_COOKIE_SECURE=auto
       # - NEXXA_LOG_LEVEL=info
       # - NEXXA_JWT_SECRET=          # Opcional (mín. 32 chars); si se omite se autogenera y guarda en nexxa.db
