@@ -2,6 +2,7 @@ import React, { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { useI18n } from '../../i18n';
+import { lockBodyScroll } from '../../utils/bodyScrollLock';
 
 interface ModalProps {
   open: boolean;
@@ -12,44 +13,6 @@ interface ModalProps {
   fullScreen?: boolean;
   headerActions?: React.ReactNode;
   children: React.ReactNode;
-}
-
-let openModalCount = 0;
-let savedBodyOverflow: string | null = null;
-let savedScrollX = 0;
-let savedScrollY = 0;
-
-function restoreScrollPosition(): void {
-  if (typeof window === 'undefined') return;
-  if (window.scrollY !== savedScrollY || window.scrollX !== savedScrollX) {
-    try {
-      window.scrollTo(savedScrollX, savedScrollY);
-    } catch {
-      // Ignore in test environments where scrollTo is not implemented
-    }
-  }
-}
-
-function lockBodyScroll(): void {
-  if (typeof document === 'undefined') return;
-  if (openModalCount === 0) {
-    savedScrollX = typeof window !== 'undefined' ? window.scrollX : 0;
-    savedScrollY = typeof window !== 'undefined' ? window.scrollY : 0;
-    savedBodyOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    restoreScrollPosition();
-  }
-  openModalCount += 1;
-}
-
-function unlockBodyScroll(): void {
-  if (typeof document === 'undefined') return;
-  openModalCount = Math.max(0, openModalCount - 1);
-  if (openModalCount === 0) {
-    document.body.style.overflow = savedBodyOverflow ?? '';
-    savedBodyOverflow = null;
-    restoreScrollPosition();
-  }
 }
 
 export function Modal({
@@ -72,7 +35,7 @@ export function Modal({
         ? document.activeElement
         : null;
 
-    lockBodyScroll();
+    const releaseBodyScrollLock = lockBodyScroll();
 
     const panel = panelRef.current;
     if (panel && typeof document !== 'undefined' && !panel.contains(document.activeElement)) {
@@ -80,7 +43,7 @@ export function Modal({
     }
 
     return () => {
-      unlockBodyScroll();
+      releaseBodyScrollLock();
       if (previousActive && previousActive.isConnected) {
         previousActive.focus({ preventScroll: true });
       }

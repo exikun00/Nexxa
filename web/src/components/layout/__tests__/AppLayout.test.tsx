@@ -178,7 +178,7 @@ describe('AppLayout mobile drawer smooth animation and accessibility', () => {
     vi.restoreAllMocks();
   });
 
-  it('keeps the mobile drawer continuously mounted and animates transform/opacity classes on open and close via X button, backdrop click, and Escape', async () => {
+  it('keeps the mobile drawer continuously mounted and toggles GPU drawer classes, data-open, shadow-xl, and scroll lock on open and close via X button, backdrop click, and Escape', async () => {
     const user = userEvent.setup();
     document.body.style.overflow = 'auto';
     renderAppLayout('/files');
@@ -194,18 +194,17 @@ describe('AppLayout mobile drawer smooth animation and accessibility', () => {
     expect(openBtn).toHaveAttribute('aria-expanded', 'false');
     expect(openBtn).toHaveAttribute('aria-controls', 'nexxa-mobile-drawer');
 
-    // Closed state: continuously mounted with off-screen transform, zero opacity, inert & aria-hidden
+    // Closed state: continuously mounted with GPU CSS classes, data-open="false", no shadow-xl, inert & aria-hidden
     expect(overlay).toHaveClass('pointer-events-none');
     expect(overlay).toHaveAttribute('aria-hidden', 'true');
     expect(overlay).toHaveAttribute('inert');
-    expect(backdrop).toHaveClass('transition-opacity', 'duration-200', 'ease-out', 'opacity-0');
-    expect(drawer).toHaveClass(
-      'transition-transform',
-      'duration-250',
-      'will-change-transform',
-      '-translate-x-full'
-    );
-    expect(drawer).not.toHaveClass('translate-x-0');
+    expect(overlay.style.overscrollBehavior).toBe('contain');
+    expect(backdrop).toHaveClass('nexxa-mobile-drawer-backdrop');
+    expect(backdrop).toHaveAttribute('data-open', 'false');
+    expect(drawer).toHaveClass('nexxa-mobile-drawer-panel');
+    expect(drawer).toHaveAttribute('data-open', 'false');
+    expect(drawer).not.toHaveClass('shadow-xl', '-translate-x-full', 'translate-x-0');
+    expect(drawer!.style.overscrollBehavior).toBe('contain');
     expect(drawer).toHaveAttribute('role', 'dialog');
     expect(drawer).not.toHaveAttribute('aria-modal');
     expect(drawer).toHaveAttribute('aria-hidden', 'true');
@@ -219,10 +218,11 @@ describe('AppLayout mobile drawer smooth animation and accessibility', () => {
     expect(overlay).not.toHaveClass('pointer-events-none');
     expect(overlay).toHaveAttribute('aria-hidden', 'false');
     expect(overlay).not.toHaveAttribute('inert');
-    expect(backdrop).toHaveClass('transition-opacity', 'opacity-100');
-    expect(backdrop).not.toHaveClass('opacity-0');
-    expect(drawer).toHaveClass('transition-transform', 'translate-x-0');
-    expect(drawer).not.toHaveClass('-translate-x-full');
+    expect(backdrop).toHaveClass('nexxa-mobile-drawer-backdrop');
+    expect(backdrop).toHaveAttribute('data-open', 'true');
+    expect(drawer).toHaveClass('nexxa-mobile-drawer-panel', 'shadow-xl');
+    expect(drawer).toHaveAttribute('data-open', 'true');
+    expect(drawer).not.toHaveClass('-translate-x-full', 'translate-x-0');
     expect(drawer).toHaveAttribute('aria-modal', 'true');
     expect(drawer).toHaveAttribute('aria-hidden', 'false');
     expect(document.body.style.overflow).toBe('hidden');
@@ -236,36 +236,40 @@ describe('AppLayout mobile drawer smooth animation and accessibility', () => {
     expect(overlay).toHaveClass('pointer-events-none');
     expect(overlay).toHaveAttribute('aria-hidden', 'true');
     expect(overlay).toHaveAttribute('inert');
-    expect(backdrop).toHaveClass('opacity-0');
-    expect(drawer).toHaveClass('-translate-x-full');
+    expect(backdrop).toHaveAttribute('data-open', 'false');
+    expect(drawer).toHaveAttribute('data-open', 'false');
+    expect(drawer).not.toHaveClass('shadow-xl');
     expect(drawer).toHaveAttribute('aria-hidden', 'true');
     expect(drawer).not.toHaveAttribute('aria-modal');
     expect(document.body.style.overflow).toBe('auto');
 
     // 2. Re-open and close via backdrop click
     await user.click(openBtn);
-    expect(drawer).toHaveClass('translate-x-0');
+    expect(drawer).toHaveAttribute('data-open', 'true');
+    expect(drawer).toHaveClass('shadow-xl');
     expect(document.body.style.overflow).toBe('hidden');
 
     await user.click(backdrop);
     expect(document.getElementById('nexxa-mobile-drawer')).toBe(drawer);
-    expect(drawer).toHaveClass('-translate-x-full');
+    expect(drawer).toHaveAttribute('data-open', 'false');
+    expect(drawer).not.toHaveClass('shadow-xl');
     expect(overlay).toHaveAttribute('aria-hidden', 'true');
     expect(overlay).toHaveAttribute('inert');
-    expect(backdrop).toHaveClass('opacity-0');
+    expect(backdrop).toHaveAttribute('data-open', 'false');
     expect(document.body.style.overflow).toBe('auto');
 
     // 3. Re-open and close via Escape key
     await user.click(openBtn);
-    expect(drawer).toHaveClass('translate-x-0');
+    expect(drawer).toHaveAttribute('data-open', 'true');
     expect(document.body.style.overflow).toBe('hidden');
 
     await user.keyboard('{Escape}');
     expect(document.getElementById('nexxa-mobile-drawer')).toBe(drawer);
-    expect(drawer).toHaveClass('-translate-x-full');
+    expect(drawer).toHaveAttribute('data-open', 'false');
+    expect(drawer).not.toHaveClass('shadow-xl');
     expect(overlay).toHaveAttribute('aria-hidden', 'true');
     expect(overlay).toHaveAttribute('inert');
-    expect(backdrop).toHaveClass('opacity-0');
+    expect(backdrop).toHaveAttribute('data-open', 'false');
     expect(document.body.style.overflow).toBe('auto');
   });
 
@@ -281,29 +285,29 @@ describe('AppLayout mobile drawer smooth animation and accessibility', () => {
 
     // Open and navigate via drawer item (route change auto-closes drawer)
     await user.click(openBtn);
-    expect(drawer).toHaveClass('translate-x-0');
+    expect(drawer).toHaveAttribute('data-open', 'true');
     expect(document.body.style.overflow).toBe('hidden');
 
     await user.click(within(drawer).getByRole('button', { name: 'Notas' }));
     expect(await screen.findByText('Vista Notas')).toBeInTheDocument();
-    expect(drawer).toHaveClass('-translate-x-full');
+    expect(drawer).toHaveAttribute('data-open', 'false');
     expect(overlay).toHaveAttribute('aria-hidden', 'true');
     expect(document.body.style.overflow).toBe('');
 
     // Open and trigger route change via Ctrl+K (exercises location.pathname effect directly)
     await user.click(openBtn);
-    expect(drawer).toHaveClass('translate-x-0');
+    expect(drawer).toHaveAttribute('data-open', 'true');
     expect(document.body.style.overflow).toBe('hidden');
 
     await user.keyboard('{Control>}k{/Control}');
     expect(await screen.findByText('Vista Buscar')).toBeInTheDocument();
-    expect(drawer).toHaveClass('-translate-x-full');
+    expect(drawer).toHaveAttribute('data-open', 'false');
     expect(overlay).toHaveAttribute('aria-hidden', 'true');
     expect(document.body.style.overflow).toBe('');
 
     // Open and resize viewport to desktop (>= 768px)
     await user.click(openBtn);
-    expect(drawer).toHaveClass('translate-x-0');
+    expect(drawer).toHaveAttribute('data-open', 'true');
     expect(document.body.style.overflow).toBe('hidden');
 
     act(() => {
@@ -315,7 +319,7 @@ describe('AppLayout mobile drawer smooth animation and accessibility', () => {
       fireEvent(window, new Event('resize'));
     });
 
-    expect(drawer).toHaveClass('-translate-x-full');
+    expect(drawer).toHaveAttribute('data-open', 'false');
     expect(overlay).toHaveAttribute('aria-hidden', 'true');
     expect(document.body.style.overflow).toBe('');
 

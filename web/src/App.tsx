@@ -82,12 +82,35 @@ export function AppRoutes() {
   );
 }
 
+const NATIVE_CONTEXT_MENU_SELECTOR =
+  'input, textarea, [contenteditable="true"], [contenteditable=""], a[href], pre, code';
+
+function shouldAllowNativeContextMenu(target: EventTarget | null): boolean {
+  if (typeof window !== 'undefined') {
+    const selectedText = window.getSelection()?.toString();
+    if (selectedText && selectedText.length > 0) {
+      return true;
+    }
+  }
+  if (target instanceof Element) {
+    return target.closest(NATIVE_CONTEXT_MENU_SELECTOR) !== null;
+  }
+  if (target instanceof Node && target.parentElement) {
+    return target.parentElement.closest(NATIVE_CONTEXT_MENU_SELECTOR) !== null;
+  }
+  return false;
+}
+
 export function AppProviders({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const onContextMenu = (e: MouseEvent) => {
-      if (!e.defaultPrevented) {
-        e.preventDefault();
+      if (e.defaultPrevented) {
+        return;
       }
+      if (shouldAllowNativeContextMenu(e.target)) {
+        return;
+      }
+      e.preventDefault();
     };
     document.addEventListener('contextmenu', onContextMenu);
     return () => {

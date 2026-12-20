@@ -117,6 +117,74 @@ describe('App providers & global contextmenu suppression', () => {
     expect(afterUnmountEvent.defaultPrevented).toBe(false);
   });
 
+  it('allows native contextmenu inside inputs, textareas, contenteditable, links with href, code/pre blocks, and active text selections while blocking elsewhere', () => {
+    vi.spyOn(apiClient, 'refreshSession').mockResolvedValue(null);
+
+    const { unmount } = render(
+      <AppProviders>
+        <div data-testid="plain-div">Plain area</div>
+        <input data-testid="text-input" defaultValue="hello" />
+        <textarea data-testid="text-area" defaultValue="notes" />
+        <div data-testid="editable-div" contentEditable={true} suppressContentEditableWarning>
+          <span data-testid="editable-child">Editable text</span>
+        </div>
+        <div data-testid="non-editable-div" contentEditable={false}>
+          Locked text
+        </div>
+        <a data-testid="link-with-href" href="https://example.com">
+          <span data-testid="link-child">External link</span>
+        </a>
+        <a data-testid="link-without-href">Anchor without href</a>
+        <pre data-testid="pre-block">
+          <code data-testid="code-block">
+            <span data-testid="code-child">const x = 1;</span>
+          </code>
+        </pre>
+      </AppProviders>
+    );
+
+    const dispatchContextMenu = (target: EventTarget) => {
+      const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true });
+      target.dispatchEvent(event);
+      return event;
+    };
+
+    // Allowed elements
+    expect(dispatchContextMenu(screen.getByTestId('text-input')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('text-area')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('editable-div')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('editable-child')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('link-with-href')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('link-child')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('pre-block')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('code-block')).defaultPrevented).toBe(false);
+    expect(dispatchContextMenu(screen.getByTestId('code-child')).defaultPrevented).toBe(false);
+
+    // Allowed on text node targets inside allowed elements
+    const codeTextNode = screen.getByTestId('code-child').firstChild;
+    expect(codeTextNode).not.toBeNull();
+    expect(dispatchContextMenu(codeTextNode!).defaultPrevented).toBe(false);
+
+    // Blocked elements when there is no text selection
+    expect(dispatchContextMenu(screen.getByTestId('plain-div')).defaultPrevented).toBe(true);
+    expect(dispatchContextMenu(screen.getByTestId('non-editable-div')).defaultPrevented).toBe(true);
+    expect(dispatchContextMenu(screen.getByTestId('link-without-href')).defaultPrevented).toBe(true);
+
+    // Allowed on ordinary element when active text selection exists
+    const getSelectionSpy = vi.spyOn(window, 'getSelection').mockReturnValue({
+      toString: () => 'selected text',
+    } as Selection);
+    expect(dispatchContextMenu(screen.getByTestId('plain-div')).defaultPrevented).toBe(false);
+
+    // Blocked again when selection is empty
+    getSelectionSpy.mockReturnValue({
+      toString: () => '',
+    } as Selection);
+    expect(dispatchContextMenu(screen.getByTestId('plain-div')).defaultPrevented).toBe(true);
+
+    unmount();
+  });
+
   it('renders App root with global contextmenu suppression active', async () => {
     vi.spyOn(apiClient, 'refreshSession').mockResolvedValue(null);
     window.history.pushState({}, '', '/login');

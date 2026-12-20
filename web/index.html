@@ -9,23 +9,7 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="theme-color" content="#DFE7FD" />
-    <script>
-      (function () {
-        try {
-          var raw = localStorage.getItem('nexxa_theme_cache');
-          if (!raw) return;
-          var parsed = JSON.parse(raw);
-          var colors = ['rose', 'sakura', 'mint', 'sky', 'periwinkle'];
-          var modes = ['light', 'dark'];
-          if (parsed && colors.indexOf(parsed.color) !== -1) {
-            document.documentElement.dataset.theme = parsed.color;
-          }
-          if (parsed && modes.indexOf(parsed.mode) !== -1) {
-            document.documentElement.dataset.mode = parsed.mode;
-          }
-        } catch (_) {}
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

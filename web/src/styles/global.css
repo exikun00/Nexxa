@@ -122,4 +122,27 @@
     background-color: var(--status-danger-bg);
     color: var(--status-danger-fg);
   }
+
+  .nexxa-mobile-drawer-panel {
+    transform: translate3d(-100%, 0, 0);
+    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 280ms;
+    will-change: transform;
+    visibility: hidden;
+    overscroll-behavior: contain;
+  }
+
+  .nexxa-mobile-drawer-panel[data-open="true"] {
+    transform: translate3d(0, 0, 0);
+    transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), visibility 0s linear 0s;
+    visibility: visible;
+  }
+
+  .nexxa-mobile-drawer-backdrop {
+    opacity: 0;
+    transition: opacity 220ms ease-out;
+  }
+
+  .nexxa-mobile-drawer-backdrop[data-open="true"] {
+    opacity: 1;
+  }
 }

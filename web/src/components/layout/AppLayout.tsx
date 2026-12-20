@@ -16,6 +16,7 @@ import { useI18n, type TranslationKey } from '../../i18n';
 import { NxaLogo } from '../ui/NxaLogo';
 import { UploadProgressMenu } from './UploadProgressMenu';
 import { PROJECT_META } from '../../config/projectMeta';
+import { lockBodyScroll } from '../../utils/bodyScrollLock';
 
 const navItems: Array<{ to: string; labelKey: TranslationKey; icon: typeof FolderOpen }> = [
   { to: '/files', labelKey: 'nav.files', icon: FolderOpen },
@@ -85,14 +86,10 @@ export function AppLayout({ children }: { children?: React.ReactNode }) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileMenuOpen]);
 
-  // Lock body scroll while mobile drawer is open and restore previous value on cleanup
+  // Lock body scroll while mobile drawer is open using shared reference-counted lock
   useEffect(() => {
     if (!mobileMenuOpen) return;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.body.style.overflow = previousOverflow;
-    };
+    return lockBodyScroll();
   }, [mobileMenuOpen]);
 
   // Auto-close mobile drawer when viewport crosses to desktop (>= 768px)
@@ -230,15 +227,15 @@ export function AppLayout({ children }: { children?: React.ReactNode }) {
         className={`fixed inset-0 z-40 md:hidden flex ${
           mobileMenuOpen ? 'pointer-events-auto' : 'pointer-events-none'
         }`}
+        style={{ overscrollBehavior: 'contain' }}
         aria-hidden={!mobileMenuOpen}
         inert={!mobileMenuOpen}
       >
         <div
           aria-hidden="true"
           data-testid="mobile-drawer-backdrop"
-          className={`absolute inset-0 transition-opacity duration-200 ease-out ${
-            mobileMenuOpen ? 'opacity-100' : 'opacity-0'
-          }`}
+          data-open={mobileMenuOpen ? 'true' : 'false'}
+          className="absolute inset-0 nexxa-mobile-drawer-backdrop"
           style={{ backgroundColor: 'rgba(15, 18, 28, 0.45)' }}
           onClick={() => setMobileMenuOpen(false)}
         />
@@ -248,12 +245,14 @@ export function AppLayout({ children }: { children?: React.ReactNode }) {
           aria-modal={mobileMenuOpen ? 'true' : undefined}
           aria-label={t('nav.mainNavigation')}
           aria-hidden={!mobileMenuOpen}
-          className={`relative w-64 max-w-[82vw] h-full flex flex-col shadow-xl will-change-transform transition-transform duration-250 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-            mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+          data-open={mobileMenuOpen ? 'true' : 'false'}
+          className={`relative w-64 max-w-[82vw] h-full flex flex-col nexxa-mobile-drawer-panel${
+            mobileMenuOpen ? ' shadow-xl' : ''
           }`}
           style={{
             backgroundColor: 'var(--bg-sidebar)',
             borderRight: '1px solid var(--border-subtle)',
+            overscrollBehavior: 'contain',
           }}
         >
           {renderSidebarContent(true)}
