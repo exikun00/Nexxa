@@ -6,6 +6,7 @@ import { CreateShareModal } from '../CreateShareModal';
 import { PublicSharePage } from '../PublicSharePage';
 import { SharesPage } from '../SharesPage';
 import { ThemeProvider } from '../../../hooks/useTheme';
+import { AuthProvider } from '../../../hooks/useAuth';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
 import { apiClient, ApiError } from '../../../api/apiClient';
@@ -274,8 +275,10 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
     const { container } = renderPublicShare('open-folder');
 
     expect(await screen.findByText('FotosViaje')).toBeInTheDocument();
-    expect(document.documentElement.getAttribute('data-theme')).toBe('sakura');
-    expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
+    await waitFor(() => {
+      expect(document.documentElement.getAttribute('data-theme')).toBe('sakura');
+      expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
+    });
     // Must use a Button (zero <a> tags in DOM so browser hover URL preview never appears)
     expect(container.querySelectorAll('a')).toHaveLength(0);
     const dlButton = screen.getByRole('button', { name: /descargar carpeta \(\.zip\)/i });
@@ -558,7 +561,8 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
     await user.type(expInput, '2027-06-15T14:30');
     await user.click(within(dialog).getByRole('button', { name: /guardar cambios/i }));
 
-    const expectedIso = new Date('2027-06-15T14:30').toISOString();
+    // Default preferences use timezone_offset_min = -240 (GMT-04:00), so 14:30 local -> 18:30Z
+    const expectedIso = '2027-06-15T18:30:00.000Z';
     await waitFor(() => {
       expect(patchSpy).toHaveBeenNthCalledWith(
         1,
@@ -588,5 +592,107 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
       );
     });
     expect(await screen.findByText(/sin expiración/i)).toBeInTheDocument();
+  });
+
+  it('converts expires_at using user prefs.timezone_offset_min in SharesPage edit modal and rejects invalid max_downloads', async () => {
+    vi.spyOn(apiClient, 'refreshSession').mockResolvedValue({
+      access_token: 'jwt-tz',
+      expires_in_seconds: 900,
+      user: {
+        id: 'u-tz',
+        username: 'angel',
+        must_change_password: false,
+        theme_color: 'periwinkle',
+        theme_mode: 'light',
+        locale: 'es_ES',
+        time_format: '24h',
+        timezone_offset_min: 120, // GMT+02:00
+        trash_retention_days: 30,
+        created_at: '2026-12-08T00:00:00Z',
+        updated_at: '2026-12-08T00:00:00Z',
+      },
+    });
+
+    const shareWithExpiry = {
+      id: 'sh-tz',
+      token: 'tok-tz',
+      url: '/s/tok-tz',
+      target_type: 'file' as const,
+      target_id: 'f-tz',
+      target_name: 'agenda.pdf',
+      has_password: false,
+      max_downloads: 3,
+      download_count: 0,
+      expires_at: '2027-06-15T12:30:00.000Z', // 14:30 in GMT+02:00
+      is_revoked: false,
+      created_at: '2026-12-08T09:00:00Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockResolvedValue({ items: [shareWithExpiry] });
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockImplementation(async (_path, body) => ({
+      ...shareWithExpiry,
+      ...(body as Partial<typeof shareWithExpiry>),
+    }));
+
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <SharesPage />
+          </AuthProvider>
+        </ThemeProvider>
+      </ToastProvider>
+    );
+
+    expect(await screen.findByText('agenda.pdf')).toBeInTheDocument();
+    // Wait until AuthProvider resolves GMT+02:00 preference (table shows 14:30)
+    await waitFor(() => {
+      expect(screen.getByText(/14:30/)).toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /editar enlace agenda\.pdf/i }));
+    const dialog = await screen.findByRole('dialog');
+    const expInput = within(dialog).getByLabelText(/^fecha de expiración \(opcional\)$/i) as HTMLInputElement;
+    // Matches the GMT+02:00 value displayed in the table
+    expect(expInput.value).toBe('2027-06-15T14:30');
+
+    // Reject invalid max_downloads (0, negative, decimal) without calling PATCH
+    const maxDlInput = within(dialog).getByLabelText(/límite máximo de descargas/i);
+    await user.clear(maxDlInput);
+    await user.type(maxDlInput, '0');
+    await user.click(within(dialog).getByRole('button', { name: /guardar cambios/i }));
+
+    expect(
+      await screen.findByText(/el límite de descargas debe ser un número mayor o igual a 1/i)
+    ).toBeInTheDocument();
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    await user.clear(maxDlInput);
+    await user.type(maxDlInput, '-4');
+    await user.click(within(dialog).getByRole('button', { name: /guardar cambios/i }));
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    await user.clear(maxDlInput);
+    await user.type(maxDlInput, '2.5');
+    await user.click(within(dialog).getByRole('button', { name: /guardar cambios/i }));
+    expect(patchSpy).not.toHaveBeenCalled();
+
+    // Valid integer + edited datetime in GMT+02:00 (16:45 -> 14:45Z) succeeds
+    await user.clear(maxDlInput);
+    await user.type(maxDlInput, '10');
+    await user.clear(expInput);
+    await user.type(expInput, '2027-06-15T16:45');
+    await user.click(within(dialog).getByRole('button', { name: /guardar cambios/i }));
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledWith(
+        '/shares/sh-tz',
+        expect.objectContaining({
+          max_downloads: 10,
+          expires_at: '2027-06-15T14:45:00.000Z',
+        })
+      );
+    });
   });
 });

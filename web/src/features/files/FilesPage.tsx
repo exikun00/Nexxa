@@ -1024,6 +1024,14 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
     e.stopPropagation();
     const extraction = extractFromDataTransfer(e.dataTransfer);
     void extraction.then((batch) => {
+      if (batch.skippedCount && batch.skippedCount > 0) {
+        notify(
+          batch.skippedCount === 1
+            ? t('files.droppedSkippedOne')
+            : t('files.droppedSkippedMany', { count: batch.skippedCount }),
+          'warning'
+        );
+      }
       if (batch.folders.length > 0 || batch.files.length > 0) {
         void enqueueBatchUpload(batch);
       }
@@ -1160,8 +1168,13 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
   };
 
   const executeBatchTransfer = useCallback(
-    async (mode: 'move' | 'copy', items: ClipboardItemRef[], targetFolderId: string | null): Promise<number> => {
+    async (
+      mode: 'move' | 'copy',
+      items: ClipboardItemRef[],
+      targetFolderId: string | null
+    ): Promise<{ okCount: number; succeededKeys: Set<string> }> => {
       let okCount = 0;
+      const succeededKeys = new Set<string>();
       let firstError: string | null = null;
       const movedItems: MoveHistoryItem[] = [];
       const copiedItems: CopyHistoryItem[] = [];
@@ -1171,6 +1184,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
           if (mode === 'move') {
             if (item.sourceFolderId === targetFolderId) {
               okCount += 1;
+              succeededKeys.add(itemKey(item.type, item.id));
               continue;
             }
             if (item.type === 'folder') {
@@ -1217,6 +1231,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
             }
           }
           okCount += 1;
+          succeededKeys.add(itemKey(item.type, item.id));
         } catch (err) {
           const msg =
             err instanceof ApiError ? err.message : err instanceof Error ? err.message : t('files.operationFailed');
@@ -1247,7 +1262,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
       }
 
       await loadContents({ silent: true });
-      return okCount;
+      return { okCount, succeededKeys };
     },
     [loadContents, notify, recordHistory, t]
   );
@@ -1315,8 +1330,8 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
         selectedKeys.has(itemKey(item.type, item.id))
       );
 
-      void executeBatchTransfer('move', draggedItems, targetFolder.id).then((movedCount) => {
-        if (movedCount > 0 && draggedWasSelected) {
+      void executeBatchTransfer('move', draggedItems, targetFolder.id).then(({ okCount }) => {
+        if (okCount > 0 && draggedWasSelected) {
           clearSelection();
         }
       });
@@ -1412,11 +1427,16 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
     if (!clipboard || clipboard.items.length === 0) return;
     const mode = clipboard.mode === 'cut' ? 'move' : 'copy';
     const items = clipboard.items;
-    const count = await executeBatchTransfer(mode, items, currentFolderId);
-    if (clipboard.mode === 'cut' && count > 0) {
-      clearClipboard();
+    const { succeededKeys } = await executeBatchTransfer(mode, items, currentFolderId);
+    if (clipboard.mode === 'cut' && succeededKeys.size > 0) {
+      const remaining = items.filter((item) => !succeededKeys.has(itemKey(item.type, item.id)));
+      if (remaining.length === 0) {
+        clearClipboard();
+      } else {
+        setClipboard({ mode: 'cut', items: remaining });
+      }
     }
-  }, [clipboard, currentFolderId, executeBatchTransfer, clearClipboard]);
+  }, [clipboard, currentFolderId, executeBatchTransfer, clearClipboard, setClipboard]);
 
   const requestDeleteSelection = useCallback(() => {
     if (selectedItems.length === 0) return;

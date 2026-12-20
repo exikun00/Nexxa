@@ -66,6 +66,8 @@ export const filesEs = {
   'files.copiedToClipboardMany': '{count} elementos copiados. Usa Ctrl+V para pegar.',
   'files.cutToClipboardOne': '"{name}" cortado. Ve al destino y usa Ctrl+V.',
   'files.cutToClipboardMany': '{count} elementos cortados. Ve al destino y usa Ctrl+V.',
+  'files.droppedSkippedOne': '1 elemento no pudo leerse al arrastrar y fue omitido.',
+  'files.droppedSkippedMany': '{count} elementos no pudieron leerse al arrastrar y fueron omitidos.',
 
   // Undo / Redo history
   'files.undoSuccess': 'Acción deshecha.',
@@ -308,6 +310,8 @@ export const filesEn: Record<FilesTranslationKey, string> = {
   'files.copiedToClipboardMany': '{count} items copied. Press Ctrl+V to paste.',
   'files.cutToClipboardOne': '"{name}" cut. Go to destination and press Ctrl+V.',
   'files.cutToClipboardMany': '{count} items cut. Go to destination and press Ctrl+V.',
+  'files.droppedSkippedOne': '1 dropped item could not be read and was skipped.',
+  'files.droppedSkippedMany': '{count} dropped items could not be read and were skipped.',
 
   // Undo / Redo history
   'files.undoSuccess': 'Action undone.',

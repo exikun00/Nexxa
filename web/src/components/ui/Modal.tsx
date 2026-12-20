@@ -4,6 +4,9 @@ import { X } from 'lucide-react';
 import { useI18n } from '../../i18n';
 import { lockBodyScroll } from '../../utils/bodyScrollLock';
 
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 interface ModalProps {
   open: boolean;
   onClose: () => void;
@@ -53,7 +56,47 @@ export function Modal({
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
+      const panel = panelRef.current;
+      if (panel && typeof document !== 'undefined') {
+        const dialogs = document.querySelectorAll('[role="dialog"]');
+        if (dialogs.length > 1) {
+          const topDialog = dialogs[dialogs.length - 1];
+          if (!topDialog.contains(panel)) return;
+        }
+      }
+
+      if (e.key === 'Escape') {
+        onClose();
+        return;
+      }
+
+      if (e.key === 'Tab' && panel) {
+        const focusables = Array.from(panel.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+          (el) => !el.hidden && el.getAttribute('aria-hidden') !== 'true'
+        );
+
+        if (focusables.length === 0) {
+          e.preventDefault();
+          panel.focus({ preventScroll: true });
+          return;
+        }
+
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+        if (e.shiftKey) {
+          if (!active || active === first || active === panel || !panel.contains(active)) {
+            e.preventDefault();
+            last.focus({ preventScroll: true });
+          }
+        } else {
+          if (!active || active === last || active === panel || !panel.contains(active)) {
+            e.preventDefault();
+            first.focus({ preventScroll: true });
+          }
+        }
+      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);

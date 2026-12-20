@@ -10,16 +10,51 @@ import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Badge, EmptyState, Spinner } from '../../components/ui/Badge';
 import { FileTypeIcon } from '../../components/icons/FileTypeIcon';
-import { formatDateTime } from '../../utils/formatDate';
+import { DEFAULT_DATE_PREFERENCES, formatDateTime } from '../../utils/formatDate';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import type { ShareLink } from '../../types/api';
 
-function isoToLocalDateTimeInput(iso: string | null): string {
+function resolveTimezoneOffsetMin(offsetMin?: number): number {
+  if (typeof offsetMin === 'number' && Number.isFinite(offsetMin)) {
+    return Math.max(-720, Math.min(840, Math.trunc(offsetMin)));
+  }
+  return DEFAULT_DATE_PREFERENCES.timezone_offset_min;
+}
+
+function isoToDateTimeInput(iso: string | null, offsetMin?: number): string {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
+  const shifted = new Date(d.getTime() + resolveTimezoneOffsetMin(offsetMin) * 60_000);
   const pad = (n: number) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
+}
+
+function dateTimeInputToIso(value: string, offsetMin?: number): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(utcMs);
+  if (
+    Number.isNaN(utcMs) ||
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  return new Date(utcMs - resolveTimezoneOffsetMin(offsetMin) * 60_000).toISOString();
 }
 
 export function SharesPage() {
@@ -119,7 +154,7 @@ export function SharesPage() {
   };
 
   const openEdit = (link: ShareLink) => {
-    const formattedExpires = isoToLocalDateTimeInput(link.expires_at);
+    const formattedExpires = isoToDateTimeInput(link.expires_at, prefs.timezone_offset_min);
     setEditLink(link);
     setNewPassword('');
     setClearPassword(false);
@@ -133,8 +168,19 @@ export function SharesPage() {
     e.preventDefault();
     if (!editLink) return;
 
+    const trimmedMaxDownloads = maxDownloads.trim();
+    let parsedMaxDownloads: number | null = null;
+    if (trimmedMaxDownloads !== '') {
+      const parsed = Number.parseInt(trimmedMaxDownloads, 10);
+      if (!/^\d+$/.test(trimmedMaxDownloads) || !Number.isFinite(parsed) || parsed < 1) {
+        notify(t('shares.maxDownloadsError'), 'danger');
+        return;
+      }
+      parsedMaxDownloads = parsed;
+    }
+
     const payload: Record<string, unknown> = {
-      max_downloads: maxDownloads.trim() ? Number.parseInt(maxDownloads, 10) : null,
+      max_downloads: parsedMaxDownloads,
     };
     if (clearPassword) {
       payload.clear_password = true;
@@ -149,12 +195,12 @@ export function SharesPage() {
       if (trimmedExpires === '') {
         payload.expires_at = null;
       } else {
-        const dt = new Date(trimmedExpires);
-        if (Number.isNaN(dt.getTime())) {
+        const iso = dateTimeInputToIso(trimmedExpires, prefs.timezone_offset_min);
+        if (!iso) {
           notify(t('shares.invalidExpirationError'), 'danger');
           return;
         }
-        payload.expires_at = dt.toISOString();
+        payload.expires_at = iso;
       }
     }
 
@@ -296,7 +342,7 @@ export function SharesPage() {
       )}
 
       <Modal open={Boolean(editLink)} onClose={() => setEditLink(null)} title={t('shares.editModalTitle')}>
-        <form onSubmit={(e) => void handleSaveEdit(e)} className="flex flex-col gap-4">
+        <form noValidate onSubmit={(e) => void handleSaveEdit(e)} className="flex flex-col gap-4">
           {editLink?.has_password && (
             <label className="flex items-center gap-2 text-sm cursor-pointer">
               <input

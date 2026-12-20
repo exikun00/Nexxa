@@ -1,6 +1,12 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { X } from 'lucide-react';
-import { useI18n } from '../../i18n';
+import {
+  getCachedLocale,
+  LOCALE_CHANGED_EVENT,
+  translate,
+  useOptionalI18n,
+} from '../../i18n';
+import { normalizeLocale, type SupportedLocale } from '../../utils/formatDate';
 
 type ToastTone = 'info' | 'success' | 'warning' | 'danger';
 
@@ -19,8 +25,22 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 let nextToastId = 1;
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
-  const { t } = useI18n();
+  const i18nCtx = useOptionalI18n();
+  const [cachedLocale, setCachedLocale] = useState<SupportedLocale>(() => getCachedLocale());
   const [toasts, setToasts] = useState<ToastItem[]>([]);
+
+  useEffect(() => {
+    const onLocaleChanged = (event: Event) => {
+      const detail = event instanceof CustomEvent ? (event.detail as string | undefined) : undefined;
+      setCachedLocale(detail ? normalizeLocale(detail) : getCachedLocale());
+    };
+    window.addEventListener(LOCALE_CHANGED_EVENT, onLocaleChanged);
+    return () => window.removeEventListener(LOCALE_CHANGED_EVENT, onLocaleChanged);
+  }, []);
+
+  const closeNotificationLabel = i18nCtx
+    ? i18nCtx.t('common.closeNotification')
+    : translate(cachedLocale, 'common.closeNotification');
 
   const dismiss = useCallback((id: number) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -28,6 +48,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
 
   const notify = useCallback(
     (message: string, tone: ToastTone = 'info') => {
+      const nextLocale = getCachedLocale();
+      setCachedLocale((prev) => (prev === nextLocale ? prev : nextLocale));
       const id = nextToastId++;
       setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
       window.setTimeout(() => dismiss(id), 4000);
@@ -80,7 +102,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
             <button
               type="button"
               onClick={() => dismiss(item.id)}
-              aria-label={t('common.closeNotification')}
+              aria-label={closeNotificationLabel}
               className="opacity-70 hover:opacity-100 cursor-pointer"
             >
               <X className="h-4 w-4" strokeWidth={1.75} />
