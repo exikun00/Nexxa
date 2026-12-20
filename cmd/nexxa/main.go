@@ -155,6 +155,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	fileSvc.SetStorageService(storageSvc)
 	fileSvc.SetThumbnailScheduler(thumbMgr)
 	fileSvc.SetEventHub(eventHub)
+	fileSvc.SetShareRepository(shareRepo)
 	trashSvc := service.NewTrashService(trashRepo, blobStore, cfg.TrashRetentionDays, cfg.MaxTextEditBytes())
 	trashSvc.SetThumbnailCleaner(thumbMgr)
 	trashSvc.SetUserRepository(userRepo)

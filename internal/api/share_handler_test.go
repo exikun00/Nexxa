@@ -47,6 +47,7 @@ func setupShareAPITest(t *testing.T, unlockLimit int) (chi.Router, string) {
 	userRepo := repository.NewUserRepository(db)
 	authSvc := service.NewAuthService(userRepo, repository.NewSessionRepository(db), hasher, tm)
 	fileSvc := service.NewFileService(folderRepo, fileRepo, blobs, 10<<20, 1<<20)
+	fileSvc.SetShareRepository(shareRepo)
 	trashSvc := service.NewTrashService(repository.NewTrashRepository(db), blobs, 30, 1<<20)
 	shareSvc := service.NewShareService(shareRepo, fileRepo, folderRepo, userRepo, blobs, hasher, tm)
 
@@ -230,12 +231,13 @@ func TestPublicShareFolderZIPUnlockAndRateLimitHTTP(t *testing.T) {
 	}
 }
 
-func TestPublicShareHTTPRangeProbeAndCookieUnlock(t *testing.T) {
-	router, token := setupShareAPITest(t, 5)
+func TestPublicShareHTTPRangeHardeningCookieUnlockAndPasswordInvalidation(t *testing.T) {
+	router, token := setupShareAPITest(t, 20)
 
+	const payload = "0123456789abcdefghijklmnopqrstuvwxyz"
 	fileRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/text", map[string]any{
 		"name":    "guia.txt",
-		"content": "0123456789abcdefghijklmnopqrstuvwxyz",
+		"content": payload,
 	}, token)
 	if fileRec.Code != http.StatusCreated {
 		t.Fatalf("create file status = %d", fileRec.Code)
@@ -243,6 +245,7 @@ func TestPublicShareHTTPRangeProbeAndCookieUnlock(t *testing.T) {
 	var f domain.File
 	_ = json.Unmarshal(fileRec.Body.Bytes(), &f)
 
+	// 1. max_downloads=1 with password: Range: bytes=-999999 MUST NOT bypass quota.
 	shareRec := doJSONReq(t, router, http.MethodPost, "/api/v1/shares", map[string]any{
 		"target_type":   "file",
 		"target_id":     f.ID,
@@ -272,31 +275,180 @@ func TestPublicShareHTTPRangeProbeAndCookieUnlock(t *testing.T) {
 		t.Fatalf("expected HttpOnly %s cookie, got %+v", shareUnlockCookieName, unlockRec.Result().Cookies())
 	}
 
-	// 1. 2-byte Range probe using HttpOnly cookie must succeed (206) without exhausting max_downloads=1.
-	probeReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+link.Token+"/download", nil)
-	probeReq.AddCookie(unlockCookie)
-	probeReq.Header.Set("Range", "bytes=0-1")
-	probeRec := httptest.NewRecorder()
-	router.ServeHTTP(probeRec, probeReq)
-	if probeRec.Code != http.StatusPartialContent || probeRec.Body.String() != "01" {
-		t.Fatalf("range probe status=%d body=%q, want 206 '01'", probeRec.Code, probeRec.Body.String())
+	// HEAD must not be allowed and must not consume quota.
+	headReq := httptest.NewRequest(http.MethodHead, "/api/v1/public/shares/"+link.Token+"/download", nil)
+	headReq.AddCookie(unlockCookie)
+	headRec := httptest.NewRecorder()
+	router.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("HEAD download status = %d, want 405", headRec.Code)
 	}
 
-	// 2. Full download via HttpOnly cookie succeeds (200) and consumes the 1 allowed download.
-	fullReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+link.Token+"/download", nil)
-	fullReq.AddCookie(unlockCookie)
-	fullRec := httptest.NewRecorder()
-	router.ServeHTTP(fullRec, fullReq)
-	if fullRec.Code != http.StatusOK || fullRec.Body.String() != "0123456789abcdefghijklmnopqrstuvwxyz" {
-		t.Fatalf("full download status=%d body=%q", fullRec.Code, fullRec.Body.String())
+	// Suffix Range bypass attempt (bytes=-999999) receives full 200 OK, Accept-Ranges: none, and consumes quota.
+	suffixReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+link.Token+"/download", nil)
+	suffixReq.AddCookie(unlockCookie)
+	suffixReq.Header.Set("Range", "bytes=-999999")
+	suffixRec := httptest.NewRecorder()
+	router.ServeHTTP(suffixRec, suffixReq)
+	if suffixRec.Code != http.StatusOK || suffixRec.Body.String() != payload {
+		t.Fatalf("suffix range on limited share status=%d body=%q, want 200 full payload", suffixRec.Code, suffixRec.Body.String())
+	}
+	if ar := suffixRec.Header().Get("Accept-Ranges"); ar != "none" {
+		t.Fatalf("Accept-Ranges = %q, want 'none'", ar)
 	}
 
-	// 3. Second full download returns 410 Gone.
+	// Second attempt (with or without Range) must return 410 Gone.
 	secondReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+link.Token+"/download", nil)
 	secondReq.AddCookie(unlockCookie)
+	secondReq.Header.Set("Range", "bytes=-999999")
 	secondRec := httptest.NewRecorder()
 	router.ServeHTTP(secondRec, secondReq)
 	if secondRec.Code != http.StatusGone {
-		t.Fatalf("second download status = %d, want 410", secondRec.Code)
+		t.Fatalf("second download after suffix range status = %d, want 410", secondRec.Code)
+	}
+
+	// 2. max_downloads=1: bytes=0-1 + bytes=2- MUST NOT bypass quota.
+	splitRec := doJSONReq(t, router, http.MethodPost, "/api/v1/shares", map[string]any{
+		"target_type":   "file",
+		"target_id":     f.ID,
+		"max_downloads": 1,
+	}, token)
+	if splitRec.Code != http.StatusCreated {
+		t.Fatalf("create split share status = %d", splitRec.Code)
+	}
+	var splitLink service.ShareLinkView
+	_ = json.Unmarshal(splitRec.Body.Bytes(), &splitLink)
+
+	part1Req := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+splitLink.Token+"/download", nil)
+	part1Req.Header.Set("Range", "bytes=0-1")
+	part1Rec := httptest.NewRecorder()
+	router.ServeHTTP(part1Rec, part1Req)
+	if part1Rec.Code != http.StatusOK || part1Rec.Body.String() != payload {
+		t.Fatalf("bytes=0-1 on limited share status=%d body=%q, want 200 full payload", part1Rec.Code, part1Rec.Body.String())
+	}
+	if ar := part1Rec.Header().Get("Accept-Ranges"); ar != "none" {
+		t.Fatalf("Accept-Ranges = %q, want 'none'", ar)
+	}
+
+	part2Req := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+splitLink.Token+"/download", nil)
+	part2Req.Header.Set("Range", "bytes=2-")
+	part2Rec := httptest.NewRecorder()
+	router.ServeHTTP(part2Rec, part2Req)
+	if part2Rec.Code != http.StatusGone {
+		t.Fatalf("bytes=2- after bytes=0-1 status = %d, want 410", part2Rec.Code)
+	}
+
+	// 3. Unlimited share (max_downloads == nil) preserves full Range support (206 Partial Content).
+	unlimRec := doJSONReq(t, router, http.MethodPost, "/api/v1/shares", map[string]any{
+		"target_type": "file",
+		"target_id":   f.ID,
+	}, token)
+	if unlimRec.Code != http.StatusCreated {
+		t.Fatalf("create unlimited share status = %d", unlimRec.Code)
+	}
+	var unlimLink service.ShareLinkView
+	_ = json.Unmarshal(unlimRec.Body.Bytes(), &unlimLink)
+
+	r1 := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+unlimLink.Token+"/download", nil)
+	r1.Header.Set("Range", "bytes=0-1")
+	r1Rec := httptest.NewRecorder()
+	router.ServeHTTP(r1Rec, r1)
+	if r1Rec.Code != http.StatusPartialContent || r1Rec.Body.String() != "01" {
+		t.Fatalf("unlimited range bytes=0-1 status=%d body=%q, want 206 '01'", r1Rec.Code, r1Rec.Body.String())
+	}
+
+	r2 := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+unlimLink.Token+"/download", nil)
+	r2.Header.Set("Range", "bytes=2-5")
+	r2Rec := httptest.NewRecorder()
+	router.ServeHTTP(r2Rec, r2)
+	if r2Rec.Code != http.StatusPartialContent || r2Rec.Body.String() != "2345" {
+		t.Fatalf("unlimited range bytes=2-5 status=%d body=%q, want 206 '2345'", r2Rec.Code, r2Rec.Body.String())
+	}
+
+	// 4. Changing password via PATCH /api/v1/shares/{id} immediately invalidates prior unlock token & cookie.
+	pwShareRec := doJSONReq(t, router, http.MethodPost, "/api/v1/shares", map[string]any{
+		"target_type": "file",
+		"target_id":   f.ID,
+		"password":    "PassInicial1",
+	}, token)
+	if pwShareRec.Code != http.StatusCreated {
+		t.Fatalf("create pw share status = %d", pwShareRec.Code)
+	}
+	var pwLink service.ShareLinkView
+	_ = json.Unmarshal(pwShareRec.Body.Bytes(), &pwLink)
+
+	uOldRec := doJSONReq(t, router, http.MethodPost, "/api/v1/public/shares/"+pwLink.Token+"/unlock", map[string]any{
+		"password": "PassInicial1",
+	}, "")
+	if uOldRec.Code != http.StatusOK {
+		t.Fatalf("unlock old password status = %d", uOldRec.Code)
+	}
+	var uOld service.UnlockShareResult
+	_ = json.Unmarshal(uOldRec.Body.Bytes(), &uOld)
+	var oldCookie *http.Cookie
+	for _, c := range uOldRec.Result().Cookies() {
+		if c.Name == shareUnlockCookieName {
+			oldCookie = c
+		}
+	}
+
+	patchRec := doJSONReq(t, router, http.MethodPatch, "/api/v1/shares/"+pwLink.ID, map[string]any{
+		"password": "PassCambiada2",
+	}, token)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("patch share password status = %d, body = %s", patchRec.Code, patchRec.Body.String())
+	}
+
+	// Prior header token fails with 401.
+	oldHdrReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+pwLink.Token+"/download", nil)
+	oldHdrReq.Header.Set("X-Share-Unlock-Token", uOld.UnlockToken)
+	oldHdrRec := httptest.NewRecorder()
+	router.ServeHTTP(oldHdrRec, oldHdrReq)
+	if oldHdrRec.Code != http.StatusUnauthorized {
+		t.Fatalf("download with old unlock header after password change status = %d, want 401", oldHdrRec.Code)
+	}
+
+	// Prior cookie also fails with 401.
+	oldCkReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+pwLink.Token+"/download", nil)
+	oldCkReq.AddCookie(oldCookie)
+	oldCkRec := httptest.NewRecorder()
+	router.ServeHTTP(oldCkRec, oldCkReq)
+	if oldCkRec.Code != http.StatusUnauthorized {
+		t.Fatalf("download with old unlock cookie after password change status = %d, want 401", oldCkRec.Code)
+	}
+
+	// Unlocking with the new password succeeds.
+	uNewRec := doJSONReq(t, router, http.MethodPost, "/api/v1/public/shares/"+pwLink.Token+"/unlock", map[string]any{
+		"password": "PassCambiada2",
+	}, "")
+	if uNewRec.Code != http.StatusOK {
+		t.Fatalf("unlock new password status = %d", uNewRec.Code)
+	}
+	var uNew service.UnlockShareResult
+	_ = json.Unmarshal(uNewRec.Body.Bytes(), &uNew)
+
+	newDlReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+pwLink.Token+"/download", nil)
+	newDlReq.Header.Set("X-Share-Unlock-Token", uNew.UnlockToken)
+	newDlRec := httptest.NewRecorder()
+	router.ServeHTTP(newDlRec, newDlReq)
+	if newDlRec.Code != http.StatusOK || newDlRec.Body.String() != payload {
+		t.Fatalf("download with new unlock token status=%d body=%q", newDlRec.Code, newDlRec.Body.String())
+	}
+
+	// 5. Soft-deleting file revokes its shares immediately and restoring from Trash does NOT resurrect them.
+	delRec := doJSONReq(t, router, http.MethodDelete, "/api/v1/files/"+f.ID, nil, token)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("delete file status = %d", delRec.Code)
+	}
+	restoreRec := doJSONReq(t, router, http.MethodPost, "/api/v1/trash/restore", map[string]any{
+		"item_type": "file",
+		"item_id":   f.ID,
+	}, token)
+	if restoreRec.Code != http.StatusOK {
+		t.Fatalf("restore file status = %d, body = %s", restoreRec.Code, restoreRec.Body.String())
+	}
+	afterRestoreInsp := doJSONReq(t, router, http.MethodGet, "/api/v1/public/shares/"+unlimLink.Token, nil, "")
+	if afterRestoreInsp.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for previously shared link after trash+restore, got %d", afterRestoreInsp.Code)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -291,6 +292,15 @@ func (h *shareHandler) handleUnlockPublicShare(w http.ResponseWriter, r *http.Re
 }
 
 func (h *shareHandler) handleDownloadPublicShare(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		WriteError(w, domain.NewError(
+			http.StatusMethodNotAllowed,
+			domain.ErrCodeValidation,
+			"Método HTTP no permitido para esta ruta.",
+		))
+		return
+	}
+
 	token := chi.URLParam(r, "token")
 
 	// Prefer explicit header or HttpOnly unlock cookie over legacy query parameter.
@@ -316,12 +326,37 @@ func (h *shareHandler) handleDownloadPublicShare(w http.ResponseWriter, r *http.
 		w.Header().Set("Content-Disposition", formatContentDisposition("attachment", prepared.File.Name))
 		w.Header().Set("Content-Type", prepared.File.MimeType)
 		w.Header().Set("ETag", `"`+prepared.File.SHA256+`"`)
+		if prepared.DisableRange {
+			info, err := prepared.BlobFile.Stat()
+			if err != nil {
+				WriteError(w, err)
+				return
+			}
+			w.Header().Set("Accept-Ranges", "none")
+			w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+			w.WriteHeader(http.StatusOK)
+			if _, err := io.Copy(w, prepared.BlobFile); err != nil {
+				logger := h.logger
+				if logger == nil {
+					logger = slog.Default()
+				}
+				logger.Error("shared file download streaming failed",
+					"token", token,
+					"file_id", prepared.File.ID,
+					"error", err,
+				)
+			}
+			return
+		}
 		http.ServeContent(w, r, prepared.File.Name, prepared.File.UpdatedAt, prepared.BlobFile)
 
 	case domain.ShareTargetFolder:
 		zipFilename := prepared.FolderName + ".zip"
 		w.Header().Set("Content-Type", "application/zip")
 		w.Header().Set("Content-Disposition", formatContentDisposition("attachment", zipFilename))
+		if prepared.DisableRange {
+			w.Header().Set("Accept-Ranges", "none")
+		}
 		w.WriteHeader(http.StatusOK)
 		if err := prepared.StreamZIP(w); err != nil {
 			logger := h.logger

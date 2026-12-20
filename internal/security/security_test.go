@@ -101,6 +101,73 @@ func TestTokenManagerIssueParseAndExpiration(t *testing.T) {
 	}
 }
 
+func TestShareUnlockTokenPasswordFingerprintBinding(t *testing.T) {
+	secret := "0123456789abcdef0123456789abcdef"
+	tm, err := NewTokenManager(secret, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager error: %v", err)
+	}
+
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	tm.nowFn = func() time.Time { return now }
+
+	hashA := "$argon2id$v=19$m=65536,t=3,p=2$saltA$hashA"
+	hashB := "$argon2id$v=19$m=65536,t=3,p=2$saltB$hashB"
+
+	fpA := PasswordHashFingerprint(hashA)
+	fpB := PasswordHashFingerprint(hashB)
+	if len(fpA) != 32 || len(fpB) != 32 || fpA == fpB {
+		t.Fatalf("unexpected password hash fingerprints: fpA=%q fpB=%q", fpA, fpB)
+	}
+	if PasswordHashFingerprint("") != "" {
+		t.Fatalf("expected empty fingerprint for empty hash")
+	}
+
+	tok, err := tm.IssueShareUnlockToken("share-1", "link-tok-1", hashA, ShareUnlockTokenTTL)
+	if err != nil {
+		t.Fatalf("IssueShareUnlockToken: %v", err)
+	}
+
+	// Valid against matching shareID, linkToken, and password hash.
+	if err := tm.VerifyShareUnlockToken(tok, "share-1", "link-tok-1", hashA); err != nil {
+		t.Fatalf("expected valid share unlock token, got: %v", err)
+	}
+
+	// Changing password hash immediately invalidates prior unlock token.
+	if err := tm.VerifyShareUnlockToken(tok, "share-1", "link-tok-1", hashB); err == nil {
+		t.Fatalf("expected error when password hash changed")
+	}
+
+	// Wrong shareID or linkToken fails.
+	if err := tm.VerifyShareUnlockToken(tok, "share-2", "link-tok-1", hashA); err == nil {
+		t.Fatalf("expected error for wrong shareID")
+	}
+	if err := tm.VerifyShareUnlockToken(tok, "share-1", "link-tok-2", hashA); err == nil {
+		t.Fatalf("expected error for wrong linkToken")
+	}
+
+	// Empty expected hash or token issued without password hash must be rejected.
+	if err := tm.VerifyShareUnlockToken(tok, "share-1", "link-tok-1", ""); err == nil {
+		t.Fatalf("expected error for empty expected password hash")
+	}
+	emptyHashTok, err := tm.IssueShareUnlockToken("share-1", "link-tok-1", "", ShareUnlockTokenTTL)
+	if err != nil {
+		t.Fatalf("IssueShareUnlockToken empty hash: %v", err)
+	}
+	if err := tm.VerifyShareUnlockToken(emptyHashTok, "share-1", "link-tok-1", hashA); err == nil {
+		t.Fatalf("expected token without password fingerprint to be rejected")
+	}
+	if err := tm.VerifyShareUnlockToken(emptyHashTok, "share-1", "link-tok-1", ""); err == nil {
+		t.Fatalf("expected empty-hash token to be rejected even with empty expected hash")
+	}
+
+	// Expired unlock token must fail.
+	tm.nowFn = func() time.Time { return now.Add(ShareUnlockTokenTTL + time.Second) }
+	if err := tm.VerifyShareUnlockToken(tok, "share-1", "link-tok-1", hashA); err == nil {
+		t.Fatalf("expected error for expired unlock token")
+	}
+}
+
 func TestOpaqueTokenAndHash(t *testing.T) {
 	t1, err := GenerateOpaqueToken(32)
 	if err != nil {

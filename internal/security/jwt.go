@@ -1,6 +1,9 @@
 package security
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -22,10 +25,21 @@ type AccessClaims struct {
 
 // ShareUnlockClaims holds signed ephemeral JWT claims authorizing download of a password-protected share.
 type ShareUnlockClaims struct {
-	Purpose   string `json:"pur"`
-	ShareID   string `json:"shid"`
-	LinkToken string `json:"ltok"`
+	Purpose             string `json:"pur"`
+	ShareID             string `json:"shid"`
+	LinkToken           string `json:"ltok"`
+	PasswordFingerprint string `json:"pwf"`
 	jwt.RegisteredClaims
+}
+
+// PasswordHashFingerprint derives a non-reversible truncated SHA-256 hex fingerprint
+// (first 16 bytes / 32 hex chars) of a share password hash for binding ephemeral unlock tokens.
+func PasswordHashFingerprint(passwordHash string) string {
+	if passwordHash == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(passwordHash))
+	return hex.EncodeToString(sum[:16])
 }
 
 // TokenManager issues and validates HS256 JWT access tokens and ephemeral share unlock tokens.
@@ -100,16 +114,18 @@ func (m *TokenManager) ParseAccessToken(tokenStr string) (AccessClaims, error) {
 	return claims, nil
 }
 
-// IssueShareUnlockToken signs an ephemeral HS256 token bound strictly to a specific shareID and linkToken.
-func (m *TokenManager) IssueShareUnlockToken(shareID, linkToken string, ttl time.Duration) (string, error) {
+// IssueShareUnlockToken signs an ephemeral HS256 token bound strictly to a specific shareID,
+// linkToken, and current passwordHash fingerprint.
+func (m *TokenManager) IssueShareUnlockToken(shareID, linkToken, passwordHash string, ttl time.Duration) (string, error) {
 	if ttl <= 0 {
 		ttl = ShareUnlockTokenTTL
 	}
 	now := m.nowFn().UTC()
 	claims := ShareUnlockClaims{
-		Purpose:   "share_unlock",
-		ShareID:   shareID,
-		LinkToken: linkToken,
+		Purpose:             "share_unlock",
+		ShareID:             shareID,
+		LinkToken:           linkToken,
+		PasswordFingerprint: PasswordHashFingerprint(passwordHash),
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(ttl)),
@@ -123,8 +139,9 @@ func (m *TokenManager) IssueShareUnlockToken(shareID, linkToken string, ttl time
 	return signed, nil
 }
 
-// VerifyShareUnlockToken validates an ephemeral unlock token against expectedShareID and expectedLinkToken.
-func (m *TokenManager) VerifyShareUnlockToken(rawToken, expectedShareID, expectedLinkToken string) error {
+// VerifyShareUnlockToken validates an ephemeral unlock token against expectedShareID,
+// expectedLinkToken, and expectedPasswordHash using constant-time fingerprint comparison.
+func (m *TokenManager) VerifyShareUnlockToken(rawToken, expectedShareID, expectedLinkToken, expectedPasswordHash string) error {
 	if rawToken == "" {
 		return errors.New("missing share unlock token")
 	}
@@ -146,6 +163,11 @@ func (m *TokenManager) VerifyShareUnlockToken(rawToken, expectedShareID, expecte
 	}
 	if !parsed.Valid || claims.Purpose != "share_unlock" || claims.ShareID != expectedShareID || claims.LinkToken != expectedLinkToken {
 		return errors.New("invalid share unlock token")
+	}
+	expectedPWF := PasswordHashFingerprint(expectedPasswordHash)
+	if expectedPWF == "" || claims.PasswordFingerprint == "" ||
+		subtle.ConstantTimeCompare([]byte(claims.PasswordFingerprint), []byte(expectedPWF)) != 1 {
+		return errors.New("share unlock token password fingerprint mismatch")
 	}
 	return nil
 }

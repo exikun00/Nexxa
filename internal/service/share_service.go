@@ -86,11 +86,12 @@ type UpdateShareInput struct {
 
 // PreparedShareDownload holds either an open file blob or a streaming ZIP generator for a folder.
 type PreparedShareDownload struct {
-	TargetType domain.ShareTargetType
-	File       *domain.File
-	BlobFile   *os.File
-	FolderName string
-	StreamZIP  func(w io.Writer) error
+	TargetType   domain.ShareTargetType
+	File         *domain.File
+	BlobFile     *os.File
+	FolderName   string
+	StreamZIP    func(w io.Writer) error
+	DisableRange bool
 }
 
 // ShareService manages private CRUD and public inspection/unlock/download for shared files and folders.
@@ -396,8 +397,10 @@ func (s *ShareService) UnlockPublic(ctx context.Context, token, password string)
 		return UnlockShareResult{}, err
 	}
 
+	var passwordHash string
 	if link.PasswordHash != nil {
-		ok, err := s.hasher.Verify(password, *link.PasswordHash)
+		passwordHash = *link.PasswordHash
+		ok, err := s.hasher.Verify(password, passwordHash)
 		if err != nil || !ok {
 			return UnlockShareResult{}, domain.NewError(
 				http.StatusUnauthorized,
@@ -412,7 +415,7 @@ func (s *ShareService) UnlockPublic(ctx context.Context, token, password string)
 		return UnlockShareResult{}, err
 	}
 
-	unlockTok, err := s.tokens.IssueShareUnlockToken(link.ID, link.Token, security.ShareUnlockTokenTTL)
+	unlockTok, err := s.tokens.IssueShareUnlockToken(link.ID, link.Token, passwordHash, security.ShareUnlockTokenTTL)
 	if err != nil {
 		return UnlockShareResult{}, err
 	}
@@ -430,9 +433,11 @@ func (s *ShareService) PrepareDownload(ctx context.Context, token, unlockToken s
 	return s.PrepareDownloadWithRange(ctx, token, unlockToken, "")
 }
 
-// PrepareDownloadWithRange behaves like PrepareDownload but inspects the HTTP Range header
-// so mid-file range chunks and 1-2 byte range probes do not consume max_downloads repeatedly,
-// and only increments download_count after confirming the blob opens cleanly.
+// PrepareDownloadWithRange behaves like PrepareDownload.
+// When link.MaxDownloads != nil, Range partial transfers are disabled (DisableRange=true) and every
+// download atomically consumes 1 download after confirming the blob opens cleanly, closing all
+// Range-based max_downloads bypasses. When link.MaxDownloads == nil, Range transfers remain enabled
+// and only full or initial range requests increment the download counter.
 func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlockToken, rangeHeader string) (*PreparedShareDownload, error) {
 	link, err := s.validateActiveShare(ctx, token)
 	if err != nil {
@@ -440,7 +445,7 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 	}
 
 	if link.PasswordHash != nil {
-		if err := s.tokens.VerifyShareUnlockToken(unlockToken, link.ID, link.Token); err != nil {
+		if err := s.tokens.VerifyShareUnlockToken(unlockToken, link.ID, link.Token, *link.PasswordHash); err != nil {
 			return nil, domain.NewError(
 				http.StatusUnauthorized,
 				domain.ErrCodeUnauthorized,
@@ -448,6 +453,8 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 			)
 		}
 	}
+
+	disableRange := link.MaxDownloads != nil
 
 	switch link.TargetType {
 	case domain.ShareTargetFile:
@@ -465,7 +472,7 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 			return nil, err
 		}
 
-		if shouldCountShareDownload(rangeHeader) {
+		if disableRange || shouldCountShareDownload(rangeHeader) {
 			ok, err := s.shares.IncrementDownloadCountAtomic(ctx, link.ID, s.nowFn().UTC())
 			if err != nil {
 				_ = blobFile.Close()
@@ -478,9 +485,10 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 		}
 
 		return &PreparedShareDownload{
-			TargetType: domain.ShareTargetFile,
-			File:       &file,
-			BlobFile:   blobFile,
+			TargetType:   domain.ShareTargetFile,
+			File:         &file,
+			BlobFile:     blobFile,
+			DisableRange: disableRange,
 		}, nil
 
 	case domain.ShareTargetFolder:
@@ -502,8 +510,9 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 
 		rootFolder := folders[0]
 		return &PreparedShareDownload{
-			TargetType: domain.ShareTargetFolder,
-			FolderName: rootFolder.Name,
+			TargetType:   domain.ShareTargetFolder,
+			FolderName:   rootFolder.Name,
+			DisableRange: disableRange,
 			StreamZIP: func(w io.Writer) error {
 				return s.streamFolderZIP(w, folders, files)
 			},

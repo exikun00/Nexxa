@@ -22,6 +22,7 @@ type Janitor struct {
 	interval         time.Duration
 	initialDelay     time.Duration
 	orphanBlobMinAge time.Duration
+	shareRetention   time.Duration
 	nowFn            func() time.Time
 	wg               sync.WaitGroup
 }
@@ -44,6 +45,7 @@ func NewJanitor(
 		interval:         time.Hour,
 		initialDelay:     time.Minute,
 		orphanBlobMinAge: time.Hour,
+		shareRetention:   24 * time.Hour,
 		nowFn:            time.Now,
 	}
 }
@@ -101,6 +103,13 @@ func (j *Janitor) RunOnce(ctx context.Context) {
 			j.logger.Error("janitor orphaned share link cleanup failed", "error", err)
 		} else if deleted > 0 {
 			j.logger.Info("janitor cleaned orphaned share links", "shares_deleted", deleted)
+		}
+		staleCutoff := j.nowFn().UTC().Add(-j.shareRetention)
+		staleDeleted, err := j.shares.DeleteExpiredOrExhausted(ctx, staleCutoff)
+		if err != nil {
+			j.logger.Error("janitor expired share link cleanup failed", "error", err)
+		} else if staleDeleted > 0 {
+			j.logger.Info("janitor cleaned expired or exhausted share links", "shares_deleted", staleDeleted)
 		}
 	}
 

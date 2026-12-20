@@ -258,17 +258,100 @@ func (r *ShareRepository) RevokeAllByOwner(ctx context.Context, ownerID string, 
 	return tokens, nil
 }
 
-// DeleteOrphaned permanently deletes share links whose target file or folder no longer exists.
+// RevokeByFolderSubtree permanently deletes all share links owned by ownerID pointing to
+// rootFolderID, any descendant folder in its subtree, or any file belonging to that subtree,
+// and returns the deleted public tokens.
+func (r *ShareRepository) RevokeByFolderSubtree(ctx context.Context, ownerID, rootFolderID string) ([]string, error) {
+	tx, err := r.db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin delete shares by folder subtree tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	rows, err := tx.QueryContext(
+		ctx,
+		`WITH RECURSIVE sub(id, depth) AS (
+			SELECT id, 0 FROM folders WHERE id = ? AND owner_id = ?
+			UNION ALL
+			SELECT f.id, s.depth + 1
+			FROM folders f
+			JOIN sub s ON f.parent_id = s.id
+			WHERE f.owner_id = ? AND s.depth < 128
+		)
+		SELECT id, token FROM share_links
+		WHERE owner_id = ?
+		  AND (
+			(target_type = 'folder' AND target_id IN (SELECT id FROM sub))
+			OR (target_type = 'file' AND target_id IN (
+				SELECT id FROM files
+				WHERE owner_id = ?
+				  AND (folder_id IN (SELECT id FROM sub) OR trashed_by_folder_id = ?)
+			))
+		  )`,
+		rootFolderID, ownerID, ownerID, ownerID, ownerID, rootFolderID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query shares by folder subtree: %w", err)
+	}
+
+	var (
+		ids    []string
+		tokens []string
+	)
+	for rows.Next() {
+		var id, tok string
+		if err := rows.Scan(&id, &tok); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+		tokens = append(tokens, tok)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	for _, id := range ids {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM share_links WHERE id = ? AND owner_id = ?`, id, ownerID); err != nil {
+			return nil, fmt.Errorf("delete share link %s for folder subtree: %w", id, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+// DeleteOrphaned permanently deletes share links whose target file or folder no longer exists or is in Trash.
 func (r *ShareRepository) DeleteOrphaned(ctx context.Context) (int64, error) {
 	res, err := r.db.Writer().ExecContext(
 		ctx,
 		`DELETE FROM share_links
 		 WHERE is_revoked = 1
-		    OR (target_type = 'file' AND target_id NOT IN (SELECT id FROM files))
-		    OR (target_type = 'folder' AND target_id NOT IN (SELECT id FROM folders))`,
+		    OR (target_type = 'file' AND target_id NOT IN (SELECT id FROM files WHERE deleted_at IS NULL))
+		    OR (target_type = 'folder' AND target_id NOT IN (SELECT id FROM folders WHERE deleted_at IS NULL))`,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("delete orphaned share links: %w", err)
+	}
+	return res.RowsAffected()
+}
+
+// DeleteExpiredOrExhausted permanently deletes share links whose expires_at is older than cutoff
+// or that reached max_downloads and have remained inactive (updated_at older than cutoff).
+func (r *ShareRepository) DeleteExpiredOrExhausted(ctx context.Context, cutoff time.Time) (int64, error) {
+	ts := domain.FormatTime(cutoff)
+	res, err := r.db.Writer().ExecContext(
+		ctx,
+		`DELETE FROM share_links
+		 WHERE (expires_at IS NOT NULL AND expires_at < ?)
+		    OR (max_downloads IS NOT NULL AND download_count >= max_downloads AND updated_at < ?)`,
+		ts, ts,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("delete expired or exhausted share links: %w", err)
 	}
 	return res.RowsAffected()
 }

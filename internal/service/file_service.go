@@ -60,6 +60,7 @@ type FileService struct {
 	files            *repository.FileRepository
 	blobs            *storage.BlobStore
 	storage          *StorageService
+	shares           *repository.ShareRepository
 	thumbs           ThumbnailScheduler
 	hub              *EventHub
 	maxUploadBytes   int64
@@ -103,6 +104,14 @@ func (s *FileService) SetThumbnailScheduler(ts ThumbnailScheduler) {
 func (s *FileService) SetEventHub(hub *EventHub) {
 	if s != nil {
 		s.hub = hub
+	}
+}
+
+// SetShareRepository attaches a ShareRepository so moving files or folders to Trash
+// immediately revokes their active public share links and notifies SSE listeners.
+func (s *FileService) SetShareRepository(shares *repository.ShareRepository) {
+	if s != nil {
+		s.shares = shares
 	}
 }
 
@@ -499,19 +508,36 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 	return createdRoot, nil
 }
 
-// DeleteFolder soft-deletes a folder and all active descendants into the Trash.
+// DeleteFolder soft-deletes a folder and all active descendants into the Trash,
+// revoking any active public share links in that subtree and notifying SSE listeners.
 func (s *FileService) DeleteFolder(ctx context.Context, ownerID, folderID string) error {
-	err := s.folders.SoftDeleteSubtree(ctx, ownerID, folderID, s.nowFn().UTC())
+	now := s.nowFn().UTC()
+	err := s.folders.SoftDeleteSubtree(ctx, ownerID, folderID, now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta no encontrada.")
 	}
-	if err == nil && s.hub != nil {
+	if err != nil {
+		return err
+	}
+
+	var revokedTokens []string
+	if s.shares != nil {
+		revokedTokens, err = s.shares.RevokeByFolderSubtree(ctx, ownerID, folderID)
+		if err != nil {
+			return err
+		}
+	}
+
+	if s.hub != nil {
+		if len(revokedTokens) > 0 {
+			s.hub.PublishShareRevoked(revokedTokens...)
+		}
 		s.hub.PublishUser(ownerID, "folder.deleted", map[string]any{
 			"folder_id":         folderID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
 		})
 	}
-	return err
+	return nil
 }
 
 // UploadFile streams an uploaded file to disk into CAS, enforces storage quotas, detects MIME & plain-text
@@ -1215,19 +1241,36 @@ func (s *FileService) listZipEntriesForFile(f domain.File) (ZipEntriesResult, er
 	}, nil
 }
 
-// DeleteFile soft-deletes a file into the Trash and removes it from FTS5.
+// DeleteFile soft-deletes a file into the Trash, removes it from FTS5,
+// revokes any active public share links for that file, and notifies SSE listeners.
 func (s *FileService) DeleteFile(ctx context.Context, ownerID, fileID string) error {
-	err := s.files.SoftDelete(ctx, ownerID, fileID, s.nowFn().UTC())
+	now := s.nowFn().UTC()
+	err := s.files.SoftDelete(ctx, ownerID, fileID, now)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Archivo no encontrado.")
 	}
-	if err == nil && s.hub != nil {
+	if err != nil {
+		return err
+	}
+
+	var revokedTokens []string
+	if s.shares != nil {
+		revokedTokens, err = s.shares.RevokeByTarget(ctx, ownerID, domain.ShareTargetFile, fileID, now)
+		if err != nil {
+			return err
+		}
+	}
+
+	if s.hub != nil {
+		if len(revokedTokens) > 0 {
+			s.hub.PublishShareRevoked(revokedTokens...)
+		}
 		s.hub.PublishUser(ownerID, "file.deleted", map[string]any{
 			"file_id":           fileID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
 		})
 	}
-	return err
+	return nil
 }
 
 func isNameConflictErr(err error) bool {

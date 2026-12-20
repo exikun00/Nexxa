@@ -117,3 +117,137 @@ func TestJanitorOrphanCASBlobGCAndCleanShutdown(t *testing.T) {
 		t.Fatalf("janitor.Wait() did not return promptly after context cancel")
 	}
 }
+
+func TestJanitorCleansExpiredAndExhaustedShareLinks(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	shareRepo := repository.NewShareRepository(env.db)
+	env.janitor.SetShareRepository(shareRepo)
+
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	env.janitor.nowFn = func() time.Time { return now }
+
+	activeFile, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "vivo.txt", "activo")
+	if err != nil {
+		t.Fatalf("CreateTextFile activeFile: %v", err)
+	}
+	trashedFile, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "papelera.txt", "borrado")
+	if err != nil {
+		t.Fatalf("CreateTextFile trashedFile: %v", err)
+	}
+	if err := env.files.DeleteFile(ctx, env.ownerID, trashedFile.ID); err != nil {
+		t.Fatalf("DeleteFile trashedFile: %v", err)
+	}
+
+	expOld := now.Add(-25 * time.Hour)
+	expRecent := now.Add(-2 * time.Hour)
+	expFuture := now.Add(24 * time.Hour)
+	max1 := 1
+	max5 := 5
+
+	seed := []domain.ShareLink{
+		{
+			ID:         "keep-active",
+			OwnerID:    env.ownerID,
+			Token:      "tok-keep-active",
+			TargetType: domain.ShareTargetFile,
+			TargetID:   activeFile.ID,
+			ExpiresAt:  &expFuture,
+			CreatedAt:  now.Add(-48 * time.Hour),
+			UpdatedAt:  now.Add(-48 * time.Hour),
+		},
+		{
+			ID:         "keep-recent-expired",
+			OwnerID:    env.ownerID,
+			Token:      "tok-keep-recent-expired",
+			TargetType: domain.ShareTargetFile,
+			TargetID:   activeFile.ID,
+			ExpiresAt:  &expRecent,
+			CreatedAt:  now.Add(-48 * time.Hour),
+			UpdatedAt:  now.Add(-48 * time.Hour),
+		},
+		{
+			ID:         "purge-old-expired",
+			OwnerID:    env.ownerID,
+			Token:      "tok-purge-old-expired",
+			TargetType: domain.ShareTargetFile,
+			TargetID:   activeFile.ID,
+			ExpiresAt:  &expOld,
+			CreatedAt:  now.Add(-72 * time.Hour),
+			UpdatedAt:  now.Add(-72 * time.Hour),
+		},
+		{
+			ID:            "keep-recent-exhausted",
+			OwnerID:       env.ownerID,
+			Token:         "tok-keep-recent-exhausted",
+			TargetType:    domain.ShareTargetFile,
+			TargetID:      activeFile.ID,
+			MaxDownloads:  &max1,
+			DownloadCount: 1,
+			CreatedAt:     now.Add(-48 * time.Hour),
+			UpdatedAt:     now.Add(-2 * time.Hour),
+		},
+		{
+			ID:            "purge-old-exhausted",
+			OwnerID:       env.ownerID,
+			Token:         "tok-purge-old-exhausted",
+			TargetType:    domain.ShareTargetFile,
+			TargetID:      activeFile.ID,
+			MaxDownloads:  &max1,
+			DownloadCount: 1,
+			CreatedAt:     now.Add(-72 * time.Hour),
+			UpdatedAt:     now.Add(-25 * time.Hour),
+		},
+		{
+			ID:            "keep-partial-limit",
+			OwnerID:       env.ownerID,
+			Token:         "tok-keep-partial-limit",
+			TargetType:    domain.ShareTargetFile,
+			TargetID:      activeFile.ID,
+			MaxDownloads:  &max5,
+			DownloadCount: 2,
+			CreatedAt:     now.Add(-72 * time.Hour),
+			UpdatedAt:     now.Add(-48 * time.Hour),
+		},
+		{
+			ID:         "purge-trashed-target",
+			OwnerID:    env.ownerID,
+			Token:      "tok-purge-trashed-target",
+			TargetType: domain.ShareTargetFile,
+			TargetID:   trashedFile.ID,
+			CreatedAt:  now.Add(-2 * time.Hour),
+			UpdatedAt:  now.Add(-2 * time.Hour),
+		},
+	}
+
+	for _, s := range seed {
+		if err := shareRepo.Create(ctx, s); err != nil {
+			t.Fatalf("seed share %s: %v", s.ID, err)
+		}
+	}
+
+	env.janitor.RunOnce(ctx)
+
+	remaining, err := shareRepo.ListByOwner(ctx, env.ownerID)
+	if err != nil {
+		t.Fatalf("ListByOwner: %v", err)
+	}
+	got := make(map[string]bool, len(remaining))
+	for _, l := range remaining {
+		got[l.ID] = true
+	}
+
+	wantKeep := []string{"keep-active", "keep-recent-expired", "keep-recent-exhausted", "keep-partial-limit"}
+	for _, id := range wantKeep {
+		if !got[id] {
+			t.Errorf("expected share link %q to be preserved, got remaining=%v", id, got)
+		}
+	}
+	wantPurge := []string{"purge-old-expired", "purge-old-exhausted", "purge-trashed-target"}
+	for _, id := range wantPurge {
+		if got[id] {
+			t.Errorf("expected share link %q to be purged, got remaining=%v", id, got)
+		}
+	}
+}
