@@ -496,4 +496,144 @@ describe('BinaryPreviewModal & Portal Modal', () => {
     expect(storedTime).toBe(120);
     expect(playMock).not.toHaveBeenCalled();
   });
+
+  it('opens external Markdown links in a new tab with rel="noopener noreferrer" while keeping hash links in-page', async () => {
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      id: 'md-1',
+      name: 'guia.md',
+      mime_type: 'text/markdown',
+      content: 'Visita [Nexxa Docs](https://example.com/docs) o salta a [Sección](#resumen).',
+      updated_at: '2026-12-11T00:00:00Z',
+    });
+
+    render(
+      <BinaryPreviewModal
+        file={makeFile('guia.md', 'text/markdown', { id: 'md-1', is_plain_text: true })}
+        onClose={() => {}}
+      />
+    );
+
+    const externalLink = await screen.findByRole('link', { name: 'Nexxa Docs' });
+    expect(externalLink).toHaveAttribute('href', 'https://example.com/docs');
+    expect(externalLink).toHaveAttribute('target', '_blank');
+    expect(externalLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const hashLink = screen.getByRole('link', { name: 'Sección' });
+    expect(hashLink).toHaveAttribute('href', '#resumen');
+    expect(hashLink).not.toHaveAttribute('target');
+  });
+
+  it('offers Retry button on preview-ticket failure and <img> load error, and warns before PDF ticket expiry with one-click reload', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi
+      .spyOn(apiClient, 'post')
+      .mockRejectedValueOnce(new ApiError(503, 'TICKET_BUSY', 'Servicio ocupado al generar ticket.'))
+      .mockResolvedValueOnce({
+        ticket: 'pdf-tok-1',
+        expires_in_seconds: 2, // triggers expiry banner after ~1s
+        preview_url: '/api/v1/files/pdf-retry/preview?ticket=pdf-tok-1',
+      })
+      .mockResolvedValueOnce({
+        ticket: 'pdf-tok-2',
+        expires_in_seconds: 900,
+        preview_url: '/api/v1/files/pdf-retry/preview?ticket=pdf-tok-2',
+      });
+
+    const { unmount } = render(
+      <BinaryPreviewModal
+        file={makeFile('manual.pdf', 'application/pdf', { id: 'pdf-retry' })}
+        onClose={() => {}}
+      />
+    );
+
+    // 1. Initial ticket error offers a Retry button that requests a fresh ticket
+    expect(await screen.findByRole('alert')).toHaveTextContent('Servicio ocupado al generar ticket.');
+    await user.click(screen.getByRole('button', { name: /reintentar/i }));
+
+    await waitFor(() => {
+      const iframe = document.querySelector('iframe');
+      expect(iframe?.getAttribute('src')).toBe('/api/v1/files/pdf-retry/preview?ticket=pdf-tok-1');
+    });
+
+    // 2. Before ticket expires (expires_in_seconds = 2 -> warning after 1s), banner appears with reload button
+    const expiringBanner = await screen.findByTestId('preview-ticket-expiring-banner', {}, { timeout: 2500 });
+    expect(expiringBanner).toHaveTextContent(/expirar|caducado/i);
+
+    await user.click(screen.getByRole('button', { name: /recargar vista previa/i }));
+    await waitFor(() => {
+      const iframe = document.querySelector('iframe');
+      expect(iframe?.getAttribute('src')).toBe('/api/v1/files/pdf-retry/preview?ticket=pdf-tok-2');
+    });
+    expect(screen.queryByTestId('preview-ticket-expiring-banner')).not.toBeInTheDocument();
+    expect(postSpy).toHaveBeenCalledTimes(3);
+    unmount();
+
+    // 3. <img> error displays alert + Retry button and reloads cleanly
+    const fetchRawSpy = vi
+      .spyOn(apiClient, 'fetchRaw')
+      .mockImplementation(async () => new Response(new Blob(['img-bytes'])));
+    render(<BinaryPreviewModal file={makeFile('banner.png', 'image/png', { id: 'img-retry' })} onClose={() => {}} />);
+
+    const img = await screen.findByRole('img', { name: 'banner.png' });
+    fireEvent.error(img);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/no se pudo cargar la previsualización/i);
+    await user.click(screen.getByRole('button', { name: /reintentar/i }));
+    expect(await screen.findByRole('img', { name: 'banner.png' })).toBeInTheDocument();
+    expect(fetchRawSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('shows inline retry alert when <video> exhausts automatic ticket renewal and reloads with a fresh ticket on click', async () => {
+    const user = userEvent.setup();
+    const postSpy = vi
+      .spyOn(apiClient, 'post')
+      .mockResolvedValueOnce({
+        ticket: 'vid-r-1',
+        expires_in_seconds: 900,
+        preview_url: '/api/v1/files/vid-r/preview?ticket=vid-r-1',
+      })
+      .mockResolvedValueOnce({
+        ticket: 'vid-r-2',
+        expires_in_seconds: 900,
+        preview_url: '/api/v1/files/vid-r/preview?ticket=vid-r-2',
+      })
+      .mockResolvedValueOnce({
+        ticket: 'vid-r-3',
+        expires_in_seconds: 900,
+        preview_url: '/api/v1/files/vid-r/preview?ticket=vid-r-3',
+      });
+
+    render(
+      <BinaryPreviewModal
+        file={makeFile('clip.mp4', 'video/mp4', { id: 'vid-r' })}
+        onClose={() => {}}
+      />
+    );
+
+    let video: HTMLVideoElement | null = null;
+    await waitFor(() => {
+      video = document.querySelector('video');
+      expect(video?.getAttribute('src')).toBe('/api/v1/files/vid-r/preview?ticket=vid-r-1');
+    });
+
+    // 1st error -> auto-renews silently to vid-r-2
+    fireEvent.error(video!);
+    await waitFor(() => {
+      expect(video?.getAttribute('src')).toBe('/api/v1/files/vid-r/preview?ticket=vid-r-2');
+    });
+
+    // 2nd consecutive error -> shows inline alert with Retry button
+    fireEvent.error(video!);
+    const mediaBanner = await screen.findByTestId('preview-media-error-banner');
+    expect(mediaBanner).toHaveAttribute('role', 'alert');
+
+    // Clicking Retry requests a fresh ticket (vid-r-3) and clears the banner
+    await user.click(screen.getByRole('button', { name: /reintentar/i }));
+    await waitFor(() => {
+      const reloadedVideo = document.querySelector('video');
+      expect(reloadedVideo?.getAttribute('src')).toBe('/api/v1/files/vid-r/preview?ticket=vid-r-3');
+    });
+    expect(screen.queryByTestId('preview-media-error-banner')).not.toBeInTheDocument();
+    expect(postSpy).toHaveBeenCalledTimes(3);
+  });
 });

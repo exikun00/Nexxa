@@ -210,6 +210,7 @@ export interface FileQuotaStats {
   usage_percent: number;
   over_quota: boolean;
   uploads_disabled: boolean;
+  missing_blobs?: number;
 }
 
 export interface StorageCategoryBreakdown {
@@ -232,6 +233,7 @@ export interface StorageStats {
   files: FileQuotaStats;
   categories: StorageCategoryBreakdown;
   thumbnails: ThumbnailQuotaStats;
+  missing_blobs?: number;
 }
 
 export type RealtimeEventType =

@@ -137,15 +137,19 @@ describe('FileTypeCatalog & FileTypeIcon', () => {
     expect(getNativePreviewKind('logo.svg')).toBe('svg');
     expect(getNativePreviewKind('svg')).toBe('svg');
 
-    // Native video
-    for (const ext of ['mp4', 'webm', 'ogv', 'm4v', 'mov']) {
+    // Native video (strictly aligned with backend previewableMIMEs: mp4, webm, ogv; mov/m4v excluded)
+    for (const ext of ['mp4', 'webm', 'ogv']) {
       expect(getNativePreviewKind(`movie.${ext}`)).toBe('video');
     }
 
-    // Native audio
+    // Native audio (aligned with backend previewableMIMEs including opus & aac)
     for (const ext of ['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus']) {
       expect(getNativePreviewKind(`track.${ext}`)).toBe('audio');
     }
+    expect(getNativePreviewKind('photo.bmp', 'image/bmp')).toBe('image');
+    expect(getNativePreviewKind('favicon.ico', 'image/x-icon')).toBe('image');
+    expect(getNativePreviewKind('voice.opus', 'audio/opus')).toBe('audio');
+    expect(getNativePreviewKind('clip.ogv', 'video/ogg')).toBe('video');
 
     // Native PDF, font, zip, text
     expect(getNativePreviewKind('report.pdf')).toBe('pdf');
@@ -159,11 +163,13 @@ describe('FileTypeCatalog & FileTypeIcon', () => {
     expect(getNativePreviewKind('archivo_raro', 'application/octet-stream', true)).toBe('text');
     expect(getNativePreviewKind('archivo_raro', 'text/plain; charset=utf-8')).toBe('text');
 
-    // Non-native formats -> null
+    // Non-native formats -> null (including mov & m4v which backend rejects with 415)
     for (const file of [
       'doc.docx',
       'design.psd',
       'installer.exe',
+      'movie.mov',
+      'movie.m4v',
       'movie.mkv',
       'movie.avi',
       'bundle.rar',
@@ -177,5 +183,9 @@ describe('FileTypeCatalog & FileTypeIcon', () => {
     ]) {
       expect(getNativePreviewKind(file)).toBeNull();
     }
+    expect(getNativePreviewKind('clip.mov', 'video/quicktime')).toBeNull();
+    expect(getNativePreviewKind('clip.m4v', 'video/x-m4v')).toBeNull();
+    expect(getNativePreviewKind('noext', 'video/quicktime')).toBeNull();
+    expect(getNativePreviewKind('noext', 'video/x-m4v')).toBeNull();
   });
 });

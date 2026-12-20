@@ -6,10 +6,12 @@ import {
   ZoomIn,
   ZoomOut,
   RotateCcw,
+  RefreshCw,
   Maximize2,
   Minimize2,
   Folder as FolderIcon,
   Archive,
+  AlertTriangle,
 } from 'lucide-react';
 import { apiClient, ApiError } from '../../api/apiClient';
 import { Modal } from '../../components/ui/Modal';
@@ -144,6 +146,9 @@ export function BinaryPreviewModal({
   const [unsupportedByServer, setUnsupportedByServer] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [maximized, setMaximized] = useState(false);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [ticketExpiring, setTicketExpiring] = useState(false);
+  const [mediaLoadFailed, setMediaLoadFailed] = useState(false);
   const { t, locale, language } = useI18n();
   const toast = useOptionalToast();
 
@@ -161,6 +166,49 @@ export function BinaryPreviewModal({
   const mediaRenewingRef = useRef(false);
   const mediaRenewAbortRef = useRef<AbortController | null>(null);
   const pendingMediaRestoreRef = useRef<{ currentTime: number; wasPlaying: boolean } | null>(null);
+  const ticketExpiryTimerRef = useRef<number | null>(null);
+
+  const clearTicketExpiryTimer = useCallback(() => {
+    if (ticketExpiryTimerRef.current !== null) {
+      window.clearTimeout(ticketExpiryTimerRef.current);
+      ticketExpiryTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleTicketExpiryWarning = useCallback(
+    (expiresInSeconds?: number) => {
+      clearTicketExpiryTimer();
+      setTicketExpiring(false);
+      if (
+        typeof expiresInSeconds !== 'number' ||
+        !Number.isFinite(expiresInSeconds) ||
+        expiresInSeconds <= 0
+      ) {
+        return;
+      }
+      const leadSeconds = Math.min(60, Math.max(1, Math.floor(expiresInSeconds * 0.1)));
+      const delayMs = Math.max(1000, Math.round((expiresInSeconds - leadSeconds) * 1000));
+      ticketExpiryTimerRef.current = window.setTimeout(() => {
+        ticketExpiryTimerRef.current = null;
+        setTicketExpiring(true);
+      }, delayMs);
+    },
+    [clearTicketExpiryTimer]
+  );
+
+  const handleRetry = useCallback(() => {
+    clearTicketExpiryTimer();
+    mediaRenewAbortRef.current?.abort();
+    mediaRenewAbortRef.current = null;
+    mediaRetryCountRef.current = 0;
+    mediaLastRenewAtRef.current = 0;
+    mediaRenewingRef.current = false;
+    pendingMediaRestoreRef.current = null;
+    setTicketExpiring(false);
+    setMediaLoadFailed(false);
+    setError(null);
+    setReloadNonce((n) => n + 1);
+  }, [clearTicketExpiryTimer]);
 
   const previewKind = file ? getNativePreviewKind(file.name, file.mime_type, file.is_plain_text) : null;
   const isTrashed = Boolean(customPreviewPath?.startsWith('/trash/files/'));
@@ -176,20 +224,24 @@ export function BinaryPreviewModal({
     setMaximized(false);
     setZoom(1);
     setUnsupportedByServer(false);
+    setTicketExpiring(false);
+    setMediaLoadFailed(false);
+    clearTicketExpiryTimer();
     mediaRenewAbortRef.current?.abort();
     mediaRenewAbortRef.current = null;
     mediaRetryCountRef.current = 0;
     mediaLastRenewAtRef.current = 0;
     mediaRenewingRef.current = false;
     pendingMediaRestoreRef.current = null;
-  }, [file?.id]);
+  }, [file?.id, clearTicketExpiryTimer]);
 
   useEffect(() => {
     return () => {
+      clearTicketExpiryTimer();
       mediaRenewAbortRef.current?.abort();
       mediaRenewAbortRef.current = null;
     };
-  }, []);
+  }, [clearTicketExpiryTimer]);
 
   useEffect(() => {
     if (!file) {
@@ -337,6 +389,8 @@ export function BinaryPreviewModal({
         .then((res) => {
           if (cancelled) return;
           setStreamUrl(res.preview_url);
+          setMediaLoadFailed(false);
+          scheduleTicketExpiryWarning(res.expires_in_seconds);
         })
         .catch((err) => {
           if (cancelled || controller.signal.aborted) return;
@@ -354,6 +408,7 @@ export function BinaryPreviewModal({
       return () => {
         cancelled = true;
         controller.abort();
+        clearTicketExpiryTimer();
         mediaRenewAbortRef.current?.abort();
         mediaRenewAbortRef.current = null;
         mediaRenewingRef.current = false;
@@ -390,13 +445,26 @@ export function BinaryPreviewModal({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [file, customPreviewPath, customContentPath, previewKind, canPreview, isTrashed]);
+  }, [
+    file,
+    customPreviewPath,
+    customContentPath,
+    previewKind,
+    canPreview,
+    isTrashed,
+    reloadNonce,
+    scheduleTicketExpiryWarning,
+    clearTicketExpiryTimer,
+  ]);
 
   const handleMediaError = useCallback(
     (e: React.SyntheticEvent<HTMLMediaElement>) => {
       if (!file || (previewKind !== 'video' && previewKind !== 'audio')) return;
       if (mediaRenewingRef.current) return;
-      if (mediaRetryCountRef.current >= MAX_CONSECUTIVE_MEDIA_RETRIES) return;
+      if (mediaRetryCountRef.current >= MAX_CONSECUTIVE_MEDIA_RETRIES) {
+        setMediaLoadFailed(true);
+        return;
+      }
 
       const now = Date.now();
       if (
@@ -424,6 +492,8 @@ export function BinaryPreviewModal({
         .then((res) => {
           if (controller.signal.aborted || activeFileIdRef.current !== targetFileId) return;
           setStreamUrl(res.preview_url);
+          setMediaLoadFailed(false);
+          scheduleTicketExpiryWarning(res.expires_in_seconds);
         })
         .catch((err) => {
           if (controller.signal.aborted || activeFileIdRef.current !== targetFileId) return;
@@ -442,7 +512,7 @@ export function BinaryPreviewModal({
           mediaRenewingRef.current = false;
         });
     },
-    [file, previewKind, isTrashed]
+    [file, previewKind, isTrashed, scheduleTicketExpiryWarning]
   );
 
   const handleMediaLoadedMetadata = useCallback((e: React.SyntheticEvent<HTMLMediaElement>) => {
@@ -474,6 +544,7 @@ export function BinaryPreviewModal({
 
   const handleMediaPlaybackReady = useCallback(() => {
     mediaRetryCountRef.current = 0;
+    setMediaLoadFailed(false);
   }, []);
 
   const parsedCsv = useMemo(() => {
@@ -584,6 +655,50 @@ export function BinaryPreviewModal({
           )}
         </div>
 
+        {ticketExpiring && !loading && !error && (isPdf || isAudio || isVideo) && (
+          <div
+            role="status"
+            data-testid="preview-ticket-expiring-banner"
+            className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-medium shrink-0"
+            style={{
+              backgroundColor: 'var(--status-warning-bg)',
+              color: 'var(--status-warning-fg)',
+              borderRadius: 'var(--radius-control)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+              <span>{t('preview.ticketExpiringNotice')}</span>
+            </div>
+            <Button size="sm" variant="secondary" onClick={handleRetry}>
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              {t('preview.renewPreview')}
+            </Button>
+          </div>
+        )}
+
+        {mediaLoadFailed && !loading && !error && (isAudio || isVideo) && (
+          <div
+            role="alert"
+            data-testid="preview-media-error-banner"
+            className="px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs font-medium shrink-0"
+            style={{
+              backgroundColor: 'var(--status-danger-bg)',
+              color: 'var(--status-danger-fg)',
+              borderRadius: 'var(--radius-control)',
+            }}
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+              <span>{t('preview.mediaLoadError')}</span>
+            </div>
+            <Button size="sm" variant="secondary" onClick={handleRetry}>
+              <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              {t('common.retry')}
+            </Button>
+          </div>
+        )}
+
         <div
           data-testid="preview-viewport"
           onDragStart={preventDragStart}
@@ -604,9 +719,15 @@ export function BinaryPreviewModal({
           )}
 
           {!loading && error && (
-            <p role="alert" className="text-sm m-auto text-center" style={{ color: 'var(--status-danger-fg)' }}>
-              {error}
-            </p>
+            <div className="m-auto flex flex-col items-center gap-3 text-center max-w-md">
+              <p role="alert" className="text-sm m-0" style={{ color: 'var(--status-danger-fg)' }}>
+                {error}
+              </p>
+              <Button size="sm" variant="secondary" onClick={handleRetry}>
+                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                {t('common.retry')}
+              </Button>
+            </div>
           )}
 
           {/* Raster Image & Safe SVG (always rendered inside <img>, never inline SVG) */}
@@ -617,6 +738,7 @@ export function BinaryPreviewModal({
                 alt={file.name}
                 draggable={false}
                 onDragStart={preventDragStart}
+                onError={() => setError(t('preview.loadError'))}
                 style={{
                   width: zoom === 1 ? undefined : `${Math.round(zoom * 100)}%`,
                   maxWidth: zoom === 1 ? '100%' : 'none',
@@ -633,6 +755,7 @@ export function BinaryPreviewModal({
             <iframe
               src={streamUrl}
               title={file.name}
+              onError={() => setError(t('preview.loadError'))}
               className={`w-full border-0 rounded-lg ${maximized ? 'h-full min-h-[75vh]' : 'h-[60vh]'}`}
             />
           )}
@@ -727,7 +850,26 @@ export function BinaryPreviewModal({
                 className="w-full self-start p-3 prose-sm text-sm leading-relaxed break-words"
                 style={{ color: 'var(--text-primary)' }}
               >
-                <ReactMarkdown remarkPlugins={[remarkGfm]}>{textContent}</ReactMarkdown>
+                <ReactMarkdown
+                  remarkPlugins={[remarkGfm]}
+                  components={{
+                    a: ({ node: _node, href, children, ...props }) => {
+                      const isHashLink = typeof href === 'string' && href.startsWith('#');
+                      return (
+                        <a
+                          {...props}
+                          href={href}
+                          target={isHashLink ? undefined : '_blank'}
+                          rel={isHashLink ? undefined : 'noopener noreferrer'}
+                        >
+                          {children}
+                        </a>
+                      );
+                    },
+                  }}
+                >
+                  {textContent}
+                </ReactMarkdown>
               </div>
             ) : (
               <div className="w-full self-start flex flex-col gap-2">

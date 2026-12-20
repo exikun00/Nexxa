@@ -10,52 +10,13 @@ import { Input } from '../../components/ui/Input';
 import { Modal } from '../../components/ui/Modal';
 import { Badge, EmptyState, Spinner } from '../../components/ui/Badge';
 import { FileTypeIcon } from '../../components/icons/FileTypeIcon';
-import { DEFAULT_DATE_PREFERENCES, formatDateTime } from '../../utils/formatDate';
+import {
+  dateTimeInputToIso,
+  formatDateTime,
+  isoToDateTimeInput,
+} from '../../utils/formatDate';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import type { ShareLink } from '../../types/api';
-
-function resolveTimezoneOffsetMin(offsetMin?: number): number {
-  if (typeof offsetMin === 'number' && Number.isFinite(offsetMin)) {
-    return Math.max(-720, Math.min(840, Math.trunc(offsetMin)));
-  }
-  return DEFAULT_DATE_PREFERENCES.timezone_offset_min;
-}
-
-function isoToDateTimeInput(iso: string | null, offsetMin?: number): string {
-  if (!iso) return '';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  const shifted = new Date(d.getTime() + resolveTimezoneOffsetMin(offsetMin) * 60_000);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
-}
-
-function dateTimeInputToIso(value: string, offsetMin?: number): string | null {
-  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(value.trim());
-  if (!match) return null;
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  const hour = Number(match[4]);
-  const minute = Number(match[5]);
-  const second = match[6] ? Number(match[6]) : 0;
-
-  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
-  const check = new Date(utcMs);
-  if (
-    Number.isNaN(utcMs) ||
-    check.getUTCFullYear() !== year ||
-    check.getUTCMonth() !== month - 1 ||
-    check.getUTCDate() !== day ||
-    check.getUTCHours() !== hour ||
-    check.getUTCMinutes() !== minute ||
-    check.getUTCSeconds() !== second
-  ) {
-    return null;
-  }
-
-  return new Date(utcMs - resolveTimezoneOffsetMin(offsetMin) * 60_000).toISOString();
-}
 
 export function SharesPage() {
   const { notify } = useToast();
@@ -172,7 +133,7 @@ export function SharesPage() {
     let parsedMaxDownloads: number | null = null;
     if (trimmedMaxDownloads !== '') {
       const parsed = Number.parseInt(trimmedMaxDownloads, 10);
-      if (!/^\d+$/.test(trimmedMaxDownloads) || !Number.isFinite(parsed) || parsed < 1) {
+      if (!/^\d+$/.test(trimmedMaxDownloads) || !Number.isSafeInteger(parsed) || parsed < 1) {
         notify(t('shares.maxDownloadsError'), 'danger');
         return;
       }

@@ -224,6 +224,64 @@ export function formatDateOnly(
   }
 }
 
+export function resolveTimezoneOffsetMin(offsetMin?: number): number {
+  if (typeof offsetMin === 'number' && Number.isFinite(offsetMin)) {
+    return Math.max(-720, Math.min(840, Math.trunc(offsetMin)));
+  }
+  return DEFAULT_DATE_PREFERENCES.timezone_offset_min;
+}
+
+/**
+ * Formats an ISO-8601 UTC timestamp as a `YYYY-MM-DDTHH:mm` value for `<input type="datetime-local">`
+ * in the specified GMT offset (in minutes), independent of the browser's local timezone.
+ */
+export function isoToDateTimeInput(
+  iso: string | null | undefined,
+  tzOffsetMin?: number
+): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  const shifted = new Date(d.getTime() + resolveTimezoneOffsetMin(tzOffsetMin) * 60_000);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`;
+}
+
+/**
+ * Parses a `YYYY-MM-DDTHH:mm[:ss]` value from `<input type="datetime-local">` interpreted in
+ * the specified GMT offset (in minutes) and converts it to a UTC ISO-8601 string.
+ * Returns null for malformed or impossible calendar dates.
+ */
+export function dateTimeInputToIso(
+  input: string,
+  tzOffsetMin?: number
+): string | null {
+  const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(input.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(utcMs);
+  if (
+    Number.isNaN(utcMs) ||
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+
+  return new Date(utcMs - resolveTimezoneOffsetMin(tzOffsetMin) * 60_000).toISOString();
+}
+
 export function formatStorageSize(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

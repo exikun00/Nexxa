@@ -85,6 +85,10 @@ export const commonEs = {
   'settings.storageUnavailable': 'Estadísticas de almacenamiento no disponibles en este momento.',
   'settings.storageLoadError': 'No se pudieron cargar las estadísticas de almacenamiento.',
   'settings.overQuotaWarning': 'El almacenamiento está sobre-llenado y supera el límite máximo configurado.',
+  'settings.missingBlobsWarningSingular':
+    'Se detectó 1 archivo en la base de datos cuyo blob falta en disco.',
+  'settings.missingBlobsWarningPlural':
+    'Se detectaron {count} archivos en la base de datos cuyos blobs faltan en disco.',
   'settings.filesLabel': 'Archivos',
   'settings.uploadsDisabled': 'Subidas desactivadas',
   'settings.quotaMax': 'Máximo',
@@ -377,6 +381,12 @@ export const commonEs = {
   'shares.publicPasswordPlaceholder': 'Ingresa la clave de acceso',
   'shares.publicUnlock': 'Desbloquear',
   'shares.publicUnlockError': 'No se pudo verificar la contraseña.',
+  'shares.publicUnlockExpiredError':
+    'Tu acceso temporal expiró. Ingresa nuevamente la contraseña para continuar.',
+  'shares.publicPasswordRequiredNowError':
+    'Este enlace ahora requiere contraseña. Ingrésala para continuar.',
+  'shares.publicDownloadError':
+    'No se pudo verificar el enlace antes de descargar. Inténtalo de nuevo.',
   'shares.publicFolderSummary': 'Carpeta comprimida (.zip) · {count} archivos · {size}',
   'shares.publicRemainingDownloads': 'Descargas restantes: {count}',
   'shares.publicDownloadFolder': 'Descargar carpeta (.zip)',
@@ -494,6 +504,10 @@ export const commonEn: Record<CommonTranslationKey, string> = {
   'settings.storageUnavailable': 'Storage statistics are currently unavailable.',
   'settings.storageLoadError': 'Could not load storage statistics.',
   'settings.overQuotaWarning': 'Storage is over capacity and exceeds the configured maximum limit.',
+  'settings.missingBlobsWarningSingular':
+    '1 file in the database is missing its blob on disk.',
+  'settings.missingBlobsWarningPlural':
+    '{count} files in the database are missing their blobs on disk.',
   'settings.filesLabel': 'Files',
   'settings.uploadsDisabled': 'Uploads disabled',
   'settings.quotaMax': 'Max',
@@ -784,6 +798,12 @@ export const commonEn: Record<CommonTranslationKey, string> = {
   'shares.publicPasswordPlaceholder': 'Enter access password',
   'shares.publicUnlock': 'Unlock',
   'shares.publicUnlockError': 'Could not verify the password.',
+  'shares.publicUnlockExpiredError':
+    'Your temporary access expired. Enter the password again to continue.',
+  'shares.publicPasswordRequiredNowError':
+    'This link now requires a password. Enter it to continue.',
+  'shares.publicDownloadError':
+    'Could not verify the link before downloading. Please try again.',
   'shares.publicFolderSummary': 'Compressed folder (.zip) · {count} files · {size}',
   'shares.publicRemainingDownloads': 'Remaining downloads: {count}',
   'shares.publicDownloadFolder': 'Download folder (.zip)',

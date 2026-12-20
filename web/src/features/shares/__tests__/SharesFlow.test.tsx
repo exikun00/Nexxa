@@ -1,5 +1,5 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { CreateShareModal } from '../CreateShareModal';
@@ -694,5 +694,204 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
         })
       );
     });
+  });
+
+  it('converts expires_at using prefs.timezone_offset_min in CreateShareModal and strictly rejects non-integer or non-positive maxDownloads', async () => {
+    vi.spyOn(apiClient, 'refreshSession').mockResolvedValue({
+      access_token: 'jwt-create-tz',
+      expires_in_seconds: 900,
+      user: {
+        id: 'u-tz',
+        username: 'angel',
+        must_change_password: false,
+        theme_color: 'periwinkle',
+        theme_mode: 'light',
+        locale: 'es_ES',
+        time_format: '24h',
+        timezone_offset_min: 120, // GMT+02:00
+        trash_retention_days: 30,
+        created_at: '2026-12-08T00:00:00Z',
+        updated_at: '2026-12-08T00:00:00Z',
+      },
+    });
+    vi.spyOn(apiClient, 'get').mockResolvedValue({ items: [] });
+    const postSpy = vi.spyOn(apiClient, 'post').mockResolvedValue({
+      id: 'sh-tz-new',
+      token: 'tz-new-tok',
+      url: '/s/tz-new-tok',
+      target_type: 'file',
+      target_id: 'f-tz-1',
+      target_name: 'plan.pdf',
+      has_password: false,
+      max_downloads: 7,
+      download_count: 0,
+      expires_at: '2027-06-15T14:45:00.000Z',
+      is_revoked: false,
+      created_at: '2026-12-08T10:00:00Z',
+    });
+
+    const user = userEvent.setup();
+    render(
+      <ToastProvider>
+        <ThemeProvider>
+          <AuthProvider>
+            <CreateShareModal target={{ type: 'file', id: 'f-tz-1', name: 'plan.pdf' }} onClose={() => {}} />
+          </AuthProvider>
+        </ThemeProvider>
+      </ToastProvider>
+    );
+
+    const dialog = await screen.findByRole('dialog');
+    // Wait for AuthProvider preferences (timezone_offset_min = 120) to settle
+    await waitFor(() => {
+      expect(apiClient.refreshSession).toHaveBeenCalled();
+    });
+
+    const expInput = within(dialog).getByLabelText(/fecha de expiración/i);
+    const maxDlInput = within(dialog).getByLabelText(/límite de descargas/i);
+    const submitBtn = within(dialog).getByRole('button', { name: /generar enlace/i });
+
+    for (const invalidVal of ['0', '-1', '1.5', '1e2']) {
+      fireEvent.change(maxDlInput, { target: { value: invalidVal } });
+      await user.click(submitBtn);
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        /el límite de descargas debe ser un número mayor o igual a 1/i
+      );
+      expect(postSpy).not.toHaveBeenCalled();
+    }
+
+    // Valid positive integer + datetime in GMT+02:00 (16:45 -> 14:45:00.000Z)
+    fireEvent.change(maxDlInput, { target: { value: '7' } });
+    fireEvent.change(expInput, { target: { value: '2027-06-15T16:45' } });
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      expect(postSpy).toHaveBeenCalledWith('/shares', {
+        target_type: 'file',
+        target_id: 'f-tz-1',
+        password: null,
+        expires_at: '2027-06-15T14:45:00.000Z',
+        max_downloads: 7,
+      });
+    });
+  });
+
+  it('pre-checks PublicSharePage before downloading, refreshes remaining_downloads after download, and handles 410/401 cleanly without navigating to raw JSON', async () => {
+    const getSpy = vi
+      .spyOn(apiClient, 'get')
+      // 1. Initial load: 2 downloads remaining
+      .mockResolvedValueOnce({
+        token: 'checked-tok',
+        target_type: 'file',
+        requires_password: false,
+        name: 'entrega.pdf',
+        mime_type: 'application/pdf',
+        size_bytes: 4096,
+        file_count: null,
+        expires_at: null,
+        remaining_downloads: 2,
+      })
+      // 2. Pre-check before download #1: still active with 2 remaining
+      .mockResolvedValueOnce({
+        token: 'checked-tok',
+        target_type: 'file',
+        requires_password: false,
+        name: 'entrega.pdf',
+        mime_type: 'application/pdf',
+        size_bytes: 4096,
+        file_count: null,
+        expires_at: null,
+        remaining_downloads: 2,
+      })
+      // 3. Post-download refresh: server now reports 1 remaining
+      .mockResolvedValueOnce({
+        token: 'checked-tok',
+        target_type: 'file',
+        requires_password: false,
+        name: 'entrega.pdf',
+        mime_type: 'application/pdf',
+        size_bytes: 4096,
+        file_count: null,
+        expires_at: null,
+        remaining_downloads: 1,
+      })
+      // 4. Pre-check before download #2: link now exhausted (410)
+      .mockRejectedValueOnce(new ApiError(410, 'SHARE_EXPIRED', 'Límite de descargas alcanzado.'));
+
+    const clickedDownloads: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clickedDownloads.push(this.getAttribute('href') ?? '');
+    });
+
+    const user = userEvent.setup();
+    renderPublicShare('checked-tok');
+
+    expect(await screen.findByText('entrega.pdf')).toBeInTheDocument();
+    expect(screen.getByText(/descargas restantes: 2/i)).toBeInTheDocument();
+
+    // Download #1: pre-checks, triggers download, then refreshes remaining_downloads to 1
+    await user.click(screen.getByRole('button', { name: /descargar archivo/i }));
+    await waitFor(() => {
+      expect(clickedDownloads).toEqual(['/api/v1/public/shares/checked-tok/download']);
+    });
+    expect(await screen.findByText(/descargas restantes: 1/i)).toBeInTheDocument();
+
+    // Download #2: pre-check gets 410 -> transitions cleanly to expired UI without clicking anchor
+    await user.click(screen.getByRole('button', { name: /descargar archivo/i }));
+    expect(await screen.findByText(/enlace no disponible/i)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/expirado o alcanzó su límite/i);
+    expect(clickedDownloads).toHaveLength(1);
+    expect(getSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it('returns cleanly to password form in PublicSharePage when unlock expires before clicking Download', async () => {
+    let now = 100_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      token: 'locked-exp',
+      target_type: 'file',
+      requires_password: true,
+      name: null,
+      mime_type: null,
+      size_bytes: null,
+      file_count: null,
+      expires_at: null,
+      remaining_downloads: null,
+    });
+    vi.spyOn(apiClient, 'post').mockResolvedValue({
+      unlock_token: 'ephemeral-tok',
+      expires_in_seconds: 600,
+      share: {
+        token: 'locked-exp',
+        target_type: 'file',
+        requires_password: true,
+        name: 'secreto.pdf',
+        mime_type: 'application/pdf',
+        size_bytes: 1024,
+        file_count: null,
+        expires_at: null,
+        remaining_downloads: 5,
+      },
+    });
+
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+
+    const user = userEvent.setup();
+    renderPublicShare('locked-exp');
+
+    await user.type(await screen.findByLabelText(/^contraseña$/i), 'clave123');
+    await user.click(screen.getByRole('button', { name: /desbloquear/i }));
+    expect(await screen.findByText('secreto.pdf')).toBeInTheDocument();
+
+    // Advance past 600s unlock TTL
+    now += 601_000;
+
+    await user.click(screen.getByRole('button', { name: /descargar archivo/i }));
+
+    // Returns cleanly to password form with clear alert and never initiates broken download
+    expect(await screen.findByText(/enlace protegido con contraseña/i)).toBeInTheDocument();
+    expect(screen.getByRole('alert')).toHaveTextContent(/acceso temporal expiró/i);
+    expect(clickSpy).not.toHaveBeenCalled();
   });
 });

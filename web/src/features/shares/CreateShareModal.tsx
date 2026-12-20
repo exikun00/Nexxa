@@ -8,7 +8,7 @@ import { Modal } from '../../components/ui/Modal';
 import { Input } from '../../components/ui/Input';
 import { Button } from '../../components/ui/Button';
 import { Badge, Spinner } from '../../components/ui/Badge';
-import { formatDateTime } from '../../utils/formatDate';
+import { dateTimeInputToIso, formatDateTime } from '../../utils/formatDate';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import type { ShareLink } from '../../types/api';
 
@@ -118,10 +118,15 @@ export function CreateShareModal({ target, onClose, onCreated }: CreateShareModa
       return;
     }
 
+    const trimmedMaxDownloads = maxDownloads.trim();
     let maxDlNum: number | null = null;
-    if (maxDownloads.trim() !== '') {
-      const parsed = Number.parseInt(maxDownloads, 10);
-      if (!Number.isFinite(parsed) || parsed < 1) {
+    if (trimmedMaxDownloads !== '') {
+      if (!/^\d+$/.test(trimmedMaxDownloads)) {
+        setError(t('shares.maxDownloadsError'));
+        return;
+      }
+      const parsed = Number.parseInt(trimmedMaxDownloads, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
         setError(t('shares.maxDownloadsError'));
         return;
       }
@@ -130,12 +135,12 @@ export function CreateShareModal({ target, onClose, onCreated }: CreateShareModa
 
     let expiresIso: string | null = null;
     if (expiresLocal.trim() !== '') {
-      const dt = new Date(expiresLocal);
-      if (Number.isNaN(dt.getTime())) {
+      const iso = dateTimeInputToIso(expiresLocal, prefs.timezone_offset_min);
+      if (!iso) {
         setError(t('shares.invalidExpirationError'));
         return;
       }
-      expiresIso = dt.toISOString();
+      expiresIso = iso;
     }
 
     setSubmitting(true);
