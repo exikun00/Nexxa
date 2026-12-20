@@ -129,5 +129,48 @@ describe('droppedEntries', () => {
     expect(result.files).toHaveLength(1);
     expect(result.files[0].file.name).toBe('manual.pdf');
     expect(result.files[0].relativeDir).toBe('');
+    expect(result.skippedCount).toBe(0);
+  });
+
+  it('tracks skippedCount for unreadable files and directories while excluding intentionally ignored system files', async () => {
+    const validFile = makeFileEntry(new File(['ok'], 'valid.txt', { type: 'text/plain' }));
+    const unreadableFile: WebKitFileSystemFileEntry = {
+      isFile: true,
+      isDirectory: false,
+      name: 'locked.pdf',
+      file: (_success, error) => error?.(new DOMException('Permission denied', 'NotReadableError')),
+    };
+    const ignoredSystemFile: WebKitFileSystemFileEntry = {
+      isFile: true,
+      isDirectory: false,
+      name: '.DS_Store',
+      file: (_success, error) => error?.(new DOMException('Ignored system file', 'NotReadableError')),
+    };
+    const ignoredThumbsFile = makeFileEntry(new File(['junk'], 'Thumbs.db'));
+    const unreadableDir: WebKitFileSystemDirectoryEntry = {
+      isFile: false,
+      isDirectory: true,
+      name: 'RestrictedDir',
+      createReader: () => ({
+        readEntries: (_success, error) =>
+          error?.(new DOMException('Cannot read directory', 'NotReadableError')),
+      }),
+    };
+
+    const rootDir = makeDirectoryEntry('DropRoot', [
+      validFile,
+      unreadableFile,
+      ignoredSystemFile,
+      ignoredThumbsFile,
+      unreadableDir,
+    ]);
+
+    const dt = makeDataTransferWithEntries([rootDir]);
+    const result = await extractFromDataTransfer(dt);
+
+    expect(result.files.map((f) => f.file.name)).toEqual(['valid.txt']);
+    expect(result.folders).toEqual(['DropRoot', 'DropRoot/RestrictedDir']);
+    // Only locked.pdf + RestrictedDir count as skipped (NOT .DS_Store or Thumbs.db)
+    expect(result.skippedCount).toBe(2);
   });
 });

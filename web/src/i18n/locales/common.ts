@@ -286,6 +286,8 @@ export const commonEs = {
   'search.noMatchesDesc': 'Prueba con otra palabra clave o amplía el rango de fechas.',
   'search.resultsSingular': '{count} resultado encontrado',
   'search.resultsPlural': '{count} resultados encontrados',
+  'search.showingCount': 'Mostrando {shown} de {total} resultados',
+  'search.loadMore': 'Cargar más',
   'search.noteBadge': 'Nota',
   'search.error': 'Error ejecutando la búsqueda.',
 
@@ -693,6 +695,8 @@ export const commonEn: Record<CommonTranslationKey, string> = {
   'search.noMatchesDesc': 'Try a different keyword or expand the date range.',
   'search.resultsSingular': '{count} result found',
   'search.resultsPlural': '{count} results found',
+  'search.showingCount': 'Showing {shown} of {total} results',
+  'search.loadMore': 'Load more',
   'search.noteBadge': 'Note',
   'search.error': 'Error running search.',
 

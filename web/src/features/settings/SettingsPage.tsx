@@ -159,8 +159,8 @@ export function SettingsPage() {
     try {
       const data = await apiClient.get<{ items: SessionInfo[] }>('/account/sessions');
       setSessions(data.items ?? []);
-    } catch {
-      notify(t('settings.sessionsLoadError'), 'danger');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t('settings.sessionsLoadError'), 'danger');
     } finally {
       setLoadingSessions(false);
     }
@@ -309,8 +309,9 @@ export function SettingsPage() {
       await apiClient.delete(`/account/sessions/${id}`);
       setSessions((prev) => prev.filter((s) => s.id !== id));
       notify(t('settings.sessionRevoked'), 'success');
-    } catch {
-      notify(t('settings.sessionRevokeError'), 'danger');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t('settings.sessionRevokeError'), 'danger');
+      void loadSessions();
     }
   };
 
@@ -319,8 +320,8 @@ export function SettingsPage() {
       await apiClient.delete('/account/sessions');
       setSessions((prev) => prev.filter((s) => s.is_current));
       notify(t('settings.otherSessionsRevoked'), 'success');
-    } catch {
-      notify(t('settings.otherSessionsRevokeError'), 'danger');
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : t('settings.otherSessionsRevokeError'), 'danger');
     }
   };
 

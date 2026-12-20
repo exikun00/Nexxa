@@ -6,6 +6,7 @@ export interface DroppedFileEntry {
 export interface ExtractedUploadBatch {
   folders: string[];
   files: DroppedFileEntry[];
+  skippedCount?: number;
 }
 
 export interface WebKitFileSystemEntry {
@@ -81,21 +82,31 @@ function readAllDirectoryEntries(
   dirEntry: WebKitFileSystemDirectoryEntry
 ): Promise<WebKitFileSystemEntry[]> {
   return new Promise((resolve, reject) => {
-    const reader = dirEntry.createReader();
+    let reader: WebKitFileSystemDirectoryReader;
+    try {
+      reader = dirEntry.createReader();
+    } catch (err) {
+      reject(err);
+      return;
+    }
     const collected: WebKitFileSystemEntry[] = [];
 
     const readNextBatch = () => {
-      reader.readEntries(
-        (batch) => {
-          if (!batch || batch.length === 0) {
-            resolve(collected);
-            return;
-          }
-          collected.push(...batch);
-          readNextBatch();
-        },
-        (err) => reject(err)
-      );
+      try {
+        reader.readEntries(
+          (batch) => {
+            if (!batch || batch.length === 0) {
+              resolve(collected);
+              return;
+            }
+            collected.push(...batch);
+            readNextBatch();
+          },
+          (err) => reject(err)
+        );
+      } catch (err) {
+        reject(err);
+      }
     };
 
     readNextBatch();
@@ -104,10 +115,14 @@ function readAllDirectoryEntries(
 
 function readFileEntry(fileEntry: WebKitFileSystemFileEntry): Promise<File | null> {
   return new Promise((resolve) => {
-    fileEntry.file(
-      (file) => resolve(file),
-      () => resolve(null)
-    );
+    try {
+      fileEntry.file(
+        (file) => resolve(file),
+        () => resolve(null)
+      );
+    } catch {
+      resolve(null);
+    }
   });
 }
 
@@ -115,7 +130,8 @@ async function traverseEntry(
   entry: WebKitFileSystemEntry,
   parentSegments: string[],
   folderSet: Set<string>,
-  files: DroppedFileEntry[]
+  files: DroppedFileEntry[],
+  state: { skippedCount: number }
 ): Promise<void> {
   if (entry.isDirectory) {
     const dirName = entry.name.trim();
@@ -129,18 +145,26 @@ async function traverseEntry(
     try {
       children = await readAllDirectoryEntries(entry as WebKitFileSystemDirectoryEntry);
     } catch {
+      state.skippedCount += 1;
       return;
     }
 
     for (const child of children) {
-      await traverseEntry(child, nextSegments, folderSet, files);
+      await traverseEntry(child, nextSegments, folderSet, files, state);
     }
     return;
   }
 
   if (entry.isFile) {
+    if (isIgnoredSystemFile(entry.name)) {
+      return;
+    }
     const file = await readFileEntry(entry as WebKitFileSystemFileEntry);
-    if (!file || isIgnoredSystemFile(file.name)) {
+    if (!file) {
+      state.skippedCount += 1;
+      return;
+    }
+    if (isIgnoredSystemFile(file.name)) {
       return;
     }
     if (parentSegments.length > 0) {
@@ -162,11 +186,12 @@ export async function extractFromDataTransfer(
   dataTransfer: DataTransfer | null | undefined
 ): Promise<ExtractedUploadBatch> {
   if (!dataTransfer) {
-    return { folders: [], files: [] };
+    return { folders: [], files: [], skippedCount: 0 };
   }
 
   const folderSet = new Set<string>();
   const files: DroppedFileEntry[] = [];
+  const state = { skippedCount: 0 };
 
   const entries: WebKitFileSystemEntry[] = [];
   const fallbackFiles: File[] = [];
@@ -197,7 +222,7 @@ export async function extractFromDataTransfer(
   }
 
   for (const entry of entries) {
-    await traverseEntry(entry, [], folderSet, files);
+    await traverseEntry(entry, [], folderSet, files, state);
   }
 
   if (fallbackFiles.length > 0) {
@@ -211,6 +236,7 @@ export async function extractFromDataTransfer(
   return {
     folders: sortFoldersTopologically(folderSet),
     files,
+    skippedCount: state.skippedCount,
   };
 }
 

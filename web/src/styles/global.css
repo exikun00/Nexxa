@@ -145,4 +145,278 @@
   .nexxa-mobile-drawer-backdrop[data-open="true"] {
     opacity: 1;
   }
+
+  /* Markdown typography for Notes (.prose-nexxa) & Preview Modal (.prose-sm) */
+  .prose-nexxa,
+  .prose-sm {
+    color: var(--text-primary);
+    word-wrap: break-word;
+  }
+
+  .prose-nexxa > :first-child,
+  .prose-sm > :first-child {
+    margin-top: 0;
+  }
+
+  .prose-nexxa > :last-child,
+  .prose-sm > :last-child {
+    margin-bottom: 0;
+  }
+
+  .prose-nexxa h1,
+  .prose-nexxa h2,
+  .prose-nexxa h3,
+  .prose-nexxa h4,
+  .prose-sm h1,
+  .prose-sm h2,
+  .prose-sm h3,
+  .prose-sm h4 {
+    color: var(--text-primary);
+    font-weight: 650;
+    line-height: 1.3;
+    letter-spacing: -0.015em;
+  }
+
+  .prose-nexxa h1 {
+    font-size: 1.625em;
+    margin: 1.25em 0 0.6em;
+    padding-bottom: 0.3em;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .prose-nexxa h2 {
+    font-size: 1.35em;
+    margin: 1.2em 0 0.5em;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .prose-nexxa h3 {
+    font-size: 1.15em;
+    margin: 1.1em 0 0.45em;
+  }
+
+  .prose-nexxa h4 {
+    font-size: 1em;
+    margin: 1em 0 0.4em;
+  }
+
+  .prose-sm h1 {
+    font-size: 1.45em;
+    margin: 1em 0 0.5em;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .prose-sm h2 {
+    font-size: 1.25em;
+    margin: 1em 0 0.45em;
+    padding-bottom: 0.2em;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .prose-sm h3 {
+    font-size: 1.1em;
+    margin: 0.9em 0 0.4em;
+  }
+
+  .prose-sm h4 {
+    font-size: 1em;
+    margin: 0.85em 0 0.35em;
+  }
+
+  .prose-nexxa p {
+    margin: 0.75em 0;
+  }
+
+  .prose-sm p {
+    margin: 0.6em 0;
+  }
+
+  .prose-nexxa ul,
+  .prose-nexxa ol,
+  .prose-sm ul,
+  .prose-sm ol {
+    margin: 0.75em 0;
+    padding-left: 1.5em;
+  }
+
+  .prose-nexxa ul,
+  .prose-sm ul {
+    list-style-type: disc;
+  }
+
+  .prose-nexxa ol,
+  .prose-sm ol {
+    list-style-type: decimal;
+  }
+
+  .prose-nexxa ul ul,
+  .prose-sm ul ul {
+    list-style-type: circle;
+    margin: 0.25em 0;
+  }
+
+  .prose-nexxa ul ul ul,
+  .prose-sm ul ul ul {
+    list-style-type: square;
+  }
+
+  .prose-nexxa li,
+  .prose-sm li {
+    margin: 0.3em 0;
+  }
+
+  .prose-nexxa li > p,
+  .prose-sm li > p {
+    margin: 0.25em 0;
+  }
+
+  .prose-nexxa ul.contains-task-list,
+  .prose-sm ul.contains-task-list {
+    list-style-type: none;
+    padding-left: 0.25em;
+  }
+
+  .prose-nexxa li.task-list-item,
+  .prose-sm li.task-list-item {
+    list-style-type: none;
+  }
+
+  .prose-nexxa li.task-list-item input[type="checkbox"],
+  .prose-sm li.task-list-item input[type="checkbox"] {
+    margin-right: 0.5em;
+    vertical-align: middle;
+    accent-color: var(--accent-solid);
+    width: 0.95em;
+    height: 0.95em;
+    border-radius: 3px;
+  }
+
+  .prose-nexxa blockquote,
+  .prose-sm blockquote {
+    margin: 1em 0;
+    padding: 0.55em 1em;
+    border-left: 3px solid var(--accent-border);
+    background-color: var(--bg-subtle);
+    color: var(--text-secondary);
+    border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  }
+
+  .prose-nexxa blockquote > :first-child,
+  .prose-sm blockquote > :first-child {
+    margin-top: 0;
+  }
+
+  .prose-nexxa blockquote > :last-child,
+  .prose-sm blockquote > :last-child {
+    margin-bottom: 0;
+  }
+
+  .prose-nexxa code,
+  .prose-sm code {
+    font-family: var(--font-mono);
+    font-size: 0.875em;
+    padding: 0.15em 0.4em;
+    border-radius: 6px;
+    background-color: var(--bg-subtle);
+    color: var(--text-primary);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .prose-nexxa pre,
+  .prose-sm pre {
+    margin: 1em 0;
+    padding: 0.9em 1.1em;
+    overflow-x: auto;
+    background-color: var(--bg-subtle);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-control);
+    line-height: 1.6;
+  }
+
+  .prose-sm pre {
+    margin: 0.75em 0;
+    padding: 0.75em 0.95em;
+  }
+
+  .prose-nexxa pre code,
+  .prose-sm pre code {
+    background-color: transparent;
+    border: 0;
+    padding: 0;
+    border-radius: 0;
+    font-size: 0.85em;
+    color: var(--text-primary);
+  }
+
+  .prose-nexxa table,
+  .prose-sm table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 1em 0;
+    font-size: 0.9em;
+  }
+
+  .prose-nexxa th,
+  .prose-nexxa td,
+  .prose-sm th,
+  .prose-sm td {
+    border: 1px solid var(--border-subtle);
+    padding: 0.5em 0.75em;
+    text-align: left;
+    vertical-align: top;
+  }
+
+  .prose-nexxa th,
+  .prose-sm th {
+    background-color: var(--bg-subtle);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .prose-nexxa tbody tr:nth-child(even),
+  .prose-sm tbody tr:nth-child(even) {
+    background-color: var(--bg-canvas);
+  }
+
+  .prose-nexxa hr,
+  .prose-sm hr {
+    border: 0;
+    border-top: 1px solid var(--border-subtle);
+    margin: 1.5em 0;
+  }
+
+  .prose-nexxa a,
+  .prose-sm a {
+    color: var(--accent-solid);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .prose-nexxa a:hover,
+  .prose-sm a:hover {
+    color: var(--accent-solid-hover);
+  }
+
+  .prose-nexxa img,
+  .prose-sm img {
+    max-width: 100%;
+    height: auto;
+    border-radius: var(--radius-control);
+    margin: 0.75em 0;
+    border: 1px solid var(--border-subtle);
+  }
+
+  .prose-nexxa strong,
+  .prose-sm strong {
+    font-weight: 650;
+    color: var(--text-primary);
+  }
+
+  .prose-nexxa del,
+  .prose-sm del {
+    color: var(--text-muted);
+    text-decoration: line-through;
+  }
 }

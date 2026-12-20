@@ -15,6 +15,7 @@ export type TranslationKey = keyof typeof es;
 export type TranslationParams = Record<string, string | number>;
 
 export const LOCALE_STORAGE_KEY = 'nexxa_locale_cache';
+export const LOCALE_CHANGED_EVENT = 'nexxa:locale-changed';
 
 const DICTIONARIES: Record<LanguageCode, Record<TranslationKey, string>> = {
   es,
@@ -81,6 +82,12 @@ function applyDocumentLocale(locale: SupportedLocale): void {
   }
 }
 
+function dispatchLocaleChanged(locale: SupportedLocale): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new CustomEvent<SupportedLocale>(LOCALE_CHANGED_EVENT, { detail: locale }));
+  }
+}
+
 function useSafeAuthUser(): UserProfile | null {
   try {
     return useAuth().user;
@@ -119,6 +126,7 @@ export function I18nProvider({ children, initialLocale }: I18nProviderProps) {
   useEffect(() => {
     applyDocumentLocale(activeLocale);
     writeCachedLocale(activeLocale);
+    dispatchLocaleChanged(activeLocale);
     if (authUser) {
       setUnauthenticatedLocale(activeLocale);
     }
@@ -129,6 +137,7 @@ export function I18nProvider({ children, initialLocale }: I18nProviderProps) {
     setUnauthenticatedLocale(normalized);
     writeCachedLocale(normalized);
     applyDocumentLocale(normalized);
+    dispatchLocaleChanged(normalized);
   }, []);
 
   const value = useMemo<I18nContextValue>(() => {
@@ -144,6 +153,10 @@ export function I18nProvider({ children, initialLocale }: I18nProviderProps) {
   }, [activeLocale, setLocale]);
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>;
+}
+
+export function useOptionalI18n(): I18nContextValue | null {
+  return useContext(I18nContext);
 }
 
 /**
@@ -172,6 +185,7 @@ export function useI18n(): I18nContextValue {
         const normalized = normalizeLocale(nextLocale);
         writeCachedLocale(normalized);
         applyDocumentLocale(normalized);
+        dispatchLocaleChanged(normalized);
       },
     };
   }, [fallbackLocale]);

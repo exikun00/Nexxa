@@ -1367,4 +1367,165 @@ describe('FilesPage (Square Cards, Floating Info Panel, Mobile Toolbar, Selectio
       globalThis.IntersectionObserver = originalIO;
     }
   });
+
+  it('preserves failed items in the cut clipboard on partial move failure and clears only once remaining items succeed', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path.startsWith('/storage/stats')) {
+        return {
+          files: { max_bytes: 1000, used_bytes: 100, remaining_bytes: 900, usage_percent: 10, over_quota: false, uploads_disabled: false },
+          categories: { images_bytes: 0, videos_bytes: 0, text_bytes: 100, other_bytes: 0 },
+          thumbnails: { max_bytes: 100, used_bytes: 0, remaining_bytes: 100, threshold_percent: 90, threshold_reached: false, disabled: false },
+        };
+      }
+      if (path.includes('folder_id=f-sub')) {
+        return {
+          folder: mockContents.folders[0],
+          breadcrumbs: [mockContents.folders[0]],
+          folders: [],
+          files: [],
+        };
+      }
+      return mockContents;
+    });
+
+    let failMp3 = true;
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockImplementation(async (path) => {
+      if (path === '/files/file-mp3' && failMp3) {
+        throw new ApiError(409, 'NAME_CONFLICT', 'Ya existe cancion.mp3 en destino.');
+      }
+      return {};
+    });
+
+    const user = userEvent.setup();
+    renderFilesPage();
+
+    expect(await screen.findByText('notas.txt')).toBeInTheDocument();
+
+    // Select both notas.txt and cancion.mp3 using Ctrl+click
+    await user.click(screen.getByText('notas.txt'));
+    await user.keyboard('{Control>}');
+    await user.click(screen.getByText('cancion.mp3'));
+    await user.keyboard('{/Control}');
+
+    // Cut the 2 selected files via Ctrl+X
+    await screen.findByTestId('floating-selection-bar');
+    await user.keyboard('{Control>}x{/Control}');
+    expect(await screen.findByText(/2 elementos cortados/i)).toBeInTheDocument();
+
+    // Navigate into Proyectos (f-sub)
+    await user.dblClick(screen.getByText('Proyectos'));
+    await waitFor(() => {
+      expect(screen.getByText(/cortados:\s*2/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /pegar aquí/i })).toBeInTheDocument();
+    });
+
+    // Paste: file-txt succeeds, file-mp3 fails -> clipboard keeps ONLY the 1 failed item
+    await user.click(screen.getByRole('button', { name: /pegar aquí/i }));
+
+    expect(await screen.findByText('Ya existe cancion.mp3 en destino.')).toBeInTheDocument();
+    expect(patchSpy).toHaveBeenCalledWith('/files/file-txt', { folder_id: 'f-sub', move_to_root: false });
+    expect(patchSpy).toHaveBeenCalledWith('/files/file-mp3', { folder_id: 'f-sub', move_to_root: false });
+
+    await waitFor(() => {
+      expect(screen.getByText(/cortados:\s*1/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /pegar aquí/i })).toBeInTheDocument();
+    });
+
+    // Retry paste now that file-mp3 succeeds -> only file-mp3 is retried, and clipboard clears completely
+    patchSpy.mockClear();
+    failMp3 = false;
+    await user.click(screen.getByRole('button', { name: /pegar aquí/i }));
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(1);
+      expect(patchSpy).toHaveBeenCalledWith('/files/file-mp3', { folder_id: 'f-sub', move_to_root: false });
+      expect(screen.queryByRole('button', { name: /pegar aquí/i })).not.toBeInTheDocument();
+      expect(screen.queryByText(/cortados:/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows a warning toast when dropped entries contain unreadable items while still uploading valid files', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path.startsWith('/storage/stats')) {
+        return {
+          files: { max_bytes: 1000, used_bytes: 100, remaining_bytes: 900, usage_percent: 10, over_quota: false, uploads_disabled: false },
+          categories: { images_bytes: 0, videos_bytes: 0, text_bytes: 100, other_bytes: 0 },
+          thumbnails: { max_bytes: 100, used_bytes: 0, remaining_bytes: 100, threshold_percent: 90, threshold_reached: false, disabled: false },
+        };
+      }
+      return mockContents;
+    });
+
+    const uploadSpy = vi.spyOn(filesApi, 'uploadFileWithProgress').mockImplementation((file, folderId) => ({
+      promise: Promise.resolve({
+        id: 'uploaded-1',
+        folder_id: folderId,
+        name: file.name,
+        mime_type: 'text/plain',
+        size_bytes: 2,
+        sha256: 'abc',
+        is_plain_text: true,
+        is_previewable: false,
+        has_thumbnail: false,
+        thumbnail_version: 0,
+        created_at: '2026-12-11T00:00:00Z',
+        updated_at: '2026-12-11T00:00:00Z',
+      }),
+      abort: vi.fn(),
+    }));
+
+    render(
+      <MemoryRouter initialEntries={['/files']}>
+        <ToastProvider>
+          <UploadProvider>
+            <FileClipboardProvider>
+              <Routes>
+                <Route path="/files" element={<FilesPage />} />
+              </Routes>
+            </FileClipboardProvider>
+          </UploadProvider>
+        </ToastProvider>
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('notas.txt')).toBeInTheDocument();
+
+    const validFile = new File(['ok'], 'ok.txt', { type: 'text/plain' });
+    const dataTransfer = {
+      types: ['Files'],
+      files: [] as unknown as FileList,
+      items: [
+        {
+          kind: 'file',
+          webkitGetAsEntry: () => ({
+            isFile: true,
+            isDirectory: false,
+            name: 'ok.txt',
+            file: (success: (f: File) => void) => success(validFile),
+          }),
+        },
+        {
+          kind: 'file',
+          webkitGetAsEntry: () => ({
+            isFile: true,
+            isDirectory: false,
+            name: 'broken.bin',
+            file: (_success: (f: File) => void, error?: (err: DOMException) => void) =>
+              error?.(new DOMException('Permission denied', 'NotReadableError')),
+          }),
+        },
+      ],
+    };
+
+    const workspace = screen.getByTestId('files-workspace');
+    fireEvent.drop(workspace, { dataTransfer });
+
+    expect(
+      await screen.findByText('1 elemento no pudo leerse al arrastrar y fue omitido.')
+    ).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(uploadSpy).toHaveBeenCalledTimes(1);
+    });
+  });
 });

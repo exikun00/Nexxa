@@ -355,4 +355,96 @@ describe('SettingsPage', () => {
     expect(screen.getAllByText('Fallo guardando modo.')).toHaveLength(1);
     expect(document.documentElement.dataset.mode).toBe('light');
   });
+
+  it('displays real ApiError messages for session load/revoke failures and reloads sessions when revoking a single session fails', async () => {
+    let sessionsGetCalls = 0;
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') return mockStorageStats;
+      sessionsGetCalls += 1;
+      if (sessionsGetCalls === 1) {
+        return {
+          items: [
+            {
+              id: 's-current',
+              client_type: 'web',
+              device_name: 'Chrome Desktop',
+              ip_address: '127.0.0.1',
+              is_current: true,
+              last_used_at: '2026-12-08T12:00:00Z',
+              created_at: '2026-12-08T10:00:00Z',
+              expires_at: '2027-01-07T10:00:00Z',
+            },
+            {
+              id: 's-stale',
+              client_type: 'mobile',
+              device_name: 'Old Phone',
+              ip_address: '10.0.0.5',
+              is_current: false,
+              last_used_at: '2026-12-08T11:00:00Z',
+              created_at: '2026-12-08T09:00:00Z',
+              expires_at: '2027-01-07T09:00:00Z',
+            },
+          ],
+        };
+      }
+      // Second GET after failed revoke returns updated server state (stale session gone, new tablet present)
+      return {
+        items: [
+          {
+            id: 's-current',
+            client_type: 'web',
+            device_name: 'Chrome Desktop',
+            ip_address: '127.0.0.1',
+            is_current: true,
+            last_used_at: '2026-12-08T12:00:00Z',
+            created_at: '2026-12-08T10:00:00Z',
+            expires_at: '2027-01-07T10:00:00Z',
+          },
+          {
+            id: 's-rotated',
+            client_type: 'mobile',
+            device_name: 'New Tablet',
+            ip_address: '10.0.0.9',
+            is_current: false,
+            last_used_at: '2026-12-08T12:05:00Z',
+            created_at: '2026-12-08T12:01:00Z',
+            expires_at: '2027-01-07T12:01:00Z',
+          },
+        ],
+      };
+    });
+
+    vi.spyOn(apiClient, 'delete')
+      .mockRejectedValueOnce(new ApiError(404, 'SESSION_NOT_FOUND', 'La sesión ya fue revocada o rotada.'))
+      .mockRejectedValueOnce(new ApiError(503, 'SESSIONS_BUSY', 'Servicio de sesiones temporalmente ocupado.'));
+
+    const user = userEvent.setup();
+    renderSettings();
+
+    expect(await screen.findByText('Old Phone')).toBeInTheDocument();
+
+    // Failing single-session revoke shows real ApiError message AND reloads sessions to resync
+    await user.click(screen.getByRole('button', { name: /revocar sesión old phone/i }));
+    expect(await screen.findByText('La sesión ya fue revocada o rotada.')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(sessionsGetCalls).toBe(2);
+      expect(screen.queryByText('Old Phone')).not.toBeInTheDocument();
+      expect(screen.getByText('New Tablet')).toBeInTheDocument();
+    });
+
+    // Failing revoke-others shows real ApiError message
+    await user.click(screen.getByRole('button', { name: /cerrar las demás sesiones/i }));
+    expect(await screen.findByText('Servicio de sesiones temporalmente ocupado.')).toBeInTheDocument();
+  });
+
+  it('displays real ApiError message when loading active sessions fails', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') return mockStorageStats;
+      throw new ApiError(502, 'SESSIONS_UPSTREAM', 'No se pudo consultar la tabla de sesiones.');
+    });
+
+    renderSettings();
+
+    expect(await screen.findByText('No se pudo consultar la tabla de sesiones.')).toBeInTheDocument();
+  });
 });

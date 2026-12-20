@@ -18,6 +18,25 @@ type SearchScope = 'all' | 'files' | 'notes';
 type SearchSort = 'relevance' | 'updated_desc' | 'created_desc';
 type SearchDateField = 'updated_at' | 'created_at';
 
+const SEARCH_PAGE_SIZE = 50;
+
+function mergeSearchResultsUnique(
+  prev: SearchResultItem[],
+  incoming: SearchResultItem[]
+): SearchResultItem[] {
+  if (incoming.length === 0) return prev;
+  const seen = new Set(prev.map((item) => `${item.entity_type}:${item.entity_id}`));
+  const merged = [...prev];
+  for (const item of incoming) {
+    const key = `${item.entity_type}:${item.entity_id}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 function parseScope(raw: string | null): SearchScope {
   if (raw === 'files' || raw === 'notes') return raw;
   return 'all';
@@ -51,6 +70,7 @@ export function SearchPage() {
   const [results, setResults] = useState<SearchResultItem[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [hasSearched, setHasSearched] = useState(false);
 
   const requestIdRef = useRef(0);
@@ -86,10 +106,8 @@ export function SearchPage() {
     };
   }, []);
 
-  const runSearch = useCallback(async () => {
-    const reqId = ++requestIdRef.current;
-    setLoading(true);
-    try {
+  const buildSearchParams = useCallback(
+    (limit: number, offset: number) => {
       const params = new URLSearchParams();
       if (query.trim()) params.set('q', query.trim());
       params.set('scope', scope);
@@ -98,9 +116,23 @@ export function SearchPage() {
       if (dateTo) params.set('date_to', dateTo);
       if (effectiveTag) params.set('tag', effectiveTag);
       params.set('sort', sort);
-      params.set('limit', '50');
+      params.set('limit', String(limit));
+      if (offset > 0) {
+        params.set('offset', String(offset));
+      }
+      return params.toString();
+    },
+    [query, scope, dateField, dateFrom, dateTo, effectiveTag, sort]
+  );
 
-      const data = await apiClient.get<PaginatedResponse<SearchResultItem>>(`/search?${params.toString()}`);
+  const runSearch = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
+    setLoading(true);
+    setLoadingMore(false);
+    try {
+      const data = await apiClient.get<PaginatedResponse<SearchResultItem>>(
+        `/search?${buildSearchParams(SEARCH_PAGE_SIZE, 0)}`
+      );
       if (reqId !== requestIdRef.current) return;
       setResults(data.items ?? []);
       setTotal(data.total ?? 0);
@@ -113,7 +145,32 @@ export function SearchPage() {
         setLoading(false);
       }
     }
-  }, [query, scope, dateField, dateFrom, dateTo, effectiveTag, sort, notify, t]);
+  }, [buildSearchParams, notify, t]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (loadingMore || loading || results.length >= total) return;
+    const reqId = requestIdRef.current;
+    const nextOffset = results.length;
+    setLoadingMore(true);
+    try {
+      const data = await apiClient.get<PaginatedResponse<SearchResultItem>>(
+        `/search?${buildSearchParams(SEARCH_PAGE_SIZE, nextOffset)}`
+      );
+      if (reqId !== requestIdRef.current) return;
+      const incoming = data.items ?? [];
+      setResults((prev) => mergeSearchResultsUnique(prev, incoming));
+      setTotal((prevTotal) =>
+        typeof data.total === 'number' ? data.total : Math.max(prevTotal, nextOffset + incoming.length)
+      );
+    } catch (err) {
+      if (reqId !== requestIdRef.current) return;
+      notify(err instanceof ApiError ? err.message : t('search.error'), 'danger');
+    } finally {
+      if (reqId === requestIdRef.current) {
+        setLoadingMore(false);
+      }
+    }
+  }, [loadingMore, loading, results.length, total, buildSearchParams, notify, t]);
 
   // Debounced live search & full URL sync (skips redundant empty search on initial mount)
   useEffect(() => {
@@ -135,6 +192,7 @@ export function SearchPage() {
     if (!hasActiveCriteria) {
       requestIdRef.current += 1;
       setLoading(false);
+      setLoadingMore(false);
       setHasSearched(false);
       setResults([]);
       setTotal(0);
@@ -448,6 +506,25 @@ export function SearchPage() {
                 </div>
               </div>
             ))}
+
+            {results.length < total && (
+              <div
+                data-testid="search-pagination-footer"
+                className="pt-2 flex flex-col items-center gap-2"
+              >
+                <p className="text-xs m-0" style={{ color: 'var(--text-muted)' }}>
+                  {t('search.showingCount', { shown: results.length, total })}
+                </p>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  loading={loadingMore}
+                  onClick={() => void handleLoadMore()}
+                >
+                  {t('search.loadMore')}
+                </Button>
+              </div>
+            )}
           </div>
         )}
       </div>
