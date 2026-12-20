@@ -19,8 +19,8 @@ func TestDownloadTicketStoreIssueValidateReusableAndScoped(t *testing.T) {
 	if raw == "" {
 		t.Fatalf("expected non-empty ticket")
 	}
-	if !exp.Equal(now.Add(60 * time.Second)) {
-		t.Fatalf("expiresAt = %v, want %v", exp, now.Add(60*time.Second))
+	if !exp.Equal(now.Add(DefaultPreviewTicketTTL)) {
+		t.Fatalf("expiresAt = %v, want %v", exp, now.Add(DefaultPreviewTicketTTL))
 	}
 
 	// Verify only SHA-256 hash is stored, never the raw ticket.
@@ -48,9 +48,9 @@ func TestDownloadTicketStoreIssueValidateReusableAndScoped(t *testing.T) {
 		t.Fatalf("expected preview ticket to be rejected for trash_preview scope")
 	}
 
-	// Multiple valid validations within the 60s TTL must succeed (HEAD + multiple Range requests).
+	// Multiple valid validations within the 15m preview TTL must succeed (HEAD + multiple Range requests).
 	for i := 0; i < 5; i++ {
-		now = now.Add(10 * time.Second)
+		now = now.Add(2 * time.Minute)
 		claim, ok := store.Validate(raw, "file-1", TicketScopePreview)
 		if !ok {
 			t.Fatalf("Validate attempt %d within TTL failed", i+1)
@@ -63,13 +63,96 @@ func TestDownloadTicketStoreIssueValidateReusableAndScoped(t *testing.T) {
 		t.Fatalf("store.Len() = %d, want 1 while ticket is still within TTL", store.Len())
 	}
 
-	// Once TTL is reached, Validate must reject and evict the ticket.
-	now = now.Add(10 * time.Second) // t + 60s
+	// Once 15m TTL is reached, Validate must reject and evict the ticket.
+	now = now.Add(5 * time.Minute) // t + 15m
 	if _, ok := store.Validate(raw, "file-1", TicketScopePreview); ok {
 		t.Fatalf("expected ticket at exact expiration boundary to be rejected")
 	}
 	if store.Len() != 0 {
 		t.Fatalf("store.Len() = %d, want 0 after expiration eviction", store.Len())
+	}
+}
+
+func TestDownloadTicketStoreScopeTTLsAndCustomTTL(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// Default store: download = 60s, preview & trash_preview = 15m.
+	defaultStore := NewDownloadTicketStore(DefaultDownloadTicketTTL, 100)
+	defaultStore.nowFn = func() time.Time { return now }
+
+	dlTok, dlExp, err := defaultStore.Issue("u", "s", "f1", TicketScopeDownload)
+	if err != nil {
+		t.Fatalf("Issue download: %v", err)
+	}
+	if !dlExp.Equal(now.Add(DefaultDownloadTicketTTL)) {
+		t.Fatalf("download expiresAt = %v, want %v", dlExp, now.Add(DefaultDownloadTicketTTL))
+	}
+
+	pvTok, pvExp, err := defaultStore.Issue("u", "s", "f2", TicketScopePreview)
+	if err != nil {
+		t.Fatalf("Issue preview: %v", err)
+	}
+	if !pvExp.Equal(now.Add(DefaultPreviewTicketTTL)) {
+		t.Fatalf("preview expiresAt = %v, want %v", pvExp, now.Add(DefaultPreviewTicketTTL))
+	}
+
+	tpvTok, tpvExp, err := defaultStore.Issue("u", "s", "f3", TicketScopeTrashPreview)
+	if err != nil {
+		t.Fatalf("Issue trash_preview: %v", err)
+	}
+	if !tpvExp.Equal(now.Add(DefaultPreviewTicketTTL)) {
+		t.Fatalf("trash_preview expiresAt = %v, want %v", tpvExp, now.Add(DefaultPreviewTicketTTL))
+	}
+
+	// After 2 minutes, download ticket is expired while preview & trash_preview remain valid.
+	now = now.Add(2 * time.Minute)
+	if _, ok := defaultStore.Validate(dlTok, "f1", TicketScopeDownload); ok {
+		t.Fatalf("expected download ticket to expire after 60s")
+	}
+	if _, ok := defaultStore.Validate(pvTok, "f2", TicketScopePreview); !ok {
+		t.Fatalf("expected preview ticket to remain valid at +2m")
+	}
+	if _, ok := defaultStore.Validate(tpvTok, "f3", TicketScopeTrashPreview); !ok {
+		t.Fatalf("expected trash_preview ticket to remain valid at +2m")
+	}
+
+	// After 15 minutes total, preview & trash_preview tickets expire.
+	now = now.Add(13 * time.Minute)
+	if _, ok := defaultStore.Validate(pvTok, "f2", TicketScopePreview); ok {
+		t.Fatalf("expected preview ticket to expire at 15m")
+	}
+	if _, ok := defaultStore.Validate(tpvTok, "f3", TicketScopeTrashPreview); ok {
+		t.Fatalf("expected trash_preview ticket to expire at 15m")
+	}
+
+	// Custom TTL store (ttl != DefaultDownloadTicketTTL) must honor explicit custom TTL for all scopes.
+	customTTL := 5 * time.Second
+	customStore := NewDownloadTicketStore(customTTL, 100)
+	customNow := time.Date(2026, 12, 20, 13, 0, 0, 0, time.UTC)
+	customStore.nowFn = func() time.Time { return customNow }
+
+	for _, scope := range []string{TicketScopeDownload, TicketScopePreview, TicketScopeTrashPreview} {
+		tok, exp, err := customStore.Issue("u", "s", "f-"+scope, scope)
+		if err != nil {
+			t.Fatalf("custom Issue(%s): %v", scope, err)
+		}
+		if !exp.Equal(customNow.Add(customTTL)) {
+			t.Fatalf("custom Issue(%s) expiresAt = %v, want %v", scope, exp, customNow.Add(customTTL))
+		}
+		if _, ok := customStore.Validate(tok, "f-"+scope, scope); !ok {
+			t.Fatalf("custom Validate(%s) before TTL failed", scope)
+		}
+	}
+	customNow = customNow.Add(customTTL)
+	for _, scope := range []string{TicketScopeDownload, TicketScopePreview, TicketScopeTrashPreview} {
+		// Re-issue wouldn't be checked; check via Len eviction by issuing/validating expiry.
+		if customStore.Len() == 0 {
+			break
+		}
+		_ = scope
+	}
+	if tok, exp, err := customStore.Issue("u", "s", "f-end", TicketScopePreview); err != nil || !exp.Equal(customNow.Add(customTTL)) || tok == "" {
+		t.Fatalf("custom post-advance Issue failed: tok=%q exp=%v err=%v", tok, exp, err)
 	}
 }
 

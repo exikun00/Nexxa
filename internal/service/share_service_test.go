@@ -6,7 +6,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -848,5 +850,117 @@ func TestShareServicePasswordContextCancellation(t *testing.T) {
 
 	if _, err := shareSvc.UnlockPublic(canceledCtx, link.Token, pass); !errors.Is(err, context.Canceled) {
 		t.Fatalf("UnlockPublic with cancelled ctx err = %v, want context.Canceled", err)
+	}
+}
+
+func TestShareFolderZIPPinnedDescriptorsSurviveConcurrentBlobDeletion(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	shareSvc := newShareTestSvc(t, env)
+
+	root, err := env.files.CreateFolder(ctx, env.ownerID, "PinnedZIP", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	// Two files with identical content share the exact same CAS blob, plus a second distinct blob.
+	f1, err := env.files.CreateTextFile(ctx, env.ownerID, &root.ID, "copy1.txt", "contenido-compartido-estable")
+	if err != nil {
+		t.Fatalf("CreateTextFile f1: %v", err)
+	}
+	f2, err := env.files.CreateTextFile(ctx, env.ownerID, &root.ID, "copy2.txt", "contenido-compartido-estable")
+	if err != nil {
+		t.Fatalf("CreateTextFile f2: %v", err)
+	}
+	f3, err := env.files.CreateTextFile(ctx, env.ownerID, &root.ID, "unico.txt", "contenido-unico-intacto")
+	if err != nil {
+		t.Fatalf("CreateTextFile f3: %v", err)
+	}
+
+	link, err := shareSvc.Create(ctx, env.ownerID, CreateShareInput{
+		TargetType: domain.ShareTargetFolder,
+		TargetID:   root.ID,
+	})
+	if err != nil {
+		t.Fatalf("Create folder share: %v", err)
+	}
+
+	prep, err := shareSvc.PrepareDownload(ctx, link.Token, "")
+	if err != nil {
+		t.Fatalf("PrepareDownload: %v", err)
+	}
+	defer func() { _ = prep.Close() }()
+
+	// Simulate owner purging every physical blob from disk AFTER prepare but BEFORE streaming ZIP.
+	if err := env.blobs.Delete(f1.BlobID); err != nil {
+		t.Fatalf("delete f1/f2 blob: %v", err)
+	}
+	if f2.BlobID != f1.BlobID {
+		if err := env.blobs.Delete(f2.BlobID); err != nil {
+			t.Fatalf("delete f2 blob: %v", err)
+		}
+	}
+	if err := env.blobs.Delete(f3.BlobID); err != nil {
+		t.Fatalf("delete f3 blob: %v", err)
+	}
+
+	var buf bytes.Buffer
+	if err := prep.StreamZIP(&buf); err != nil {
+		t.Fatalf("StreamZIP failed after concurrent blob deletion: %v", err)
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	if err != nil {
+		t.Fatalf("zip.NewReader failed (corrupt ZIP): %v", err)
+	}
+	got := make(map[string]string, len(zr.File))
+	for _, zf := range zr.File {
+		rc, err := zf.Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", zf.Name, err)
+		}
+		b, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", zf.Name, err)
+		}
+		got[zf.Name] = string(b)
+	}
+	if got["copy1.txt"] != "contenido-compartido-estable" ||
+		got["copy2.txt"] != "contenido-compartido-estable" ||
+		got["unico.txt"] != "contenido-unico-intacto" {
+		t.Fatalf("unexpected ZIP contents after concurrent blob deletion: %+v", got)
+	}
+}
+
+func TestShareResolveOwnerThemeLogsDBErrorWithoutSwallowing(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	shareSvc := newShareTestSvc(t, env)
+
+	var logBuf bytes.Buffer
+	prevLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	// 1. Non-existent owner (sql.ErrNoRows) uses default theme silently with NO warning log.
+	c, m := shareSvc.resolveOwnerTheme(ctx, "nonexistent-owner-id")
+	if c != domain.ThemePeriwinkle || m != domain.ThemeModeLight {
+		t.Fatalf("missing owner theme = (%q, %q), want (periwinkle, light)", c, m)
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("expected no warning log for sql.ErrNoRows, got: %s", logBuf.String())
+	}
+
+	// 2. Real SQLite error logs a structured WARN before returning default theme.
+	if _, err := env.db.Writer().ExecContext(ctx, `PRAGMA foreign_keys = OFF; DROP TABLE users;`); err != nil {
+		t.Fatalf("drop users table: %v", err)
+	}
+	c, m = shareSvc.resolveOwnerTheme(ctx, env.ownerID)
+	if c != domain.ThemePeriwinkle || m != domain.ThemeModeLight {
+		t.Fatalf("db-error theme = (%q, %q), want (periwinkle, light)", c, m)
+	}
+	logs := logBuf.String()
+	if !strings.Contains(logs, "level=WARN") || !strings.Contains(logs, "failed to load share owner theme") || !strings.Contains(logs, env.ownerID) {
+		t.Fatalf("expected structured WARN log on real DB error, got:\n%s", logs)
 	}
 }

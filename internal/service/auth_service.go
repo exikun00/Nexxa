@@ -224,6 +224,8 @@ func (s *AuthService) BootstrapAdmin(ctx context.Context) (created bool, tempPas
 		MustChangePassword: true,
 		ThemeColor:         domain.ThemePeriwinkle,
 		ThemeMode:          domain.ThemeModeLight,
+		TimeFormat:         "12h",
+		TimezoneOffsetMin:  defaultTimezoneOffsetForLocale(s.defaultLocale),
 		CreatedAt:          now,
 		UpdatedAt:          now,
 	}
@@ -618,10 +620,17 @@ func (s *AuthService) UpdateCredentials(
 	// Preserve client metadata from the active session if available.
 	clientType := domain.ClientTypeWeb
 	deviceName := sanitizeDeviceName(in.DeviceName)
-	if curSess, err := s.sessions.GetByID(ctx, currentSessionID); err == nil {
-		clientType = curSess.ClientType
-		if curSess.DeviceName != "" {
-			deviceName = curSess.DeviceName
+	if currentSessionID != "" {
+		curSess, err := s.sessions.GetByID(ctx, currentSessionID)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return AuthResult{}, fmt.Errorf("load current session: %w", err)
+			}
+		} else {
+			clientType = curSess.ClientType
+			if curSess.DeviceName != "" {
+				deviceName = curSess.DeviceName
+			}
 		}
 	}
 
@@ -867,4 +876,17 @@ func sanitizeDeviceName(raw string) string {
 		return string(runes[:maxDeviceNameLength])
 	}
 	return s
+}
+
+func defaultTimezoneOffsetForLocale(locale string) int {
+	switch strings.TrimSpace(locale) {
+	case "es_DO":
+		return -240
+	case "es_ES":
+		return 60
+	case "en_US":
+		return -300
+	default:
+		return -240
+	}
 }

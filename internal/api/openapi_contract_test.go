@@ -3,8 +3,10 @@ package api
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -13,6 +15,9 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/exikun00/Nexxa/docs"
+	"github.com/exikun00/Nexxa/internal/database"
+	"github.com/exikun00/Nexxa/internal/domain"
+	"github.com/exikun00/Nexxa/internal/repository"
 	"github.com/exikun00/Nexxa/internal/security"
 	"github.com/exikun00/Nexxa/internal/service"
 	"github.com/exikun00/Nexxa/internal/thumbnails"
@@ -76,14 +81,11 @@ func TestOpenAPIContractMatchesRouter(t *testing.T) {
 		}
 	}
 
-	// Verify GET /api/v1/openapi.yaml serves the spec cleanly.
+	// Verify GET /api/v1/openapi.yaml requires authentication by default.
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/openapi.yaml", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /api/v1/openapi.yaml status = %d, want 200", rec.Code)
-	}
-	if !strings.Contains(rec.Body.String(), "openapi: 3.1.0") {
-		t.Errorf("openapi.yaml response missing openapi header")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/v1/openapi.yaml without auth status = %d, want 401", rec.Code)
 	}
 
 	// Verify SPA fallback vs /api/* JSON 404.
@@ -97,6 +99,78 @@ func TestOpenAPIContractMatchesRouter(t *testing.T) {
 	router.ServeHTTP(api404, httptest.NewRequest(http.MethodGet, "/api/v1/no-existe", nil))
 	if api404.Code != http.StatusNotFound || !strings.Contains(api404.Header().Get("Content-Type"), "application/json") {
 		t.Errorf("API 404 failed: status=%d ct=%q", api404.Code, api404.Header().Get("Content-Type"))
+	}
+}
+
+func TestOpenAPIEndpointAuthAndExposeFlag(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	if err != nil {
+		t.Fatalf("NewTokenManager: %v", err)
+	}
+	authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+	_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	loginRes, err := authSvc.Login(ctx, service.LoginInput{
+		Username:   "admin",
+		Password:   tempPass,
+		ClientType: domain.ClientTypeMobile,
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+
+	// Default (ExposeOpenAPI: false): 401 without auth, 200 with valid Bearer JWT.
+	protectedRouter := NewRouter(ServerConfig{
+		Logger:       discardLogger(),
+		AuthService:  authSvc,
+		TokenManager: tm,
+	})
+
+	unauthRec := httptest.NewRecorder()
+	protectedRouter.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, "/api/v1/openapi.yaml", nil))
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("default GET /api/v1/openapi.yaml without auth status = %d, want 401", unauthRec.Code)
+	}
+
+	authReq := httptest.NewRequest(http.MethodGet, "/api/v1/openapi.yaml", nil)
+	authReq.Header.Set("Authorization", "Bearer "+loginRes.AccessToken)
+	authRec := httptest.NewRecorder()
+	protectedRouter.ServeHTTP(authRec, authReq)
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("authenticated GET /api/v1/openapi.yaml status = %d, want 200 (body=%s)", authRec.Code, authRec.Body.String())
+	}
+	if !strings.Contains(authRec.Body.String(), "openapi: 3.1.0") {
+		t.Errorf("authenticated openapi.yaml response missing openapi header")
+	}
+
+	// Opt-in (ExposeOpenAPI: true): 200 without auth.
+	exposedRouter := NewRouter(ServerConfig{
+		Logger:        discardLogger(),
+		ExposeOpenAPI: true,
+		AuthService:   authSvc,
+		TokenManager:  tm,
+	})
+
+	pubRec := httptest.NewRecorder()
+	exposedRouter.ServeHTTP(pubRec, httptest.NewRequest(http.MethodGet, "/api/v1/openapi.yaml", nil))
+	if pubRec.Code != http.StatusOK {
+		t.Fatalf("exposed GET /api/v1/openapi.yaml status = %d, want 200", pubRec.Code)
+	}
+	if !strings.Contains(pubRec.Body.String(), "openapi: 3.1.0") {
+		t.Errorf("exposed openapi.yaml response missing openapi header")
 	}
 }
 

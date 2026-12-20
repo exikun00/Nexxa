@@ -1115,3 +1115,92 @@ func TestUserRepositoryUsernameConflict409(t *testing.T) {
 		t.Fatalf("UpdateCredentialsAndReplaceSessions duplicate username err = %v, want 409 CONFLICT", err)
 	}
 }
+
+func TestBootstrapAdminDerivesTimezoneOffsetFromDefaultLocale(t *testing.T) {
+	cases := []struct {
+		locale     string
+		wantOffset int
+	}{
+		{locale: "es_DO", wantOffset: -240},
+		{locale: "es_ES", wantOffset: 60},
+		{locale: "en_US", wantOffset: -300},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.locale, func(t *testing.T) {
+			ctx := context.Background()
+			svc, _ := newTestAuthService(t)
+			svc.SetPreferenceDefaults(tc.locale, 30)
+
+			created, tempPass, err := svc.BootstrapAdmin(ctx)
+			if err != nil || !created {
+				t.Fatalf("BootstrapAdmin(%s): created=%v err=%v", tc.locale, created, err)
+			}
+
+			loginRes, err := svc.Login(ctx, LoginInput{
+				Username:   DefaultAdminUsername,
+				Password:   tempPass,
+				ClientType: domain.ClientTypeWeb,
+			})
+			if err != nil {
+				t.Fatalf("Login(%s): %v", tc.locale, err)
+			}
+			if loginRes.User.TimezoneOffsetMin != tc.wantOffset {
+				t.Fatalf("BootstrapAdmin(%s) TimezoneOffsetMin = %d, want %d", tc.locale, loginRes.User.TimezoneOffsetMin, tc.wantOffset)
+			}
+			if loginRes.User.Locale != tc.locale {
+				t.Fatalf("BootstrapAdmin(%s) Locale = %q, want %q", tc.locale, loginRes.User.Locale, tc.locale)
+			}
+		})
+	}
+}
+
+func TestUpdateCredentialsPropagatesSessionLookupDBError(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	svc := NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+
+	_, tempPass, err := svc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	loginRes, err := svc.Login(ctx, LoginInput{
+		Username:   DefaultAdminUsername,
+		Password:   tempPass,
+		ClientType: domain.ClientTypeMobile,
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	claims, err := tm.ParseAccessToken(loginRes.AccessToken)
+	if err != nil {
+		t.Fatalf("ParseAccessToken: %v", err)
+	}
+
+	// Simulate a real SQLite error on the sessions table while users lookup & password verify succeed.
+	if _, err := db.Writer().ExecContext(ctx, `PRAGMA foreign_keys = OFF; DROP TABLE sessions;`); err != nil {
+		t.Fatalf("drop sessions table: %v", err)
+	}
+
+	_, err = svc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, UpdateCredentialsInput{
+		CurrentPassword: tempPass,
+		NewUsername:     "owner2",
+		NewPassword:     "NewValidPass#2026",
+	})
+	if err == nil {
+		t.Fatalf("expected UpdateCredentials to propagate SQLite error from sessions.GetByID")
+	}
+	if !strings.Contains(err.Error(), "load current session") {
+		t.Fatalf("expected wrapped session lookup error, got: %v", err)
+	}
+}

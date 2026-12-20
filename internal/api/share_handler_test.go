@@ -2,9 +2,11 @@ package api
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -514,17 +516,36 @@ func TestPublicShareDownloadAndUnlockAntiCacheHeaders(t *testing.T) {
 
 	var unlockRes service.UnlockShareResult
 	_ = json.Unmarshal(unlockRec.Body.Bytes(), &unlockRes)
+	var unlockCookie *http.Cookie
+	for _, c := range unlockRec.Result().Cookies() {
+		if c.Name == shareUnlockCookieName {
+			unlockCookie = c
+		}
+	}
+	if unlockCookie == nil || !unlockCookie.HttpOnly {
+		t.Fatalf("expected HttpOnly %s cookie from unlock", shareUnlockCookieName)
+	}
 
-	// 2. File download via ?unlock= query parameter carries anti-cache & no-referrer headers.
+	// 2. Query parameter ?unlock= MUST NOT authorize protected downloads (401) and still carries anti-cache headers.
 	dlQueryReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+fileShare.Token+"/download?unlock="+unlockRes.UnlockToken, nil)
 	dlQueryRec := httptest.NewRecorder()
 	router.ServeHTTP(dlQueryRec, dlQueryReq)
-	if dlQueryRec.Code != http.StatusOK {
-		t.Fatalf("file download (?unlock=) status = %d", dlQueryRec.Code)
+	if dlQueryRec.Code != http.StatusUnauthorized {
+		t.Fatalf("file download (?unlock=) status = %d, want 401", dlQueryRec.Code)
 	}
-	assertHeaders("file download ?unlock=", dlQueryRec)
+	assertHeaders("file download ?unlock= rejected", dlQueryRec)
 
-	// 3. File download via X-Share-Unlock-Token header carries anti-cache & no-referrer headers.
+	// 3. File download via HttpOnly unlock cookie succeeds and carries anti-cache & no-referrer headers.
+	dlCookieReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+fileShare.Token+"/download", nil)
+	dlCookieReq.AddCookie(unlockCookie)
+	dlCookieRec := httptest.NewRecorder()
+	router.ServeHTTP(dlCookieRec, dlCookieReq)
+	if dlCookieRec.Code != http.StatusOK {
+		t.Fatalf("file download (cookie) status = %d, want 200", dlCookieRec.Code)
+	}
+	assertHeaders("file download cookie", dlCookieRec)
+
+	// 4. File download via X-Share-Unlock-Token header carries anti-cache & no-referrer headers.
 	dlHdrReq := httptest.NewRequest(http.MethodGet, "/api/v1/public/shares/"+fileShare.Token+"/download", nil)
 	dlHdrReq.Header.Set("X-Share-Unlock-Token", unlockRes.UnlockToken)
 	dlHdrRec := httptest.NewRecorder()
@@ -534,7 +555,7 @@ func TestPublicShareDownloadAndUnlockAntiCacheHeaders(t *testing.T) {
 	}
 	assertHeaders("file download header", dlHdrRec)
 
-	// 4. Folder ZIP download carries anti-cache & no-referrer headers.
+	// 5. Folder ZIP download carries anti-cache & no-referrer headers.
 	dlFolderRec := doJSONReq(t, router, http.MethodGet, "/api/v1/public/shares/"+folderShare.Token+"/download", nil, "")
 	if dlFolderRec.Code != http.StatusOK {
 		t.Fatalf("folder download status = %d", dlFolderRec.Code)
@@ -561,5 +582,257 @@ func TestPublicShareUnlockCascadeIPAndTokenRateLimit(t *testing.T) {
 	}, "")
 	if blocked.Code != http.StatusTooManyRequests {
 		t.Fatalf("21st unlock across random tokens from same IP status = %d, want 429 (body=%s)", blocked.Code, blocked.Body.String())
+	}
+}
+
+func TestPublicShareSSEClosesOnExpirationAndQuotaExhaustion(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	blobs, _ := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+	hub := service.NewEventHub()
+	t.Cleanup(hub.Close)
+
+	userRepo := repository.NewUserRepository(db)
+	folderRepo := repository.NewFolderRepository(db)
+	fileRepo := repository.NewFileRepository(db)
+	shareRepo := repository.NewShareRepository(db)
+
+	authSvc := service.NewAuthService(userRepo, repository.NewSessionRepository(db), hasher, tm)
+	authSvc.SetEventHub(hub)
+	fileSvc := service.NewFileService(folderRepo, fileRepo, blobs, 10<<20, 1<<20)
+	trashSvc := service.NewTrashService(repository.NewTrashRepository(db), blobs, 30, 1<<20)
+	shareSvc := service.NewShareService(shareRepo, fileRepo, folderRepo, userRepo, blobs, hasher, tm)
+	shareSvc.SetEventHub(hub)
+
+	_, tempPass, _ := authSvc.BootstrapAdmin(ctx)
+	loginRes, _ := authSvc.Login(ctx, service.LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile})
+	claims, _ := tm.ParseAccessToken(loginRes.AccessToken)
+	updated, _ := authSvc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, service.UpdateCredentialsInput{
+		CurrentPassword: tempPass, NewUsername: "angel", NewPassword: "StrongPassword#1",
+	})
+
+	router := NewRouter(ServerConfig{
+		Version:         "1.0.0-test",
+		CookieSecure:    "false",
+		Logger:          discardLogger(),
+		DB:              db,
+		AuthService:     authSvc,
+		FileService:     fileSvc,
+		TrashService:    trashSvc,
+		ShareService:    shareSvc,
+		EventHub:        hub,
+		TokenManager:    tm,
+		SSEPingInterval: 40 * time.Millisecond,
+	})
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	doc, err := fileSvc.CreateTextFile(ctx, updated.User.ID, nil, "exp-sse.txt", "hola sse")
+	if err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+
+	// Case 1: share expires naturally by expires_at timer -> SSE emits share.revoked and closes cleanly.
+	shortExp := time.Now().UTC().Add(180 * time.Millisecond)
+	expLink, err := shareSvc.Create(ctx, updated.User.ID, service.CreateShareInput{
+		TargetType: domain.ShareTargetFile,
+		TargetID:   doc.ID,
+		ExpiresAt:  &shortExp,
+	})
+	if err != nil {
+		t.Fatalf("Create expiring share: %v", err)
+	}
+
+	expCtx, cancelExp := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelExp()
+	expReq, _ := http.NewRequestWithContext(expCtx, http.MethodGet, ts.URL+"/api/v1/public/shares/"+expLink.Token+"/events", nil)
+	expResp, err := http.DefaultClient.Do(expReq)
+	if err != nil {
+		t.Fatalf("open expiring share SSE: %v", err)
+	}
+	defer expResp.Body.Close()
+	if expResp.StatusCode != http.StatusOK {
+		t.Fatalf("expiring share SSE status = %d, want 200", expResp.StatusCode)
+	}
+	expBody, err := io.ReadAll(expResp.Body)
+	if err != nil {
+		t.Fatalf("read expiring share SSE: %v", err)
+	}
+	if !strings.Contains(string(expBody), "event: connected") || !strings.Contains(string(expBody), "event: share.revoked") {
+		t.Fatalf("expected connected + share.revoked on expiry, got:\n%s", string(expBody))
+	}
+
+	// Case 2: share exhausts max_downloads=1 while SSE is open -> periodic tick closes stream with share.revoked.
+	maxOne := 1
+	quotaLink, err := shareSvc.Create(ctx, updated.User.ID, service.CreateShareInput{
+		TargetType:   domain.ShareTargetFile,
+		TargetID:     doc.ID,
+		MaxDownloads: &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("Create quota share: %v", err)
+	}
+
+	qCtx, cancelQ := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelQ()
+	qReq, _ := http.NewRequestWithContext(qCtx, http.MethodGet, ts.URL+"/api/v1/public/shares/"+quotaLink.Token+"/events", nil)
+	qResp, err := http.DefaultClient.Do(qReq)
+	if err != nil {
+		t.Fatalf("open quota share SSE: %v", err)
+	}
+	defer qResp.Body.Close()
+
+	qReader := bufio.NewReader(qResp.Body)
+	if ev, _ := readSSEEvent(t, qReader); ev != "connected" {
+		t.Fatalf("expected connected event, got %q", ev)
+	}
+
+	// Exhaust max_downloads=1 via real HTTP download.
+	dlRec := doJSONReq(t, router, http.MethodGet, "/api/v1/public/shares/"+quotaLink.Token+"/download", nil, "")
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("quota download status = %d, want 200", dlRec.Code)
+	}
+
+	qRest, err := io.ReadAll(qReader)
+	if err != nil {
+		t.Fatalf("read quota share SSE after exhaustion: %v", err)
+	}
+	if !strings.Contains(string(qRest), "event: share.revoked") {
+		t.Fatalf("expected share.revoked after max_downloads exhaustion, got:\n%s", string(qRest))
+	}
+}
+
+func TestPublicShareInspectDownloadRateLimitsAndZIPConcurrencySemaphore(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	blobs, _ := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+
+	userRepo := repository.NewUserRepository(db)
+	folderRepo := repository.NewFolderRepository(db)
+	fileRepo := repository.NewFileRepository(db)
+	shareRepo := repository.NewShareRepository(db)
+
+	authSvc := service.NewAuthService(userRepo, repository.NewSessionRepository(db), hasher, tm)
+	fileSvc := service.NewFileService(folderRepo, fileRepo, blobs, 10<<20, 1<<20)
+	trashSvc := service.NewTrashService(repository.NewTrashRepository(db), blobs, 30, 1<<20)
+	shareSvc := service.NewShareService(shareRepo, fileRepo, folderRepo, userRepo, blobs, hasher, tm)
+
+	_, tempPass, _ := authSvc.BootstrapAdmin(ctx)
+	loginRes, _ := authSvc.Login(ctx, service.LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile})
+	claims, _ := tm.ParseAccessToken(loginRes.AccessToken)
+	updated, _ := authSvc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, service.UpdateCredentialsInput{
+		CurrentPassword: tempPass, NewUsername: "angel", NewPassword: "StrongPassword#1",
+	})
+
+	folder, err := fileSvc.CreateFolder(ctx, updated.User.ID, "ZipThrottle", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	if _, err := fileSvc.CreateTextFile(ctx, updated.User.ID, &folder.ID, "a.txt", "hello zip"); err != nil {
+		t.Fatalf("CreateTextFile: %v", err)
+	}
+	maxOne := 1
+	shareLink, err := shareSvc.Create(ctx, updated.User.ID, service.CreateShareInput{
+		TargetType:   domain.ShareTargetFolder,
+		TargetID:     folder.ID,
+		MaxDownloads: &maxOne,
+	})
+	if err != nil {
+		t.Fatalf("Create folder share: %v", err)
+	}
+
+	// 1. Inspect and download rate limiters return 429 with Retry-After.
+	rlRouter := NewRouter(ServerConfig{
+		Version:              "1.0.0-test",
+		CookieSecure:         "false",
+		Logger:               discardLogger(),
+		DB:                   db,
+		AuthService:          authSvc,
+		FileService:          fileSvc,
+		TrashService:         trashSvc,
+		ShareService:         shareSvc,
+		TokenManager:         tm,
+		ShareInspectLimiter:  security.NewRateLimiter(2, time.Minute),
+		ShareDownloadLimiter: security.NewRateLimiter(2, time.Minute),
+	})
+
+	for i := 0; i < 2; i++ {
+		rec := doJSONReq(t, rlRouter, http.MethodGet, "/api/v1/public/shares/"+shareLink.Token, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("inspect %d status = %d, want 200", i+1, rec.Code)
+		}
+	}
+	rlInspect := doJSONReq(t, rlRouter, http.MethodGet, "/api/v1/public/shares/"+shareLink.Token, nil, "")
+	if rlInspect.Code != http.StatusTooManyRequests || rlInspect.Header().Get("Retry-After") == "" {
+		t.Fatalf("3rd inspect = (status=%d, retry-after=%q), want (429, non-empty)", rlInspect.Code, rlInspect.Header().Get("Retry-After"))
+	}
+
+	for i := 0; i < 2; i++ {
+		rec := doJSONReq(t, rlRouter, http.MethodGet, "/api/v1/public/shares/nonexistent-dl-token/download", nil, "")
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("download %d status = %d, want 404", i+1, rec.Code)
+		}
+	}
+	rlDownload := doJSONReq(t, rlRouter, http.MethodGet, "/api/v1/public/shares/nonexistent-dl-token/download", nil, "")
+	if rlDownload.Code != http.StatusTooManyRequests || rlDownload.Header().Get("Retry-After") == "" {
+		t.Fatalf("3rd download = (status=%d, retry-after=%q), want (429, non-empty)", rlDownload.Code, rlDownload.Header().Get("Retry-After"))
+	}
+
+	// 2. Public ZIP concurrency semaphore returns 503 with Retry-After: 5, JSON error body,
+	// no ZIP headers, and does NOT consume max_downloads when saturated.
+	sh := &shareHandler{
+		shares: shareSvc,
+		logger: discardLogger(),
+		zipSem: make(chan struct{}, 1),
+	}
+	// Saturate the single ZIP slot.
+	sh.zipSem <- struct{}{}
+
+	r := chi.NewRouter()
+	r.Get("/api/v1/public/shares/{token}/download", sh.handleDownloadPublicShare)
+
+	busyRec := doJSONReq(t, r, http.MethodGet, "/api/v1/public/shares/"+shareLink.Token+"/download", nil, "")
+	if busyRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated ZIP download status = %d, want 503 (body=%s)", busyRec.Code, busyRec.Body.String())
+	}
+	if busyRec.Header().Get("Retry-After") != "5" {
+		t.Fatalf("saturated ZIP Retry-After = %q, want '5'", busyRec.Header().Get("Retry-After"))
+	}
+	if ct := busyRec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Fatalf("saturated ZIP Content-Type = %q, want application/json", ct)
+	}
+	if cd := busyRec.Header().Get("Content-Disposition"); cd != "" {
+		t.Fatalf("saturated ZIP must not set Content-Disposition, got %q", cd)
+	}
+
+	// Release slot -> quota was NOT burned by 503, so the subsequent ZIP download succeeds!
+	<-sh.zipSem
+	okRec := doJSONReq(t, r, http.MethodGet, "/api/v1/public/shares/"+shareLink.Token+"/download", nil, "")
+	if okRec.Code != http.StatusOK || okRec.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("post-release ZIP download = (status=%d, ct=%q), want (200, application/zip)", okRec.Code, okRec.Header().Get("Content-Type"))
 	}
 }

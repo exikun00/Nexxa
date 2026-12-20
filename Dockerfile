@@ -1,7 +1,9 @@
 # ============================================================================
 # Stage 1: Build React + Vite + Tailwind SPA
+# Note: In CI/CD, pin base images by immutable digest (@sha256:<digest>) for
+# fully reproducible builds (e.g. `docker buildx imagetools inspect <image>`).
 # ============================================================================
-FROM node:22-alpine AS web-builder
+FROM node:22-alpine3.21 AS web-builder
 WORKDIR /src/web
 
 COPY web/package.json web/package-lock.json ./
@@ -13,7 +15,7 @@ RUN npm run build
 # ============================================================================
 # Stage 2: Build Single Pure-Go Binary with Embedded SPA (CGO_ENABLED=0)
 # ============================================================================
-FROM golang:1.26-alpine AS go-builder
+FROM golang:1.26-alpine3.21 AS go-builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -45,7 +47,7 @@ RUN apk add --no-cache ca-certificates tzdata wget \
     && if [ "$INSTALL_MEDIA_TOOLS" = "true" ]; then \
          apk add --no-cache ffmpeg poppler-utils; \
        fi \
-    && addgroup -S nexxa && adduser -S -G nexxa nexxa \
+    && addgroup -g 1000 -S nexxa && adduser -u 1000 -S -G nexxa -h /data nexxa \
     && mkdir -p /data && chown -R nexxa:nexxa /data
 
 COPY --from=go-builder /out/nexxa /usr/local/bin/nexxa
@@ -56,7 +58,7 @@ VOLUME ["/data"]
 EXPOSE 8080
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -qO- "http://127.0.0.1:${NEXXA_PORT:-8080}/api/v1/health" >/dev/null 2>&1 || wget -qO- "http://[::1]:${NEXXA_PORT:-8080}/api/v1/health" >/dev/null 2>&1 || exit 1
+    CMD sh -c 'HOST="${NEXXA_HOST:-127.0.0.1}"; [ "$HOST" = "0.0.0.0" ] || [ "$HOST" = "::" ] && HOST="127.0.0.1"; case "$HOST" in *:*) HOST="[$HOST]" ;; esac; wget -qO- "http://${HOST}:${NEXXA_PORT:-8080}/api/v1/health" >/dev/null 2>&1 || exit 1'
 
 ENV NEXXA_DATA_DIR=/data
 ENTRYPOINT ["/usr/local/bin/nexxa"]

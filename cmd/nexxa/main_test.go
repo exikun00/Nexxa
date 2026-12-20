@@ -48,3 +48,16 @@ func TestRunWarnsWhenTrustProxyWithoutExplicitTrustedProxies(t *testing.T) {
 		t.Errorf("expected startup WARN recommending --trusted-proxies, got:\n%s", out)
 	}
 }
+
+func TestRunRejectsInvalidExposeOpenAPIEnv(t *testing.T) {
+	var stdout bytes.Buffer
+	err := run(context.Background(), nil, func(k string) string {
+		if k == "NEXXA_EXPOSE_OPENAPI" {
+			return "notabool"
+		}
+		return ""
+	}, &stdout)
+	if err == nil {
+		t.Fatal("expected error for invalid NEXXA_EXPOSE_OPENAPI")
+	}
+}

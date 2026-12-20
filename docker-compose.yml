@@ -16,10 +16,9 @@ services:
     tmpfs:
       - /tmp
     ports:
-      # En producción detrás de un reverse proxy TLS (Nginx/Caddy/Traefik),
-      # publica solo en loopback para no exponer HTTP sin cifrar directamente:
-      # - "127.0.0.1:8080:8080"
-      - "8080:8080"
+      # Publica solo en loopback por defecto para evitar exposición accidental sin TLS.
+      # Para exponer en todas las interfaces (p. ej. LAN directa), define NEXXA_BIND_IP=0.0.0.0.
+      - "${NEXXA_BIND_IP:-127.0.0.1}:${NEXXA_PORT:-8080}:8080"
     volumes:
       - ./nexxa-data:/data
     environment:

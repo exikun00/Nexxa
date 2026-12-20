@@ -384,7 +384,8 @@ func TestNexxaEndToEndFullLifecycle(t *testing.T) {
 		t.Fatalf("wrong share password status = %d, want 401", st)
 	}
 
-	// Valid password -> unlock token -> download ZIP
+	// Valid password -> unlock token -> query ?unlock= must be rejected (401),
+	// while X-Share-Unlock-Token header (or HttpOnly cookie) downloads the ZIP cleanly.
 	var unlockResp struct {
 		UnlockToken string `json:"unlock_token"`
 	}
@@ -392,7 +393,18 @@ func TestNexxaEndToEndFullLifecycle(t *testing.T) {
 		t.Fatalf("valid share unlock failed: status=%d", st)
 	}
 
-	zipResp, err := client.Get(baseURL + "/api/v1/public/shares/" + lockedShare.Token + "/download?unlock=" + url.QueryEscape(unlockResp.UnlockToken))
+	queryRejectResp, err := client.Get(baseURL + "/api/v1/public/shares/" + lockedShare.Token + "/download?unlock=" + url.QueryEscape(unlockResp.UnlockToken))
+	if err != nil {
+		t.Fatalf("query unlock rejection check error: %v", err)
+	}
+	_ = queryRejectResp.Body.Close()
+	if queryRejectResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("query ?unlock= download status = %d, want 401", queryRejectResp.StatusCode)
+	}
+
+	zipReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/public/shares/"+lockedShare.Token+"/download", nil)
+	zipReq.Header.Set("X-Share-Unlock-Token", unlockResp.UnlockToken)
+	zipResp, err := client.Do(zipReq)
 	if err != nil {
 		t.Fatalf("download folder zip error: %v", err)
 	}
@@ -414,7 +426,9 @@ func TestNexxaEndToEndFullLifecycle(t *testing.T) {
 	}
 
 	// Second download exceeds max_downloads=1 -> 410 SHARE_EXPIRED
-	zipResp2, err := client.Get(baseURL + "/api/v1/public/shares/" + lockedShare.Token + "/download?unlock=" + url.QueryEscape(unlockResp.UnlockToken))
+	zipReq2, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/public/shares/"+lockedShare.Token+"/download", nil)
+	zipReq2.Header.Set("X-Share-Unlock-Token", unlockResp.UnlockToken)
+	zipResp2, err := client.Do(zipReq2)
 	if err != nil {
 		t.Fatalf("second zip download error: %v", err)
 	}
@@ -457,7 +471,7 @@ func TestNexxaEndToEndFullLifecycle(t *testing.T) {
 		}
 	}
 
-	for _, assetPath := range []string{"/favicon.svg", "/manifest.webmanifest", "/api/v1/openapi.yaml"} {
+	for _, assetPath := range []string{"/favicon.svg", "/manifest.webmanifest"} {
 		resp, err := client.Get(baseURL + assetPath)
 		if err != nil {
 			t.Fatalf("GET %s error: %v", assetPath, err)
@@ -466,6 +480,27 @@ func TestNexxaEndToEndFullLifecycle(t *testing.T) {
 		if resp.StatusCode != http.StatusOK {
 			t.Errorf("GET %s status = %d, want 200", assetPath, resp.StatusCode)
 		}
+	}
+
+	// /api/v1/openapi.yaml requires authentication by default (401 without Bearer, 200 with Bearer).
+	openapiUnauth, err := client.Get(baseURL + "/api/v1/openapi.yaml")
+	if err != nil {
+		t.Fatalf("GET /api/v1/openapi.yaml unauth error: %v", err)
+	}
+	_ = openapiUnauth.Body.Close()
+	if openapiUnauth.StatusCode != http.StatusUnauthorized {
+		t.Errorf("GET /api/v1/openapi.yaml without auth status = %d, want 401", openapiUnauth.StatusCode)
+	}
+
+	openapiReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/openapi.yaml", nil)
+	openapiReq.Header.Set("Authorization", "Bearer "+token)
+	openapiAuth, err := client.Do(openapiReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/openapi.yaml auth error: %v", err)
+	}
+	_ = openapiAuth.Body.Close()
+	if openapiAuth.StatusCode != http.StatusOK {
+		t.Errorf("GET /api/v1/openapi.yaml with auth status = %d, want 200", openapiAuth.StatusCode)
 	}
 
 	api404, err := client.Get(baseURL + "/api/v1/no-existe")

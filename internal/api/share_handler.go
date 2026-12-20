@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,14 +17,21 @@ import (
 	"github.com/exikun00/Nexxa/internal/service"
 )
 
-const shareUnlockCookieName = "nexxa_share_unlock"
+const (
+	shareUnlockCookieName          = "nexxa_share_unlock"
+	defaultMaxConcurrentPublicZIPs = 4
+)
+
+var errPublicZIPBusy = errors.New("public zip download concurrency limit reached")
 
 type shareHandler struct {
-	shares       *service.ShareService
-	hub          *service.EventHub
-	cookieSecure string
-	trustProxy   bool
-	logger       *slog.Logger
+	shares          *service.ShareService
+	hub             *service.EventHub
+	cookieSecure    string
+	trustProxy      bool
+	logger          *slog.Logger
+	zipSem          chan struct{}
+	ssePingInterval time.Duration
 }
 
 type createShareRequest struct {
@@ -217,29 +225,124 @@ func (h *shareHandler) handlePublicShareEvents(w http.ResponseWriter, r *http.Re
 	}
 	defer unsubscribe()
 
+	// Re-validate after subscribing so a concurrent revocation/expiration cannot slip through.
+	link, themeColor, themeMode, err = h.shares.ValidatePublicEventStream(r.Context(), token)
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+
+	initPayload, err := json.Marshal(map[string]any{
+		"status":      "active",
+		"theme_color": themeColor,
+		"theme_mode":  themeMode,
+	})
+	if err != nil {
+		WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo inicializar el flujo SSE.", err))
+		return
+	}
+
+	var (
+		expTimer   *time.Timer
+		expCh      <-chan time.Time
+		currentExp *time.Time
+	)
+	resetExpiryTimer := func(exp *time.Time) bool {
+		if expTimer != nil {
+			if !expTimer.Stop() {
+				select {
+				case <-expTimer.C:
+				default:
+				}
+			}
+			expTimer = nil
+			expCh = nil
+		}
+		currentExp = exp
+		if exp == nil {
+			return true
+		}
+		d := time.Until(*exp)
+		if d <= 0 {
+			return false
+		}
+		expTimer = time.NewTimer(d)
+		expCh = expTimer.C
+		return true
+	}
+	defer func() {
+		if expTimer != nil {
+			expTimer.Stop()
+		}
+	}()
+	if !resetExpiryTimer(link.ExpiresAt) {
+		WriteError(w, domain.NewError(http.StatusGone, domain.ErrCodeShareExpired, "Este enlace compartido ha expirado."))
+		return
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	initPayload, _ := json.Marshal(map[string]any{
-		"status":      "active",
-		"theme_color": themeColor,
-		"theme_mode":  themeMode,
-	})
 	if _, err := fmt.Fprintf(w, "event: connected\ndata: %s\n\n", initPayload); err != nil {
 		return
 	}
 	flusher.Flush()
 
-	ticker := time.NewTicker(25 * time.Second)
+	pingInterval := h.ssePingInterval
+	if pingInterval <= 0 {
+		pingInterval = 25 * time.Second
+	}
+	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
+
+	emitRevoked := func(reason string) {
+		if _, err := fmt.Fprintf(w, "event: share.revoked\ndata: {\"reason\":%q}\n\n", reason); err == nil {
+			flusher.Flush()
+		}
+	}
+	logRevalidateErr := func(err error) {
+		var appErr *domain.AppError
+		if errors.As(err, &appErr) && (appErr.HTTPStatus == http.StatusNotFound || appErr.HTTPStatus == http.StatusGone) {
+			return
+		}
+		logger := h.logger
+		if logger == nil {
+			logger = slog.Default()
+		}
+		logger.WarnContext(r.Context(), "closing public share SSE stream after revalidation error",
+			"token", token,
+			"error", err,
+		)
+	}
+
+	sameExpiry := func(a, b *time.Time) bool {
+		if a == nil && b == nil {
+			return true
+		}
+		if a == nil || b == nil {
+			return false
+		}
+		return a.Equal(*b)
+	}
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
+		case <-expCh:
+			updatedLink, _, _, err := h.shares.ValidatePublicEventStream(r.Context(), token)
+			if err != nil {
+				logRevalidateErr(err)
+				emitRevoked("share_expired")
+				return
+			}
+			if !resetExpiryTimer(updatedLink.ExpiresAt) {
+				emitRevoked("share_expired")
+				return
+			}
 		case ev, open := <-ch:
 			if !open {
 				return
@@ -256,6 +359,18 @@ func (h *shareHandler) handlePublicShareEvents(w http.ResponseWriter, r *http.Re
 				return
 			}
 		case <-ticker.C:
+			updatedLink, _, _, err := h.shares.ValidatePublicEventStream(r.Context(), token)
+			if err != nil {
+				logRevalidateErr(err)
+				emitRevoked("share_unavailable")
+				return
+			}
+			if !sameExpiry(currentExp, updatedLink.ExpiresAt) {
+				if !resetExpiryTimer(updatedLink.ExpiresAt) {
+					emitRevoked("share_expired")
+					return
+				}
+			}
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
 				return
 			}
@@ -309,26 +424,60 @@ func (h *shareHandler) handleDownloadPublicShare(w http.ResponseWriter, r *http.
 
 	token := chi.URLParam(r, "token")
 
-	// Prefer explicit header or HttpOnly unlock cookie over legacy query parameter.
+	// Accept unlock tokens exclusively via explicit header or HttpOnly cookie
+	// (never via query string ?unlock=, which leaks into logs, history, and Referer).
 	unlockTok := strings.TrimSpace(r.Header.Get("X-Share-Unlock-Token"))
+	if unlockTok == "" {
+		unlockTok = strings.TrimSpace(r.Header.Get("X-Share-Unlock"))
+	}
 	if unlockTok == "" {
 		if c, err := r.Cookie(shareUnlockCookieName); err == nil {
 			unlockTok = strings.TrimSpace(c.Value)
 		}
 	}
-	if unlockTok == "" {
-		unlockTok = strings.TrimSpace(r.URL.Query().Get("unlock"))
-	}
 
-	prepared, err := h.shares.PrepareDownloadWithRange(r.Context(), token, unlockTok, r.Header.Get("Range"))
+	var releaseZIP func()
+	defer func() {
+		if releaseZIP != nil {
+			releaseZIP()
+		}
+	}()
+
+	prepared, err := h.shares.PrepareDownloadWithGate(
+		r.Context(),
+		token,
+		unlockTok,
+		r.Header.Get("Range"),
+		func() error {
+			if h.zipSem == nil {
+				return nil
+			}
+			select {
+			case h.zipSem <- struct{}{}:
+				releaseZIP = func() { <-h.zipSem }
+				return nil
+			default:
+				return errPublicZIPBusy
+			}
+		},
+	)
 	if err != nil {
+		if errors.Is(err, errPublicZIPBusy) {
+			w.Header().Set("Retry-After", "5")
+			WriteError(w, domain.NewError(
+				http.StatusServiceUnavailable,
+				domain.ErrCodeServiceUnavailable,
+				"Demasiadas descargas ZIP simultáneas. Intenta nuevamente en unos segundos.",
+			))
+			return
+		}
 		WriteError(w, err)
 		return
 	}
+	defer func() { _ = prepared.Close() }()
 
 	switch prepared.TargetType {
 	case domain.ShareTargetFile:
-		defer prepared.BlobFile.Close()
 		w.Header().Set("Content-Disposition", formatContentDisposition("attachment", prepared.File.Name))
 		w.Header().Set("Content-Type", prepared.File.MimeType)
 		w.Header().Set("ETag", `"`+prepared.File.SHA256+`"`)

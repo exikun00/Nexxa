@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,6 +27,10 @@ import (
 const (
 	minSharePasswordLen = 4
 	maxSharePasswordLen = 128
+	// maxPinnedUniqueBlobs caps how many distinct blob file descriptors are held open
+	// simultaneously before starting a shared folder ZIP stream, preventing TOCTOU truncation
+	// without risking process FD exhaustion on huge folders.
+	maxPinnedUniqueBlobs = 256
 )
 
 // ShareLinkView matches the ShareLink schema in docs/openapi.yaml.
@@ -92,6 +98,24 @@ type PreparedShareDownload struct {
 	FolderName   string
 	StreamZIP    func(w io.Writer) error
 	DisableRange bool
+	closeFn      func()
+}
+
+// Close releases any underlying open file descriptors held by a prepared download.
+func (p *PreparedShareDownload) Close() error {
+	if p == nil {
+		return nil
+	}
+	var firstErr error
+	if p.BlobFile != nil {
+		if err := p.BlobFile.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			firstErr = err
+		}
+	}
+	if p.closeFn != nil {
+		p.closeFn()
+	}
+	return firstErr
 }
 
 // ShareService manages private CRUD and public inspection/unlock/download for shared files and folders.
@@ -473,6 +497,16 @@ func (s *ShareService) PrepareDownload(ctx context.Context, token, unlockToken s
 // Range-based max_downloads bypasses. When link.MaxDownloads == nil, Range transfers remain enabled
 // and only full or initial range requests increment the download counter.
 func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlockToken, rangeHeader string) (*PreparedShareDownload, error) {
+	return s.PrepareDownloadWithGate(ctx, token, unlockToken, rangeHeader, nil)
+}
+
+// PrepareDownloadWithGate behaves like PrepareDownloadWithRange and invokes onFolderBeforeQuota
+// (when non-nil) for folder shares before pinning blobs or incrementing download_count.
+func (s *ShareService) PrepareDownloadWithGate(
+	ctx context.Context,
+	token, unlockToken, rangeHeader string,
+	onFolderBeforeQuota func() error,
+) (*PreparedShareDownload, error) {
 	link, err := s.validateActiveShare(ctx, token)
 	if err != nil {
 		return nil, err
@@ -526,6 +560,12 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 		}, nil
 
 	case domain.ShareTargetFolder:
+		if onFolderBeforeQuota != nil {
+			if err := onFolderBeforeQuota(); err != nil {
+				return nil, err
+			}
+		}
+
 		folders, files, err := s.folders.ListSubtreeActive(ctx, link.OwnerID, link.TargetID)
 		if err != nil {
 			return nil, err
@@ -534,25 +574,63 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 			return nil, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "La carpeta compartida ya no está disponible.")
 		}
 
-		// Verify all file blobs exist and are readable BEFORE consuming download_count.
-		checkedBlobs := make(map[string]struct{}, len(files))
+		uniqueBlobIDs := make([]string, 0, len(files))
+		seenBlobs := make(map[string]struct{}, len(files))
 		for _, fi := range files {
-			if _, seen := checkedBlobs[fi.BlobID]; seen {
+			if _, seen := seenBlobs[fi.BlobID]; seen {
 				continue
 			}
-			f, err := s.blobs.Open(fi.BlobID)
-			if err != nil {
-				return nil, err
+			seenBlobs[fi.BlobID] = struct{}{}
+			uniqueBlobIDs = append(uniqueBlobIDs, fi.BlobID)
+		}
+
+		// Pin open file descriptors for all unique blobs (up to maxPinnedUniqueBlobs) BEFORE
+		// incrementing download_count and sending HTTP 200 OK. Keeping POSIX FDs open prevents
+		// TOCTOU ZIP corruption/truncation if the owner modifies or purges files mid-stream.
+		var (
+			pinned      map[string]*os.File
+			closeOnce   sync.Once
+			closePinned func()
+		)
+		if len(uniqueBlobIDs) <= maxPinnedUniqueBlobs {
+			pinned = make(map[string]*os.File, len(uniqueBlobIDs))
+			closePinned = func() {
+				closeOnce.Do(func() {
+					for _, f := range pinned {
+						if f != nil {
+							_ = f.Close()
+						}
+					}
+				})
 			}
-			_ = f.Close()
-			checkedBlobs[fi.BlobID] = struct{}{}
+			for _, blobID := range uniqueBlobIDs {
+				f, err := s.blobs.Open(blobID)
+				if err != nil {
+					closePinned()
+					return nil, err
+				}
+				pinned[blobID] = f
+			}
+		} else {
+			// Above maxPinnedUniqueBlobs, pre-verify all unique blobs exist before consuming quota
+			// without risking RLIMIT_NOFILE exhaustion.
+			for _, blobID := range uniqueBlobIDs {
+				f, err := s.blobs.Open(blobID)
+				if err != nil {
+					return nil, err
+				}
+				_ = f.Close()
+			}
+			closePinned = func() {}
 		}
 
 		ok, err := s.shares.IncrementDownloadCountAtomic(ctx, link.ID, s.nowFn().UTC())
 		if err != nil {
+			closePinned()
 			return nil, err
 		}
 		if !ok {
+			closePinned()
 			return nil, domain.NewError(http.StatusGone, domain.ErrCodeShareExpired, "Este enlace ha expirado o alcanzó su límite de descargas.")
 		}
 
@@ -561,8 +639,10 @@ func (s *ShareService) PrepareDownloadWithRange(ctx context.Context, token, unlo
 			TargetType:   domain.ShareTargetFolder,
 			FolderName:   rootFolder.Name,
 			DisableRange: disableRange,
+			closeFn:      closePinned,
 			StreamZIP: func(w io.Writer) error {
-				return s.streamFolderZIP(w, folders, files)
+				defer closePinned()
+				return s.streamFolderZIP(w, folders, files, pinned)
 			},
 		}, nil
 
@@ -640,13 +720,21 @@ func (s *ShareService) resolveOwnerTheme(ctx context.Context, ownerID string) (d
 	themeColor := domain.ThemePeriwinkle
 	themeMode := domain.ThemeModeLight
 	if s.users != nil {
-		if owner, err := s.users.GetByID(ctx, ownerID); err == nil {
-			if owner.ThemeColor.IsValid() {
-				themeColor = owner.ThemeColor
+		owner, err := s.users.GetByID(ctx, ownerID)
+		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				slog.WarnContext(ctx, "failed to load share owner theme; falling back to default theme",
+					"owner_id", ownerID,
+					"error", err,
+				)
 			}
-			if owner.ThemeMode.IsValid() {
-				themeMode = owner.ThemeMode
-			}
+			return themeColor, themeMode
+		}
+		if owner.ThemeColor.IsValid() {
+			themeColor = owner.ThemeColor
+		}
+		if owner.ThemeMode.IsValid() {
+			themeMode = owner.ThemeMode
 		}
 	}
 	return themeColor, themeMode
@@ -740,8 +828,9 @@ func (s *ShareService) resolveActiveTargetName(ctx context.Context, ownerID stri
 }
 
 // streamFolderZIP writes an active folder subtree directly to w as a standard ZIP archive
-// without creating any temporary files on disk.
-func (s *ShareService) streamFolderZIP(w io.Writer, folders []domain.Folder, files []domain.File) error {
+// without creating any temporary files on disk. When pinned contains an open descriptor for a
+// blob, that descriptor is rewound and read directly to prevent TOCTOU truncation.
+func (s *ShareService) streamFolderZIP(w io.Writer, folders []domain.Folder, files []domain.File, pinned map[string]*os.File) error {
 	zw := zip.NewWriter(w)
 
 	// Build folderID -> relative path inside ZIP (root folder maps to "").
@@ -807,6 +896,16 @@ func (s *ShareService) streamFolderZIP(w io.Writer, folders []domain.Folder, fil
 		entryWriter, err := zw.CreateHeader(hdr)
 		if err != nil {
 			return fmt.Errorf("create zip file entry %s: %w", entryName, err)
+		}
+
+		if pinnedFile, ok := pinned[fi.BlobID]; ok && pinnedFile != nil {
+			if _, err := pinnedFile.Seek(0, io.SeekStart); err != nil {
+				return fmt.Errorf("seek pinned blob for zip entry %s: %w", entryName, err)
+			}
+			if _, err := io.Copy(entryWriter, pinnedFile); err != nil {
+				return fmt.Errorf("stream zip entry %s: %w", entryName, err)
+			}
+			continue
 		}
 
 		blobFile, err := s.blobs.Open(fi.BlobID)

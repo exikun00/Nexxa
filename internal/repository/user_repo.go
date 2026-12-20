@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/exikun00/Nexxa/internal/database"
@@ -52,7 +53,11 @@ func (r *UserRepository) Create(ctx context.Context, u domain.User) error {
 	}
 	tzOffset := u.TimezoneOffsetMin
 	if tzOffset == 0 && u.TimeFormat == "" {
-		tzOffset = -240
+		locale := u.Locale
+		if u.LocaleOverride != nil && *u.LocaleOverride != "" {
+			locale = *u.LocaleOverride
+		}
+		tzOffset = defaultTimezoneOffsetForLocale(locale)
 	}
 	var trashDays any
 	if u.TrashOverride != nil {
@@ -330,4 +335,17 @@ func parseDBTime(raw string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Parse(time.RFC3339Nano, raw)
+}
+
+func defaultTimezoneOffsetForLocale(locale string) int {
+	switch strings.TrimSpace(locale) {
+	case "es_DO":
+		return -240
+	case "es_ES":
+		return 60
+	case "en_US":
+		return -300
+	default:
+		return -240
+	}
 }
