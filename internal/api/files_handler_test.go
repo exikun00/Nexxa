@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -715,5 +716,302 @@ func TestTrashRestoreAllHTTP(t *testing.T) {
 	_ = json.Unmarshal(gotRoot.Body.Bytes(), &restored)
 	if restored.Name != "doc (restaurado).txt" {
 		t.Errorf("restored rootFile name = %q, want 'doc (restaurado).txt'", restored.Name)
+	}
+}
+
+func TestFilesDownloadTicketStreamingSecurityFlow(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	blobs, err := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+
+	userRepo := repository.NewUserRepository(db)
+	sessionRepo := repository.NewSessionRepository(db)
+	folderRepo := repository.NewFolderRepository(db)
+	fileRepo := repository.NewFileRepository(db)
+	trashRepo := repository.NewTrashRepository(db)
+
+	authSvc := service.NewAuthService(userRepo, sessionRepo, hasher, tm)
+	fileSvc := service.NewFileService(folderRepo, fileRepo, blobs, 10*1024*1024, 1*1024*1024)
+	trashSvc := service.NewTrashService(trashRepo, blobs, 30, 1*1024*1024)
+	ticketStore := security.NewDownloadTicketStore(60*time.Second, 100)
+
+	_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	initialLogin, err := authSvc.Login(ctx, service.LoginInput{
+		Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile,
+	})
+	if err != nil {
+		t.Fatalf("initial Login: %v", err)
+	}
+
+	router := NewRouter(ServerConfig{
+		Version:             "1.0.0-test",
+		CookieSecure:        "false",
+		Logger:              discardLogger(),
+		DB:                  db,
+		AuthService:         authSvc,
+		FileService:         fileSvc,
+		TrashService:        trashSvc,
+		TokenManager:        tm,
+		DownloadTicketStore: ticketStore,
+	})
+
+	// 1. User with must_change_password=true must be blocked with 403 from issuing download tickets.
+	unreadyRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/nonexistent/download-ticket", nil, initialLogin.AccessToken)
+	if unreadyRec.Code != http.StatusForbidden {
+		t.Fatalf("POST download-ticket while must_change_password=true status = %d, want 403", unreadyRec.Code)
+	}
+
+	// Complete initial credential change.
+	initialClaims, _ := tm.ParseAccessToken(initialLogin.AccessToken)
+	updated, err := authSvc.UpdateCredentials(ctx, initialLogin.User.ID, initialClaims.SessionID, service.UpdateCredentialsInput{
+		CurrentPassword: tempPass, NewUsername: "angel", NewPassword: "StrongPassword#1",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCredentials: %v", err)
+	}
+	token := updated.AccessToken
+
+	// 2. Upload two files to test valid ticket, single-use, wrong-file rejection, and missing blob.
+	payload1 := []byte("contenido-en-streaming-archivo-uno")
+	up1 := doMultipartUpload(t, router, token, "", "reporte.bin", payload1)
+	if up1.Code != http.StatusCreated {
+		t.Fatalf("upload file 1 status = %d, body = %s", up1.Code, up1.Body.String())
+	}
+	var file1 domain.File
+	_ = json.Unmarshal(up1.Body.Bytes(), &file1)
+
+	payload2 := []byte("segundo-archivo-distinto")
+	up2 := doMultipartUpload(t, router, token, "", "otro.bin", payload2)
+	if up2.Code != http.StatusCreated {
+		t.Fatalf("upload file 2 status = %d, body = %s", up2.Code, up2.Body.String())
+	}
+	var file2 domain.File
+	_ = json.Unmarshal(up2.Body.Bytes(), &file2)
+
+	// 3. Unauthenticated ticket issuance and nonexistent file are rejected.
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+file1.ID+"/download-ticket", nil, ""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated download-ticket status = %d, want 401", rec.Code)
+	}
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/no-existe/download-ticket", nil, token); rec.Code != http.StatusNotFound {
+		t.Fatalf("missing file download-ticket status = %d, want 404", rec.Code)
+	}
+
+	// 4. Issue ticket for file1 -> 200 with ticket, expires_in_seconds=60, download_url.
+	type ticketResp struct {
+		Ticket           string `json:"ticket"`
+		ExpiresInSeconds int    `json:"expires_in_seconds"`
+		DownloadURL      string `json:"download_url"`
+	}
+	issueRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+file1.ID+"/download-ticket", nil, token)
+	if issueRec.Code != http.StatusOK {
+		t.Fatalf("POST download-ticket status = %d, body = %s", issueRec.Code, issueRec.Body.String())
+	}
+	if got := issueRec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("POST download-ticket Cache-Control = %q, want no-store", got)
+	}
+	var tResp ticketResp
+	if err := json.Unmarshal(issueRec.Body.Bytes(), &tResp); err != nil {
+		t.Fatalf("unmarshal ticketResp: %v", err)
+	}
+	if tResp.Ticket == "" || tResp.ExpiresInSeconds != 60 || !strings.HasPrefix(tResp.DownloadURL, "/api/v1/files/"+file1.ID+"/download?ticket=") {
+		t.Fatalf("unexpected ticketResp: %+v", tResp)
+	}
+
+	// 5. Using file1's ticket against file2 must be rejected with 401.
+	wrongFileReq := httptest.NewRequest(http.MethodGet, "/api/v1/files/"+file2.ID+"/download?ticket="+tResp.Ticket, nil)
+	wrongFileRec := httptest.NewRecorder()
+	router.ServeHTTP(wrongFileRec, wrongFileReq)
+	if wrongFileRec.Code != http.StatusUnauthorized {
+		t.Fatalf("ticket on wrong file status = %d, want 401", wrongFileRec.Code)
+	}
+
+	// 6. Valid single-use ticket download (NO Authorization header) streams file with security headers.
+	dlReq := httptest.NewRequest(http.MethodGet, tResp.DownloadURL, nil)
+	dlRec := httptest.NewRecorder()
+	router.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("ticket download status = %d, want 200, body = %s", dlRec.Code, dlRec.Body.String())
+	}
+	if !bytes.Equal(dlRec.Body.Bytes(), payload1) {
+		t.Fatalf("ticket download body = %q, want %q", dlRec.Body.String(), string(payload1))
+	}
+	if cd := dlRec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+		t.Errorf("Content-Disposition = %q, want attachment", cd)
+	}
+	if cc := dlRec.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", cc)
+	}
+	if rp := dlRec.Header().Get("Referrer-Policy"); rp != "no-referrer" {
+		t.Errorf("Referrer-Policy = %q, want no-referrer", rp)
+	}
+
+	// 7. Reusing the exact same ticket must fail with 401 (strictly single-use).
+	reuseReq := httptest.NewRequest(http.MethodGet, tResp.DownloadURL, nil)
+	reuseRec := httptest.NewRecorder()
+	router.ServeHTTP(reuseRec, reuseReq)
+	if reuseRec.Code != http.StatusUnauthorized {
+		t.Fatalf("reused ticket status = %d, want 401", reuseRec.Code)
+	}
+
+	// 8. Bearer Authorization download still works (including Range) and carries security headers.
+	bearerReq := httptest.NewRequest(http.MethodGet, "/api/v1/files/"+file1.ID+"/download", nil)
+	bearerReq.Header.Set("Authorization", "Bearer "+token)
+	bearerReq.Header.Set("Range", "bytes=0-8")
+	bearerRec := httptest.NewRecorder()
+	router.ServeHTTP(bearerRec, bearerReq)
+	if bearerRec.Code != http.StatusPartialContent || bearerRec.Body.String() != "contenido" {
+		t.Fatalf("Bearer Range download status=%d body=%q, want 206 'contenido'", bearerRec.Code, bearerRec.Body.String())
+	}
+	if bearerRec.Header().Get("Cache-Control") != "no-store" || bearerRec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Errorf("Bearer download missing security headers: Cache-Control=%q Referrer-Policy=%q",
+			bearerRec.Header().Get("Cache-Control"), bearerRec.Header().Get("Referrer-Policy"))
+	}
+
+	// 9. Missing both Bearer and ticket must return 401.
+	noAuthReq := httptest.NewRequest(http.MethodGet, "/api/v1/files/"+file1.ID+"/download", nil)
+	noAuthRec := httptest.NewRecorder()
+	router.ServeHTTP(noAuthRec, noAuthReq)
+	if noAuthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated download status = %d, want 401", noAuthRec.Code)
+	}
+
+	// 10. Revoking the session after ticket issuance must reject the ticket with 401.
+	issue2Rec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+file1.ID+"/download-ticket", nil, token)
+	if issue2Rec.Code != http.StatusOK {
+		t.Fatalf("second ticket issue status = %d", issue2Rec.Code)
+	}
+	var tResp2 ticketResp
+	_ = json.Unmarshal(issue2Rec.Body.Bytes(), &tResp2)
+
+	logoutRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/logout", nil, token)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204", logoutRec.Code)
+	}
+
+	revokedReq := httptest.NewRequest(http.MethodGet, tResp2.DownloadURL, nil)
+	revokedRec := httptest.NewRecorder()
+	router.ServeHTTP(revokedRec, revokedReq)
+	if revokedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("ticket after session revoke status = %d, want 401", revokedRec.Code)
+	}
+
+	// 11. Re-login and verify missing blob on disk fails ticket issuance with 404.
+	relogin, err := authSvc.Login(ctx, service.LoginInput{
+		Username: "angel", Password: "StrongPassword#1", ClientType: domain.ClientTypeMobile,
+	})
+	if err != nil {
+		t.Fatalf("relogin: %v", err)
+	}
+	storedFile2, err := fileRepo.GetByID(ctx, relogin.User.ID, file2.ID)
+	if err != nil {
+		t.Fatalf("fileRepo.GetByID: %v", err)
+	}
+	if err := blobs.Delete(storedFile2.BlobID); err != nil {
+		t.Fatalf("blobs.Delete: %v", err)
+	}
+	missingBlobRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+file2.ID+"/download-ticket", nil, relogin.AccessToken)
+	if missingBlobRec.Code != http.StatusNotFound {
+		t.Fatalf("download-ticket for missing blob status = %d, want 404", missingBlobRec.Code)
+	}
+}
+
+func TestFilesDownloadTicketExpirationRejected(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	blobs, err := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+
+	authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+	fileSvc := service.NewFileService(repository.NewFolderRepository(db), repository.NewFileRepository(db), blobs, 10*1024*1024, 1*1024*1024)
+	trashSvc := service.NewTrashService(repository.NewTrashRepository(db), blobs, 30, 1*1024*1024)
+
+	_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	loginRes, err := authSvc.Login(ctx, service.LoginInput{
+		Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile,
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	claims, _ := tm.ParseAccessToken(loginRes.AccessToken)
+	updated, err := authSvc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, service.UpdateCredentialsInput{
+		CurrentPassword: tempPass, NewUsername: "angel", NewPassword: "StrongPassword#1",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCredentials: %v", err)
+	}
+
+	shortTickets := security.NewDownloadTicketStore(30*time.Millisecond, 100)
+	router := NewRouter(ServerConfig{
+		Version:             "1.0.0-test",
+		CookieSecure:        "false",
+		Logger:              discardLogger(),
+		DB:                  db,
+		AuthService:         authSvc,
+		FileService:         fileSvc,
+		TrashService:        trashSvc,
+		TokenManager:        tm,
+		DownloadTicketStore: shortTickets,
+	})
+
+	upRec := doMultipartUpload(t, router, updated.AccessToken, "", "ephemeral.txt", []byte("expira pronto"))
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("upload status = %d", upRec.Code)
+	}
+	var f domain.File
+	_ = json.Unmarshal(upRec.Body.Bytes(), &f)
+
+	issueRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+f.ID+"/download-ticket", nil, updated.AccessToken)
+	if issueRec.Code != http.StatusOK {
+		t.Fatalf("issue ticket status = %d", issueRec.Code)
+	}
+	var resp struct {
+		DownloadURL string `json:"download_url"`
+	}
+	_ = json.Unmarshal(issueRec.Body.Bytes(), &resp)
+
+	time.Sleep(60 * time.Millisecond)
+
+	expReq := httptest.NewRequest(http.MethodGet, resp.DownloadURL, nil)
+	expRec := httptest.NewRecorder()
+	router.ServeHTTP(expRec, expReq)
+	if expRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expired ticket download status = %d, want 401", expRec.Code)
 	}
 }

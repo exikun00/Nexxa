@@ -43,9 +43,10 @@ type ServerConfig struct {
 	ThumbnailManager   *thumbnails.Manager
 	EventHub           *service.EventHub
 	TokenManager       *security.TokenManager
-	LoginLimiter       *security.RateLimiter
-	CredentialsLimiter *security.RateLimiter
-	ShareUnlockLimiter *security.RateLimiter
+	LoginLimiter        *security.RateLimiter
+	CredentialsLimiter  *security.RateLimiter
+	ShareUnlockLimiter  *security.RateLimiter
+	DownloadTicketStore *security.DownloadTicketStore
 }
 
 // HealthResponse is the payload returned by GET /api/v1/health.
@@ -179,6 +180,27 @@ func NewRouter(cfg ServerConfig) chi.Router {
 				})).Put("/account/credentials", ah.handleUpdateCredentials)
 			})
 
+			var fh *filesHandler
+			if cfg.FileService != nil && cfg.TrashService != nil {
+				ticketStore := cfg.DownloadTicketStore
+				if ticketStore == nil {
+					ticketStore = security.NewDownloadTicketStore(
+						security.DefaultDownloadTicketTTL,
+						security.DefaultDownloadTicketMaxEntries,
+					)
+				}
+				fh = &filesHandler{
+					files:   cfg.FileService,
+					trash:   cfg.TrashService,
+					thumbs:  cfg.ThumbnailManager,
+					auth:    cfg.AuthService,
+					tokens:  cfg.TokenManager,
+					tickets: ticketStore,
+				}
+				// Supports both Authorization: Bearer <jwt> and single-use ?ticket=... query param.
+				r.With(fh.requireDownloadAuth).Get("/files/{id}/download", fh.handleDownloadFile)
+			}
+
 			// Authenticated endpoints requiring initial password change to be completed
 			r.Group(func(r chi.Router) {
 				r.Use(RequireAuth(cfg.TokenManager, cfg.AuthService))
@@ -189,13 +211,7 @@ func NewRouter(cfg ServerConfig) chi.Router {
 				r.Delete("/account/sessions", ah.handleRevokeOtherSessions)
 				r.Delete("/account/sessions/{id}", ah.handleRevokeSession)
 
-				if cfg.FileService != nil && cfg.TrashService != nil {
-					fh := &filesHandler{
-						files:  cfg.FileService,
-						trash:  cfg.TrashService,
-						thumbs: cfg.ThumbnailManager,
-					}
-
+				if fh != nil {
 					// Folders
 					r.Get("/folders", fh.handleListFolderContents)
 					r.Get("/folders/tree", fh.handleListFolderTree)
@@ -214,7 +230,7 @@ func NewRouter(cfg ServerConfig) chi.Router {
 					r.Post("/files/{id}/copy", fh.handleCopyFile)
 					r.Get("/files/{id}/content", fh.handleGetFileContent)
 					r.Put("/files/{id}/content", fh.handleUpdateFileContent)
-					r.Get("/files/{id}/download", fh.handleDownloadFile)
+					r.Post("/files/{id}/download-ticket", fh.handleCreateDownloadTicket)
 					r.Get("/files/{id}/preview", fh.handlePreviewFile)
 					r.Get("/files/{id}/thumbnail", fh.handleGetFileThumbnail)
 					r.Get("/files/{id}/zip-entries", fh.handleListZipEntries)

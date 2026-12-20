@@ -216,9 +216,10 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 		ThumbnailManager:   thumbMgr,
 		EventHub:           eventHub,
 		TokenManager:       tokenMgr,
-		LoginLimiter:       security.NewRateLimiter(5, time.Minute),
-		CredentialsLimiter: security.NewRateLimiter(10, time.Minute),
-		ShareUnlockLimiter: security.NewRateLimiter(5, time.Minute),
+		LoginLimiter:        security.NewRateLimiter(5, time.Minute),
+		CredentialsLimiter:  security.NewRateLimiter(10, time.Minute),
+		ShareUnlockLimiter:  security.NewRateLimiter(5, time.Minute),
+		DownloadTicketStore: security.NewDownloadTicketStore(security.DefaultDownloadTicketTTL, security.DefaultDownloadTicketMaxEntries),
 	})
 
 	srv := &http.Server{

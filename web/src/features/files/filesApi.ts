@@ -166,22 +166,37 @@ export function uploadFileWithProgress(
   };
 }
 
+export interface DownloadTicketResponse {
+  ticket: string;
+  expires_in_seconds: number;
+  download_url: string;
+}
+
 /**
- * Downloads an authenticated file using fetchRaw + Blob URL so JWT headers travel cleanly.
+ * Requests a single-use cryptographic download ticket (60s TTL) and triggers a native
+ * browser streaming download without buffering the file in browser RAM.
  */
 export async function downloadAuthenticatedFile(file: Pick<FileItem, 'id' | 'name'>): Promise<void> {
-  const res = await apiClient.fetchRaw(`/files/${file.id}/download`);
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
+  const data = await apiClient.post<DownloadTicketResponse>(
+    `/files/${encodeURIComponent(file.id)}/download-ticket`
+  );
+  if (!data?.download_url) {
+    throw new ApiError(
+      500,
+      'INVALID_DOWNLOAD_TICKET',
+      translate(getCachedLocale(), 'common.serverCommunicationError')
+    );
+  }
+
+  const a = document.createElement('a');
+  a.href = data.download_url;
+  a.download = file.name;
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
   try {
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = file.name;
-    document.body.appendChild(a);
     a.click();
-    a.remove();
   } finally {
-    URL.revokeObjectURL(url);
+    a.remove();
   }
 }
 

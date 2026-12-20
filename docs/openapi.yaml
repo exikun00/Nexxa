@@ -622,12 +622,45 @@ paths:
         '415':
           $ref: '#/components/responses/ErrorResponse'
 
+  /files/{id}/download-ticket:
+    post:
+      tags: [Files]
+      summary: Emitir ticket criptográfico de descarga de un solo uso (TTL 60s)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Ticket de descarga emitido
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, expires_in_seconds, download_url]
+                properties:
+                  ticket: { type: string }
+                  expires_in_seconds: { type: integer, example: 60 }
+                  download_url: { type: string, example: "/api/v1/files/{id}/download?ticket=..." }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
   /files/{id}/download:
     get:
       tags: [Files]
-      summary: Descargar archivo (soporta HTTP Range)
+      summary: Descargar archivo en streaming (soporta HTTP Range, Bearer JWT o ticket de un solo uso)
+      security:
+        - bearerAuth: []
+        - {}
       parameters:
         - $ref: '#/components/parameters/IdParam'
+        - name: ticket
+          in: query
+          required: false
+          description: Ticket criptográfico de un solo uso emitido por POST /files/{id}/download-ticket (alternativa a Authorization Bearer)
+          schema: { type: string }
       responses:
         '200':
           description: Contenido completo del archivo
@@ -636,6 +669,10 @@ paths:
               schema: { type: string, format: binary }
         '206':
           description: Contenido parcial (HTTP Range)
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
 
   /files/{id}/preview:
     get:

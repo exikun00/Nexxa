@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,15 +17,19 @@ import (
 
 	"github.com/exikun00/Nexxa/internal/domain"
 	"github.com/exikun00/Nexxa/internal/repository"
+	"github.com/exikun00/Nexxa/internal/security"
 	"github.com/exikun00/Nexxa/internal/service"
 	"github.com/exikun00/Nexxa/internal/storage"
 	"github.com/exikun00/Nexxa/internal/thumbnails"
 )
 
 type filesHandler struct {
-	files  *service.FileService
-	trash  *service.TrashService
-	thumbs *thumbnails.Manager
+	files   *service.FileService
+	trash   *service.TrashService
+	thumbs  *thumbnails.Manager
+	auth    *service.AuthService
+	tokens  *security.TokenManager
+	tickets *security.DownloadTicketStore
 }
 
 // ============================================================================
@@ -511,6 +516,106 @@ func (h *filesHandler) handleUpdateFileContent(w http.ResponseWriter, r *http.Re
 	WriteJSON(w, http.StatusOK, updated)
 }
 
+func (h *filesHandler) handleCreateDownloadTicket(w http.ResponseWriter, r *http.Request) {
+	ac, ok := AuthFromContext(r.Context())
+	if !ok {
+		WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "No autenticado."))
+		return
+	}
+	if h.tickets == nil {
+		WriteError(w, domain.NewError(http.StatusInternalServerError, domain.ErrCodeInternalError, "Gestor de tickets de descarga no disponible."))
+		return
+	}
+
+	file, blobFile, err := h.files.OpenFileBlob(r.Context(), ac.UserID, chi.URLParam(r, "id"))
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	_ = blobFile.Close()
+
+	ticket, _, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID)
+	if err != nil {
+		WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo emitir el ticket de descarga.", err))
+		return
+	}
+
+	expiresIn := int(h.tickets.TTL().Seconds())
+	if expiresIn < 1 {
+		expiresIn = 1
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"ticket":             ticket,
+		"expires_in_seconds": expiresIn,
+		"download_url":       fmt.Sprintf("/api/v1/files/%s/download?ticket=%s", url.PathEscape(file.ID), url.QueryEscape(ticket)),
+	})
+}
+
+func (h *filesHandler) requireDownloadAuth(next http.Handler) http.Handler {
+	bearerChain := RequireAuth(h.tokens, h.auth)(RequirePasswordChanged(next))
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
+		rawTicket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+
+		if rawAuth != "" || rawTicket == "" {
+			bearerChain.ServeHTTP(w, r)
+			return
+		}
+
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+
+		if h.tickets == nil {
+			WriteError(w, domain.NewError(http.StatusInternalServerError, domain.ErrCodeInternalError, "Gestor de tickets de descarga no disponible."))
+			return
+		}
+
+		fileID := chi.URLParam(r, "id")
+		claim, ok := h.tickets.Consume(rawTicket, fileID)
+		if !ok {
+			WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Ticket de descarga inválido o expirado."))
+			return
+		}
+
+		if h.auth != nil {
+			active, err := h.auth.IsSessionActive(r.Context(), claim.UserID, claim.SessionID)
+			if err != nil {
+				WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo verificar el estado de la sesión.", err))
+				return
+			}
+			if !active {
+				WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Tu sesión fue cerrada o ha expirado."))
+				return
+			}
+
+			user, err := h.auth.GetProfile(r.Context(), claim.UserID)
+			if err != nil {
+				WriteError(w, err)
+				return
+			}
+			if user.MustChangePassword {
+				WriteError(w, domain.NewError(
+					http.StatusForbidden,
+					domain.ErrCodePasswordChangeRequired,
+					"Debes cambiar la contraseña temporal inicial antes de acceder a Nexxa.",
+				))
+				return
+			}
+		}
+
+		ctx := context.WithValue(r.Context(), authContextKey{}, AuthContext{
+			UserID:             claim.UserID,
+			SessionID:          claim.SessionID,
+			MustChangePassword: false,
+		})
+		ctx = service.WithOriginSessionID(ctx, claim.SessionID)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 func (h *filesHandler) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
 	h.serveFileStream(w, r, true)
 }
@@ -569,6 +674,8 @@ func (h *filesHandler) serveFileStream(w http.ResponseWriter, r *http.Request, a
 	disposition := "inline"
 	if asAttachment {
 		disposition = "attachment"
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
 	w.Header().Set("Content-Disposition", formatContentDisposition(disposition, file.Name))
 	w.Header().Set("Content-Type", file.MimeType)
