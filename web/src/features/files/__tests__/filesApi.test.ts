@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiClient, ApiError } from '../../../api/apiClient';
-import { downloadAuthenticatedFile } from '../filesApi';
+import { downloadAuthenticatedFile, requestPreviewTicket } from '../filesApi';
 
 describe('downloadAuthenticatedFile', () => {
   beforeEach(() => {
@@ -115,5 +115,57 @@ describe('downloadAuthenticatedFile', () => {
       code: 'INVALID_DOWNLOAD_TICKET',
     });
     expect(clickSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('requestPreviewTicket', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('requests active and trashed preview tickets without calling fetchRaw', async () => {
+    const postSpy = vi
+      .spyOn(apiClient, 'post')
+      .mockResolvedValueOnce({
+        ticket: 'pv-tok-1',
+        expires_in_seconds: 60,
+        preview_url: '/api/v1/files/vid-1/preview?ticket=pv-tok-1',
+      })
+      .mockResolvedValueOnce({
+        ticket: 'pv-tok-trash',
+        expires_in_seconds: 60,
+        preview_url: '/api/v1/trash/files/vid-2/preview?ticket=pv-tok-trash',
+      });
+    const fetchRawSpy = vi.spyOn(apiClient, 'fetchRaw');
+    const controller = new AbortController();
+
+    const active = await requestPreviewTicket('vid-1', { signal: controller.signal });
+    expect(active.preview_url).toBe('/api/v1/files/vid-1/preview?ticket=pv-tok-1');
+    expect(postSpy).toHaveBeenNthCalledWith(1, '/files/vid-1/preview-ticket', undefined, {
+      signal: controller.signal,
+    });
+
+    const trashed = await requestPreviewTicket('vid-2', { trashed: true });
+    expect(trashed.preview_url).toBe('/api/v1/trash/files/vid-2/preview?ticket=pv-tok-trash');
+    expect(postSpy).toHaveBeenNthCalledWith(2, '/trash/files/vid-2/preview-ticket', undefined, {
+      signal: undefined,
+    });
+    expect(fetchRawSpy).not.toHaveBeenCalled();
+  });
+
+  it('propagates errors and rejects payloads missing preview_url', async () => {
+    const err = new ApiError(415, 'PREVIEW_NOT_SUPPORTED', 'No soportado.');
+    vi.spyOn(apiClient, 'post').mockRejectedValueOnce(err).mockResolvedValueOnce({
+      ticket: 'bad',
+      expires_in_seconds: 60,
+      preview_url: '',
+    });
+
+    await expect(requestPreviewTicket('f-1')).rejects.toBe(err);
+    await expect(requestPreviewTicket('f-2')).rejects.toMatchObject({
+      name: 'ApiError',
+      status: 500,
+      code: 'INVALID_PREVIEW_TICKET',
+    });
   });
 });

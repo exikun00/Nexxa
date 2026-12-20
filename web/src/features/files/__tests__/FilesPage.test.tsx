@@ -424,19 +424,11 @@ describe('FilesPage (Square Cards, Floating Info Panel, Mobile Toolbar, Selectio
 
   it('prevents drag flicker on nested dragenter/dragleave, renders pointer-events-none fixed overlay, and ignores drag while preview modal is open', async () => {
     vi.spyOn(apiClient, 'get').mockResolvedValue(mockContents);
-    vi.spyOn(apiClient, 'fetchRaw').mockResolvedValue(
-      new Response(new Blob(['audio-bytes'], { type: 'audio/mpeg' }), { status: 200 })
-    );
-    if (!URL.createObjectURL) {
-      URL.createObjectURL = vi.fn(() => 'blob:mock-audio');
-    } else {
-      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-audio');
-    }
-    if (!URL.revokeObjectURL) {
-      URL.revokeObjectURL = vi.fn();
-    } else {
-      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
-    }
+    vi.spyOn(apiClient, 'post').mockResolvedValue({
+      ticket: 'mock-audio-ticket',
+      expires_in_seconds: 60,
+      preview_url: '/api/v1/files/file-2/preview?ticket=mock-audio-ticket',
+    });
 
     const user = userEvent.setup();
     renderFilesPage();
@@ -1164,5 +1156,22 @@ describe('FilesPage (Square Cards, Floating Info Panel, Mobile Toolbar, Selectio
     renderFilesPage();
     expect(await screen.findByText('notas.txt')).toBeInTheDocument();
     expect(screen.queryByTestId('files-storage-stats-error')).not.toBeInTheDocument();
+  });
+
+  it('shows an error toast when authenticated file download fails from FilesPage context menu', async () => {
+    vi.spyOn(apiClient, 'get').mockResolvedValue(mockContents);
+    vi.spyOn(filesApi, 'downloadAuthenticatedFile').mockRejectedValue(
+      new ApiError(500, 'DOWNLOAD_TICKET_FAILED', 'No se pudo iniciar la descarga del archivo.')
+    );
+
+    const user = userEvent.setup();
+    renderFilesPage();
+
+    const fileEl = await screen.findByText('notas.txt');
+    fireEvent.contextMenu(fileEl);
+    const menu = await screen.findByRole('menu');
+    await user.click(within(menu).getByRole('menuitem', { name: /descargar/i }));
+
+    expect(await screen.findByText('No se pudo iniciar la descarga del archivo.')).toBeInTheDocument();
   });
 });

@@ -40,7 +40,7 @@ export function PublicSharePage() {
   const { t, locale, language } = useI18n();
 
   const [share, setShare] = useState<PublicShareInfo | null>(null);
-  const [unlockToken, setUnlockToken] = useState<string | null>(null);
+  const [unlocked, setUnlocked] = useState(false);
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(true);
   const [unlocking, setUnlocking] = useState(false);
@@ -55,6 +55,7 @@ export function PublicSharePage() {
     let active = true;
     setLoading(true);
     setFatalError(null);
+    setUnlocked(false);
 
     apiClient
       .get<PublicShareInfo>(`/public/shares/${token}`, { skipAuthRefresh: true })
@@ -163,7 +164,7 @@ export function PublicSharePage() {
         { password },
         { skipAuthRefresh: true }
       );
-      setUnlockToken(res.unlock_token);
+      setUnlocked(true);
       setShare(res.share);
       if (isValidThemeColor(res.share.theme_color)) setLiveThemeColor(res.share.theme_color);
       if (isValidThemeMode(res.share.theme_mode)) setLiveThemeMode(res.share.theme_mode);
@@ -179,13 +180,13 @@ export function PublicSharePage() {
     }
   };
 
-  const isUnlocked = share != null && (!share.requires_password || Boolean(unlockToken));
+  const isUnlocked = share != null && (!share.requires_password || unlocked);
 
   const handleDownload = () => {
     if (!token) return;
-    const downloadUrl = `/api/v1/public/shares/${encodeURIComponent(token)}/download${
-      unlockToken ? `?unlock=${encodeURIComponent(unlockToken)}` : ''
-    }`;
+    // Relies on the HttpOnly cookie `nexxa_share_unlock` issued by POST /public/shares/{token}/unlock
+    // so the unlock JWT is never leaked in URLs, logs, or browser history.
+    const downloadUrl = `/api/v1/public/shares/${encodeURIComponent(token)}/download`;
     const anchor = document.createElement('a');
     anchor.href = downloadUrl;
     anchor.setAttribute('download', '');

@@ -232,7 +232,16 @@ export function TextFileEditor() {
             {t('common.back')}
           </Button>
           {fileId && (
-            <Button onClick={() => void downloadAuthenticatedFile({ id: fileId, name: binaryFilename })}>
+            <Button
+              onClick={() => {
+                void downloadAuthenticatedFile({ id: fileId, name: binaryFilename }).catch((err) => {
+                  notify(
+                    err instanceof ApiError ? err.message : t('common.serverCommunicationError'),
+                    'danger'
+                  );
+                });
+              }}
+            >
               <Download className="h-4 w-4" strokeWidth={1.75} />
               {t('files.download')}
             </Button>

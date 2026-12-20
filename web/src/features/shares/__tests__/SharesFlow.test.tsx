@@ -340,8 +340,10 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
     const dlButton = screen.getByRole('button', { name: /descargar archivo/i });
     await user.click(dlButton);
     expect(clickedDownloads).toEqual([
-      { href: '/api/v1/public/shares/locked-1/download?unlock=ephemeral-unlock-tok', download: '' },
+      { href: '/api/v1/public/shares/locked-1/download', download: '' },
     ]);
+    expect(clickedDownloads[0].href).not.toContain('unlock=');
+    expect(clickedDownloads[0].href).not.toContain('ephemeral-unlock-tok');
   });
 
   it('displays clean expired message on 410 SHARE_EXPIRED', async () => {

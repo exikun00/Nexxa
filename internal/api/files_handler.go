@@ -534,7 +534,7 @@ func (h *filesHandler) handleCreateDownloadTicket(w http.ResponseWriter, r *http
 	}
 	_ = blobFile.Close()
 
-	ticket, _, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID)
+	ticket, _, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID, security.TicketScopeDownload)
 	if err != nil {
 		WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo emitir el ticket de descarga.", err))
 		return
@@ -553,67 +553,140 @@ func (h *filesHandler) handleCreateDownloadTicket(w http.ResponseWriter, r *http
 	})
 }
 
-func (h *filesHandler) requireDownloadAuth(next http.Handler) http.Handler {
-	bearerChain := RequireAuth(h.tokens, h.auth)(RequirePasswordChanged(next))
+func (h *filesHandler) handleCreatePreviewTicket(w http.ResponseWriter, r *http.Request) {
+	h.issuePreviewTicket(w, r, false)
+}
 
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
-		rawTicket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+func (h *filesHandler) handleCreateTrashedPreviewTicket(w http.ResponseWriter, r *http.Request) {
+	h.issuePreviewTicket(w, r, true)
+}
 
-		if rawAuth != "" || rawTicket == "" {
-			bearerChain.ServeHTTP(w, r)
-			return
-		}
+func (h *filesHandler) issuePreviewTicket(w http.ResponseWriter, r *http.Request, trashed bool) {
+	ac, ok := AuthFromContext(r.Context())
+	if !ok {
+		WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "No autenticado."))
+		return
+	}
+	if h.tickets == nil {
+		WriteError(w, domain.NewError(http.StatusInternalServerError, domain.ErrCodeInternalError, "Gestor de tickets de previsualización no disponible."))
+		return
+	}
 
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Referrer-Policy", "no-referrer")
+	var (
+		file     domain.File
+		blobFile io.Closer
+		err      error
+	)
+	if trashed {
+		file, blobFile, err = h.files.OpenTrashedFileBlob(r.Context(), ac.UserID, chi.URLParam(r, "id"))
+	} else {
+		file, blobFile, err = h.files.OpenFileBlob(r.Context(), ac.UserID, chi.URLParam(r, "id"))
+	}
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	_ = blobFile.Close()
 
-		if h.tickets == nil {
-			WriteError(w, domain.NewError(http.StatusInternalServerError, domain.ErrCodeInternalError, "Gestor de tickets de descarga no disponible."))
-			return
-		}
+	if !file.IsPreviewable {
+		WriteError(w, domain.NewError(
+			http.StatusUnsupportedMediaType,
+			domain.ErrCodePreviewNotSupported,
+			"Este archivo no admite vista previa integrada.",
+		))
+		return
+	}
 
-		fileID := chi.URLParam(r, "id")
-		claim, ok := h.tickets.Consume(rawTicket, fileID)
-		if !ok {
-			WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Ticket de descarga inválido o expirado."))
-			return
-		}
+	scope := security.TicketScopePreview
+	previewURLFmt := "/api/v1/files/%s/preview?ticket=%s"
+	if trashed {
+		scope = security.TicketScopeTrashPreview
+		previewURLFmt = "/api/v1/trash/files/%s/preview?ticket=%s"
+	}
 
-		if h.auth != nil {
-			active, err := h.auth.IsSessionActive(r.Context(), claim.UserID, claim.SessionID)
-			if err != nil {
-				WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo verificar el estado de la sesión.", err))
-				return
-			}
-			if !active {
-				WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Tu sesión fue cerrada o ha expirado."))
-				return
-			}
+	ticket, _, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID, scope)
+	if err != nil {
+		WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo emitir el ticket de previsualización.", err))
+		return
+	}
 
-			user, err := h.auth.GetProfile(r.Context(), claim.UserID)
-			if err != nil {
-				WriteError(w, err)
-				return
-			}
-			if user.MustChangePassword {
-				WriteError(w, domain.NewError(
-					http.StatusForbidden,
-					domain.ErrCodePasswordChangeRequired,
-					"Debes cambiar la contraseña temporal inicial antes de acceder a Nexxa.",
-				))
-				return
-			}
-		}
+	expiresIn := int(h.tickets.TTL().Seconds())
+	if expiresIn < 1 {
+		expiresIn = 1
+	}
 
-		ctx := context.WithValue(r.Context(), authContextKey{}, AuthContext{
-			UserID:             claim.UserID,
-			SessionID:          claim.SessionID,
-			MustChangePassword: false,
-		})
-		ctx = service.WithOriginSessionID(ctx, claim.SessionID)
-		next.ServeHTTP(w, r.WithContext(ctx))
+	w.Header().Set("Cache-Control", "no-store")
+	WriteJSON(w, http.StatusOK, map[string]any{
+		"ticket":             ticket,
+		"expires_in_seconds": expiresIn,
+		"preview_url":        fmt.Sprintf(previewURLFmt, url.PathEscape(file.ID), url.QueryEscape(ticket)),
 	})
+}
+
+func (h *filesHandler) requireScopedTicketAuth(scope string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		bearerChain := RequireAuth(h.tokens, h.auth)(RequirePasswordChanged(next))
+
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rawAuth := strings.TrimSpace(r.Header.Get("Authorization"))
+			rawTicket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+
+			if rawAuth != "" || rawTicket == "" {
+				bearerChain.ServeHTTP(w, r)
+				return
+			}
+
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+
+			if h.tickets == nil {
+				WriteError(w, domain.NewError(http.StatusInternalServerError, domain.ErrCodeInternalError, "Gestor de tickets de descarga no disponible."))
+				return
+			}
+
+			fileID := chi.URLParam(r, "id")
+			claim, ok := h.tickets.Validate(rawTicket, fileID, scope)
+			if !ok {
+				WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Ticket inválido o expirado."))
+				return
+			}
+
+			if h.auth != nil {
+				active, err := h.auth.IsSessionActive(r.Context(), claim.UserID, claim.SessionID)
+				if err != nil {
+					WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo verificar el estado de la sesión.", err))
+					return
+				}
+				if !active {
+					h.tickets.RevokeBySession(claim.SessionID)
+					WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Tu sesión fue cerrada o ha expirado."))
+					return
+				}
+
+				user, err := h.auth.GetProfile(r.Context(), claim.UserID)
+				if err != nil {
+					WriteError(w, err)
+					return
+				}
+				if user.MustChangePassword {
+					WriteError(w, domain.NewError(
+						http.StatusForbidden,
+						domain.ErrCodePasswordChangeRequired,
+						"Debes cambiar la contraseña temporal inicial antes de acceder a Nexxa.",
+					))
+					return
+				}
+			}
+
+			ctx := context.WithValue(r.Context(), authContextKey{}, AuthContext{
+				UserID:             claim.UserID,
+				SessionID:          claim.SessionID,
+				MustChangePassword: false,
+			})
+			ctx = service.WithOriginSessionID(ctx, claim.SessionID)
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
 }
 
 func (h *filesHandler) handleDownloadFile(w http.ResponseWriter, r *http.Request) {
@@ -674,9 +747,9 @@ func (h *filesHandler) serveFileStream(w http.ResponseWriter, r *http.Request, a
 	disposition := "inline"
 	if asAttachment {
 		disposition = "attachment"
-		w.Header().Set("Cache-Control", "no-store")
-		w.Header().Set("Referrer-Policy", "no-referrer")
 	}
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Disposition", formatContentDisposition(disposition, file.Name))
 	w.Header().Set("Content-Type", file.MimeType)
 	w.Header().Set("ETag", `"`+file.SHA256+`"`)
@@ -800,6 +873,8 @@ func (h *filesHandler) handlePreviewTrashedFile(w http.ResponseWriter, r *http.R
 
 	w.Header().Set("Content-Security-Policy", "sandbox")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Disposition", formatContentDisposition("inline", file.Name))
 	w.Header().Set("Content-Type", file.MimeType)
 	w.Header().Set("ETag", `"`+file.SHA256+`"`)

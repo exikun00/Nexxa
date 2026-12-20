@@ -7,23 +7,43 @@ import (
 )
 
 const (
-	// DefaultDownloadTicketTTL is the short lifetime for single-use streaming download tickets.
+	// DefaultDownloadTicketTTL is the short lifetime for reusable streaming tickets.
 	DefaultDownloadTicketTTL = 60 * time.Second
 	// DefaultDownloadTicketMaxEntries bounds in-memory ticket storage against unbounded growth.
 	DefaultDownloadTicketMaxEntries = 10000
 	downloadTicketEntropyBytes      = 32
+
+	// TicketScopeDownload authorizes GET/HEAD on /api/v1/files/{id}/download.
+	TicketScopeDownload = "download"
+	// TicketScopePreview authorizes GET/HEAD on /api/v1/files/{id}/preview.
+	TicketScopePreview = "preview"
+	// TicketScopeTrashPreview authorizes GET/HEAD on /api/v1/trash/files/{id}/preview.
+	TicketScopeTrashPreview = "trash_preview"
 )
 
-// DownloadTicketClaim holds the identity and file scope bound to a single-use download ticket.
+// IsValidTicketScope reports whether scope is one of the supported streaming ticket scopes.
+func IsValidTicketScope(scope string) bool {
+	switch scope {
+	case TicketScopeDownload, TicketScopePreview, TicketScopeTrashPreview:
+		return true
+	default:
+		return false
+	}
+}
+
+// DownloadTicketClaim holds the identity, file, and scope bound to a short-lived streaming ticket.
 type DownloadTicketClaim struct {
 	UserID    string
 	SessionID string
 	FileID    string
+	Scope     string
 	ExpiresAt time.Time
 }
 
-// DownloadTicketStore is a thread-safe, memory-bounded, single-use in-memory store for
-// short-lived cryptographic file download tickets. Only SHA-256 hashes of raw tickets are stored.
+// DownloadTicketStore is a thread-safe, memory-bounded in-memory store for short-lived (60s)
+// cryptographic streaming tickets. Tickets may be validated multiple times within their TTL
+// (supporting HEAD + multiple HTTP Range requests) and are bound to (userID, sessionID, fileID, scope).
+// Only SHA-256 hashes of raw tickets are stored.
 type DownloadTicketStore struct {
 	mu         sync.Mutex
 	ttl        time.Duration
@@ -33,7 +53,7 @@ type DownloadTicketStore struct {
 	ops        int
 }
 
-// NewDownloadTicketStore constructs a bounded single-use download ticket store.
+// NewDownloadTicketStore constructs a bounded short-lived streaming ticket store.
 func NewDownloadTicketStore(ttl time.Duration, maxEntries int) *DownloadTicketStore {
 	if ttl <= 0 {
 		ttl = DefaultDownloadTicketTTL
@@ -61,11 +81,14 @@ func (s *DownloadTicketStore) Len() int {
 	return len(s.entries)
 }
 
-// Issue generates a 32-byte cryptographically random single-use download ticket bound to
-// (userID, sessionID, fileID), stores only its SHA-256 hash, and returns the raw ticket.
-func (s *DownloadTicketStore) Issue(userID, sessionID, fileID string) (ticket string, expiresAt time.Time, err error) {
+// Issue generates a 32-byte cryptographically random streaming ticket bound to
+// (userID, sessionID, fileID, scope), stores only its SHA-256 hash, and returns the raw ticket.
+func (s *DownloadTicketStore) Issue(userID, sessionID, fileID, scope string) (ticket string, expiresAt time.Time, err error) {
 	if userID == "" || sessionID == "" || fileID == "" {
 		return "", time.Time{}, errors.New("userID, sessionID, and fileID are required")
+	}
+	if !IsValidTicketScope(scope) {
+		return "", time.Time{}, errors.New("invalid ticket scope")
 	}
 
 	rawTicket, err := GenerateOpaqueToken(downloadTicketEntropyBytes)
@@ -96,16 +119,18 @@ func (s *DownloadTicketStore) Issue(userID, sessionID, fileID string) (ticket st
 		UserID:    userID,
 		SessionID: sessionID,
 		FileID:    fileID,
+		Scope:     scope,
 		ExpiresAt: expiresAt,
 	}
 
 	return rawTicket, expiresAt, nil
 }
 
-// Consume atomically validates rawTicket against fileID and expiration, deleting the ticket
-// immediately upon first valid use (or upon expiration) so tickets are strictly single-use.
-func (s *DownloadTicketStore) Consume(rawTicket, fileID string) (DownloadTicketClaim, bool) {
-	if rawTicket == "" || fileID == "" {
+// Validate checks rawTicket against fileID, scope, and expiration without deleting the ticket
+// on a valid hit, enabling HEAD + multiple HTTP Range requests within the ticket's short TTL.
+// Expired tickets are evicted immediately on lookup.
+func (s *DownloadTicketStore) Validate(rawTicket, fileID, scope string) (DownloadTicketClaim, bool) {
+	if rawTicket == "" || fileID == "" || scope == "" {
 		return DownloadTicketClaim{}, false
 	}
 
@@ -125,12 +150,31 @@ func (s *DownloadTicketStore) Consume(rawTicket, fileID string) (DownloadTicketC
 		return DownloadTicketClaim{}, false
 	}
 
-	if claim.FileID != fileID {
+	if claim.FileID != fileID || claim.Scope != scope {
 		return DownloadTicketClaim{}, false
 	}
 
-	delete(s.entries, hash)
 	return claim, true
+}
+
+// RevokeBySession immediately removes all active tickets associated with sessionID
+// and returns the number of tickets evicted.
+func (s *DownloadTicketStore) RevokeBySession(sessionID string) int {
+	if sessionID == "" {
+		return 0
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	removed := 0
+	for hash, claim := range s.entries {
+		if claim.SessionID == sessionID {
+			delete(s.entries, hash)
+			removed++
+		}
+	}
+	return removed
 }
 
 func (s *DownloadTicketStore) evictExpiredLocked(now time.Time) {

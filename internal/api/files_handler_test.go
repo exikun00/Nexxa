@@ -844,7 +844,21 @@ func TestFilesDownloadTicketStreamingSecurityFlow(t *testing.T) {
 		t.Fatalf("ticket on wrong file status = %d, want 401", wrongFileRec.Code)
 	}
 
-	// 6. Valid single-use ticket download (NO Authorization header) streams file with security headers.
+	// 6. Valid ticket supports HEAD + full GET + multiple Range requests within 60s TTL (NO Authorization header).
+	headReq := httptest.NewRequest(http.MethodHead, tResp.DownloadURL, nil)
+	headRec := httptest.NewRecorder()
+	router.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK {
+		t.Fatalf("ticket HEAD download status = %d, want 200", headRec.Code)
+	}
+	if headRec.Body.Len() != 0 {
+		t.Fatalf("ticket HEAD download expected empty body, got %d bytes", headRec.Body.Len())
+	}
+	if headRec.Header().Get("Cache-Control") != "no-store" || headRec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Errorf("ticket HEAD missing security headers: Cache-Control=%q Referrer-Policy=%q",
+			headRec.Header().Get("Cache-Control"), headRec.Header().Get("Referrer-Policy"))
+	}
+
 	dlReq := httptest.NewRequest(http.MethodGet, tResp.DownloadURL, nil)
 	dlRec := httptest.NewRecorder()
 	router.ServeHTTP(dlRec, dlReq)
@@ -864,12 +878,36 @@ func TestFilesDownloadTicketStreamingSecurityFlow(t *testing.T) {
 		t.Errorf("Referrer-Policy = %q, want no-referrer", rp)
 	}
 
-	// 7. Reusing the exact same ticket must fail with 401 (strictly single-use).
-	reuseReq := httptest.NewRequest(http.MethodGet, tResp.DownloadURL, nil)
-	reuseRec := httptest.NewRecorder()
-	router.ServeHTTP(reuseRec, reuseReq)
-	if reuseRec.Code != http.StatusUnauthorized {
-		t.Fatalf("reused ticket status = %d, want 401", reuseRec.Code)
+	// 7. Reusing the exact same download ticket for multiple Range requests within 60s succeeds,
+	//    while using it against /preview or /trash/files/{id}/preview is rejected with 401 (scope enforcement).
+	range1Req := httptest.NewRequest(http.MethodGet, tResp.DownloadURL, nil)
+	range1Req.Header.Set("Range", "bytes=0-8")
+	range1Rec := httptest.NewRecorder()
+	router.ServeHTTP(range1Rec, range1Req)
+	if range1Rec.Code != http.StatusPartialContent || range1Rec.Body.String() != "contenido" {
+		t.Fatalf("ticket Range #1 status=%d body=%q, want 206 'contenido'", range1Rec.Code, range1Rec.Body.String())
+	}
+
+	range2Req := httptest.NewRequest(http.MethodGet, tResp.DownloadURL, nil)
+	range2Req.Header.Set("Range", "bytes=10-11")
+	range2Rec := httptest.NewRecorder()
+	router.ServeHTTP(range2Rec, range2Req)
+	if range2Rec.Code != http.StatusPartialContent || range2Rec.Body.String() != "en" {
+		t.Fatalf("ticket Range #2 status=%d body=%q, want 206 'en'", range2Rec.Code, range2Rec.Body.String())
+	}
+
+	wrongScopePreviewReq := httptest.NewRequest(http.MethodGet, "/api/v1/files/"+file1.ID+"/preview?ticket="+tResp.Ticket, nil)
+	wrongScopePreviewRec := httptest.NewRecorder()
+	router.ServeHTTP(wrongScopePreviewRec, wrongScopePreviewReq)
+	if wrongScopePreviewRec.Code != http.StatusUnauthorized {
+		t.Fatalf("download ticket on /preview status = %d, want 401", wrongScopePreviewRec.Code)
+	}
+
+	wrongScopeTrashReq := httptest.NewRequest(http.MethodGet, "/api/v1/trash/files/"+file1.ID+"/preview?ticket="+tResp.Ticket, nil)
+	wrongScopeTrashRec := httptest.NewRecorder()
+	router.ServeHTTP(wrongScopeTrashRec, wrongScopeTrashReq)
+	if wrongScopeTrashRec.Code != http.StatusUnauthorized {
+		t.Fatalf("download ticket on /trash/files/{id}/preview status = %d, want 401", wrongScopeTrashRec.Code)
 	}
 
 	// 8. Bearer Authorization download still works (including Range) and carries security headers.
@@ -1013,5 +1051,250 @@ func TestFilesDownloadTicketExpirationRejected(t *testing.T) {
 	router.ServeHTTP(expRec, expReq)
 	if expRec.Code != http.StatusUnauthorized {
 		t.Fatalf("expired ticket download status = %d, want 401", expRec.Code)
+	}
+}
+
+func TestFilesPreviewTicketStreamingScopeAndTrashFlow(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+
+	blobs, err := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+
+	authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+	fileSvc := service.NewFileService(repository.NewFolderRepository(db), repository.NewFileRepository(db), blobs, 10*1024*1024, 1*1024*1024)
+	trashSvc := service.NewTrashService(repository.NewTrashRepository(db), blobs, 30, 1*1024*1024)
+	ticketStore := security.NewDownloadTicketStore(60*time.Second, 100)
+
+	_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	initialLogin, err := authSvc.Login(ctx, service.LoginInput{
+		Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile,
+	})
+	if err != nil {
+		t.Fatalf("initial Login: %v", err)
+	}
+
+	router := NewRouter(ServerConfig{
+		Version:             "1.0.0-test",
+		CookieSecure:        "false",
+		Logger:              discardLogger(),
+		DB:                  db,
+		AuthService:         authSvc,
+		FileService:         fileSvc,
+		TrashService:        trashSvc,
+		TokenManager:        tm,
+		DownloadTicketStore: ticketStore,
+	})
+
+	// must_change_password=true blocked with 403 on preview-ticket endpoints.
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/any/preview-ticket", nil, initialLogin.AccessToken); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST preview-ticket while must_change_password=true status = %d, want 403", rec.Code)
+	}
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/trash/files/any/preview-ticket", nil, initialLogin.AccessToken); rec.Code != http.StatusForbidden {
+		t.Fatalf("POST trash preview-ticket while must_change_password=true status = %d, want 403", rec.Code)
+	}
+
+	claims, _ := tm.ParseAccessToken(initialLogin.AccessToken)
+	updated, err := authSvc.UpdateCredentials(ctx, initialLogin.User.ID, claims.SessionID, service.UpdateCredentialsInput{
+		CurrentPassword: tempPass, NewUsername: "angel", NewPassword: "StrongPassword#1",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCredentials: %v", err)
+	}
+	token := updated.AccessToken
+
+	// Upload a previewable PDF, another previewable PDF (to trash), and a non-previewable binary.
+	pdfPayload := []byte("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n")
+	upPDF1 := doMultipartUpload(t, router, token, "", "manual.pdf", pdfPayload)
+	if upPDF1.Code != http.StatusCreated {
+		t.Fatalf("upload pdf1 status = %d, body = %s", upPDF1.Code, upPDF1.Body.String())
+	}
+	var pdf1 domain.File
+	_ = json.Unmarshal(upPDF1.Body.Bytes(), &pdf1)
+
+	pdf2Payload := []byte("%PDF-1.7\n2 0 obj\n<< /Trash true >>\nendobj\n%%EOF\n")
+	upPDF2 := doMultipartUpload(t, router, token, "", "borrado.pdf", pdf2Payload)
+	if upPDF2.Code != http.StatusCreated {
+		t.Fatalf("upload pdf2 status = %d, body = %s", upPDF2.Code, upPDF2.Body.String())
+	}
+	var pdf2 domain.File
+	_ = json.Unmarshal(upPDF2.Body.Bytes(), &pdf2)
+
+	upBin := doMultipartUpload(t, router, token, "", "app.bin", []byte{0x00, 0x01, 0x02, 0x03})
+	if upBin.Code != http.StatusCreated {
+		t.Fatalf("upload bin status = %d, body = %s", upBin.Code, upBin.Body.String())
+	}
+	var binFile domain.File
+	_ = json.Unmarshal(upBin.Body.Bytes(), &binFile)
+
+	// Non-previewable file rejected with 415 PREVIEW_NOT_SUPPORTED on preview-ticket.
+	unsupRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+binFile.ID+"/preview-ticket", nil, token)
+	if unsupRec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("preview-ticket on non-previewable file status = %d, want 415", unsupRec.Code)
+	}
+	var unsupErr ErrorEnvelope
+	_ = json.Unmarshal(unsupRec.Body.Bytes(), &unsupErr)
+	if unsupErr.Error.Code != domain.ErrCodePreviewNotSupported || unsupErr.Error.Message != "Este archivo no admite vista previa integrada." {
+		t.Fatalf("preview-ticket error = %+v, want code=%q message=%q", unsupErr.Error, domain.ErrCodePreviewNotSupported, "Este archivo no admite vista previa integrada.")
+	}
+
+	// Issue active preview ticket.
+	type previewTicketResp struct {
+		Ticket           string `json:"ticket"`
+		ExpiresInSeconds int    `json:"expires_in_seconds"`
+		PreviewURL       string `json:"preview_url"`
+	}
+	pvTicketRec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+pdf1.ID+"/preview-ticket", nil, token)
+	if pvTicketRec.Code != http.StatusOK {
+		t.Fatalf("POST preview-ticket status = %d, body = %s", pvTicketRec.Code, pvTicketRec.Body.String())
+	}
+	if pvTicketRec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("preview-ticket Cache-Control = %q, want no-store", pvTicketRec.Header().Get("Cache-Control"))
+	}
+	var pvResp previewTicketResp
+	if err := json.Unmarshal(pvTicketRec.Body.Bytes(), &pvResp); err != nil {
+		t.Fatalf("unmarshal previewTicketResp: %v", err)
+	}
+	if pvResp.Ticket == "" || pvResp.ExpiresInSeconds != 60 || !strings.HasPrefix(pvResp.PreviewURL, "/api/v1/files/"+pdf1.ID+"/preview?ticket=") {
+		t.Fatalf("unexpected previewTicketResp: %+v", pvResp)
+	}
+
+	// HEAD + multiple Range requests succeed with the same preview ticket within 60s.
+	headReq := httptest.NewRequest(http.MethodHead, pvResp.PreviewURL, nil)
+	headRec := httptest.NewRecorder()
+	router.ServeHTTP(headRec, headReq)
+	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /preview?ticket status=%d bodyLen=%d, want 200 & 0", headRec.Code, headRec.Body.Len())
+	}
+	if headRec.Header().Get("Cache-Control") != "no-store" || headRec.Header().Get("Referrer-Policy") != "no-referrer" || headRec.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Errorf("HEAD /preview?ticket missing security headers: cc=%q rp=%q csp=%q",
+			headRec.Header().Get("Cache-Control"), headRec.Header().Get("Referrer-Policy"), headRec.Header().Get("Content-Security-Policy"))
+	}
+
+	r1Req := httptest.NewRequest(http.MethodGet, pvResp.PreviewURL, nil)
+	r1Req.Header.Set("Range", "bytes=0-7")
+	r1Rec := httptest.NewRecorder()
+	router.ServeHTTP(r1Rec, r1Req)
+	if r1Rec.Code != http.StatusPartialContent || r1Rec.Body.String() != "%PDF-1.7" {
+		t.Fatalf("preview Range #1 status=%d body=%q, want 206 '%%PDF-1.7'", r1Rec.Code, r1Rec.Body.String())
+	}
+
+	r2Req := httptest.NewRequest(http.MethodGet, pvResp.PreviewURL, nil)
+	r2Req.Header.Set("Range", "bytes=9-15")
+	r2Rec := httptest.NewRecorder()
+	router.ServeHTTP(r2Rec, r2Req)
+	if r2Rec.Code != http.StatusPartialContent || r2Rec.Body.String() != "1 0 obj" {
+		t.Fatalf("preview Range #2 status=%d body=%q, want 206 '1 0 obj'", r2Rec.Code, r2Rec.Body.String())
+	}
+	if r2Rec.Header().Get("Cache-Control") != "no-store" || r2Rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Errorf("preview Range #2 missing no-store/no-referrer headers")
+	}
+
+	// Scope enforcement: preview ticket MUST NOT work on /download, wrong fileID, or /trash/files/{id}/preview.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"preview ticket on /download", "/api/v1/files/" + pdf1.ID + "/download?ticket=" + pvResp.Ticket},
+		{"preview ticket on wrong file", "/api/v1/files/" + pdf2.ID + "/preview?ticket=" + pvResp.Ticket},
+		{"preview ticket on trash preview", "/api/v1/trash/files/" + pdf1.ID + "/preview?ticket=" + pvResp.Ticket},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status = %d, want 401", tc.name, rec.Code)
+		}
+	}
+
+	// Soft-delete pdf2 and test trash preview ticket flow.
+	delRec := doJSONReq(t, router, http.MethodDelete, "/api/v1/files/"+pdf2.ID, nil, token)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("DELETE pdf2 status = %d", delRec.Code)
+	}
+	if rec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+pdf2.ID+"/preview-ticket", nil, token); rec.Code != http.StatusNotFound {
+		t.Fatalf("active preview-ticket for trashed file status = %d, want 404", rec.Code)
+	}
+
+	trashTicketRec := doJSONReq(t, router, http.MethodPost, "/api/v1/trash/files/"+pdf2.ID+"/preview-ticket", nil, token)
+	if trashTicketRec.Code != http.StatusOK {
+		t.Fatalf("POST trash preview-ticket status = %d, body = %s", trashTicketRec.Code, trashTicketRec.Body.String())
+	}
+	var trashPvResp previewTicketResp
+	_ = json.Unmarshal(trashTicketRec.Body.Bytes(), &trashPvResp)
+	if trashPvResp.Ticket == "" || trashPvResp.ExpiresInSeconds != 60 || !strings.HasPrefix(trashPvResp.PreviewURL, "/api/v1/trash/files/"+pdf2.ID+"/preview?ticket=") {
+		t.Fatalf("unexpected trash previewTicketResp: %+v", trashPvResp)
+	}
+
+	// HEAD + multiple Range on /trash/files/{id}/preview?ticket=...
+	trHeadRec := httptest.NewRecorder()
+	router.ServeHTTP(trHeadRec, httptest.NewRequest(http.MethodHead, trashPvResp.PreviewURL, nil))
+	if trHeadRec.Code != http.StatusOK || trHeadRec.Body.Len() != 0 {
+		t.Fatalf("HEAD trash preview status=%d bodyLen=%d, want 200 & 0", trHeadRec.Code, trHeadRec.Body.Len())
+	}
+	trRangeReq := httptest.NewRequest(http.MethodGet, trashPvResp.PreviewURL, nil)
+	trRangeReq.Header.Set("Range", "bytes=0-7")
+	trRangeRec := httptest.NewRecorder()
+	router.ServeHTTP(trRangeRec, trRangeReq)
+	if trRangeRec.Code != http.StatusPartialContent || trRangeRec.Body.String() != "%PDF-1.7" {
+		t.Fatalf("trash preview Range status=%d body=%q, want 206 '%%PDF-1.7'", trRangeRec.Code, trRangeRec.Body.String())
+	}
+	if trRangeRec.Header().Get("Cache-Control") != "no-store" || trRangeRec.Header().Get("Referrer-Policy") != "no-referrer" || trRangeRec.Header().Get("Content-Security-Policy") != "sandbox" {
+		t.Errorf("trash preview missing security headers: cc=%q rp=%q csp=%q",
+			trRangeRec.Header().Get("Cache-Control"), trRangeRec.Header().Get("Referrer-Policy"), trRangeRec.Header().Get("Content-Security-Policy"))
+	}
+
+	// trash_preview ticket MUST NOT work on active /preview or /download.
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"trash_preview ticket on active /preview", "/api/v1/files/" + pdf2.ID + "/preview?ticket=" + trashPvResp.Ticket},
+		{"trash_preview ticket on /download", "/api/v1/files/" + pdf2.ID + "/download?ticket=" + trashPvResp.Ticket},
+	} {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status = %d, want 401", tc.name, rec.Code)
+		}
+	}
+
+	// Session revocation immediately invalidates active preview and trash_preview tickets (0ms).
+	logoutRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/logout", nil, token)
+	if logoutRec.Code != http.StatusNoContent {
+		t.Fatalf("logout status = %d, want 204", logoutRec.Code)
+	}
+
+	revokedPvRec := httptest.NewRecorder()
+	router.ServeHTTP(revokedPvRec, httptest.NewRequest(http.MethodGet, pvResp.PreviewURL, nil))
+	if revokedPvRec.Code != http.StatusUnauthorized {
+		t.Fatalf("preview ticket after logout status = %d, want 401", revokedPvRec.Code)
+	}
+
+	revokedTrashRec := httptest.NewRecorder()
+	router.ServeHTTP(revokedTrashRec, httptest.NewRequest(http.MethodGet, trashPvResp.PreviewURL, nil))
+	if revokedTrashRec.Code != http.StatusUnauthorized {
+		t.Fatalf("trash preview ticket after logout status = %d, want 401", revokedTrashRec.Code)
+	}
+
+	if ticketStore.Len() != 0 {
+		t.Fatalf("expected revoked session tickets to be evicted from store, got len=%d", ticketStore.Len())
 	}
 }

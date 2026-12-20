@@ -107,7 +107,7 @@ func parseOpenAPIPaths(spec []byte) []string {
 	var ops []string
 
 	httpMethods := map[string]bool{
-		"get": true, "post": true, "put": true, "patch": true, "delete": true,
+		"get": true, "head": true, "post": true, "put": true, "patch": true, "delete": true,
 	}
 
 	for scanner.Scan() {

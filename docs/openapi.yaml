@@ -625,7 +625,7 @@ paths:
   /files/{id}/download-ticket:
     post:
       tags: [Files]
-      summary: Emitir ticket criptográfico de descarga de un solo uso (TTL 60s)
+      summary: Emitir ticket criptográfico de descarga en streaming (TTL 60s, reutilizable para HEAD/Range)
       parameters:
         - $ref: '#/components/parameters/IdParam'
       responses:
@@ -650,7 +650,7 @@ paths:
   /files/{id}/download:
     get:
       tags: [Files]
-      summary: Descargar archivo en streaming (soporta HTTP Range, Bearer JWT o ticket de un solo uso)
+      summary: Descargar archivo en streaming (soporta HTTP Range, Bearer JWT o ticket de ámbito download)
       security:
         - bearerAuth: []
         - {}
@@ -659,7 +659,7 @@ paths:
         - name: ticket
           in: query
           required: false
-          description: Ticket criptográfico de un solo uso emitido por POST /files/{id}/download-ticket (alternativa a Authorization Bearer)
+          description: Ticket criptográfico de ámbito download emitido por POST /files/{id}/download-ticket (TTL 60s, alternativa a Authorization Bearer)
           schema: { type: string }
       responses:
         '200':
@@ -673,19 +673,102 @@ paths:
           $ref: '#/components/responses/ErrorResponse'
         '404':
           $ref: '#/components/responses/ErrorResponse'
+    head:
+      tags: [Files]
+      summary: Consultar cabeceras de descarga (Content-Length, Accept-Ranges, ETag) sin consumir el ticket
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+        - name: ticket
+          in: query
+          required: false
+          description: Ticket criptográfico de ámbito download emitido por POST /files/{id}/download-ticket (TTL 60s)
+          schema: { type: string }
+      responses:
+        '200':
+          description: Cabeceras del archivo
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /files/{id}/preview-ticket:
+    post:
+      tags: [Files]
+      summary: Emitir ticket criptográfico de previsualización en streaming (TTL 60s, ámbito preview)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Ticket de previsualización emitido
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, expires_in_seconds, preview_url]
+                properties:
+                  ticket: { type: string }
+                  expires_in_seconds: { type: integer, example: 60 }
+                  preview_url: { type: string, example: "/api/v1/files/{id}/preview?ticket=..." }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
 
   /files/{id}/preview:
     get:
       tags: [Files]
-      summary: Previsualización solo lectura para imágenes (incl. SVG), PDF, audio, video y fuentes (con CSP sandbox)
+      summary: Previsualización solo lectura en streaming para imágenes (incl. SVG), PDF, audio, video y fuentes (con CSP sandbox y soporte HTTP Range)
+      security:
+        - bearerAuth: []
+        - {}
       parameters:
         - $ref: '#/components/parameters/IdParam'
+        - name: ticket
+          in: query
+          required: false
+          description: Ticket criptográfico de ámbito preview emitido por POST /files/{id}/preview-ticket (TTL 60s, alternativa a Authorization Bearer)
+          schema: { type: string }
       responses:
         '200':
           description: Flujo inline para visor
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        '206':
+          description: Flujo parcial inline (HTTP Range)
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+    head:
+      tags: [Files]
+      summary: Consultar cabeceras de previsualización (Content-Length, Accept-Ranges, ETag) sin consumir el ticket
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+        - name: ticket
+          in: query
+          required: false
+          description: Ticket criptográfico de ámbito preview emitido por POST /files/{id}/preview-ticket (TTL 60s)
+          schema: { type: string }
+      responses:
+        '200':
+          description: Cabeceras del recurso previsualizable
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
         '415':
           $ref: '#/components/responses/ErrorResponse'
 
@@ -945,18 +1028,81 @@ paths:
                   files_count: { type: integer }
                   notes_count: { type: integer }
 
+  /trash/files/{id}/preview-ticket:
+    post:
+      tags: [Trash]
+      summary: Emitir ticket criptográfico de previsualización en streaming para archivo en Papelera (TTL 60s, ámbito trash_preview)
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+      responses:
+        '200':
+          description: Ticket de previsualización en Papelera emitido
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ticket, expires_in_seconds, preview_url]
+                properties:
+                  ticket: { type: string }
+                  expires_in_seconds: { type: integer, example: 60 }
+                  preview_url: { type: string, example: "/api/v1/trash/files/{id}/preview?ticket=..." }
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+
   /trash/files/{id}/preview:
     get:
       tags: [Trash]
-      summary: Previsualización solo lectura de un archivo ubicado en la Papelera (CSP sandbox)
+      summary: Previsualización solo lectura en streaming de un archivo ubicado en la Papelera (CSP sandbox y soporte HTTP Range)
+      security:
+        - bearerAuth: []
+        - {}
       parameters:
         - $ref: '#/components/parameters/IdParam'
+        - name: ticket
+          in: query
+          required: false
+          description: Ticket criptográfico de ámbito trash_preview emitido por POST /trash/files/{id}/preview-ticket (TTL 60s, alternativa a Authorization Bearer)
+          schema: { type: string }
       responses:
         '200':
           description: Flujo inline para visor
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
+        '206':
+          description: Flujo parcial inline (HTTP Range)
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '415':
+          $ref: '#/components/responses/ErrorResponse'
+    head:
+      tags: [Trash]
+      summary: Consultar cabeceras de previsualización de un archivo en Papelera sin consumir el ticket
+      security:
+        - bearerAuth: []
+        - {}
+      parameters:
+        - $ref: '#/components/parameters/IdParam'
+        - name: ticket
+          in: query
+          required: false
+          description: Ticket criptográfico de ámbito trash_preview emitido por POST /trash/files/{id}/preview-ticket (TTL 60s)
+          schema: { type: string }
+      responses:
+        '200':
+          description: Cabeceras del recurso previsualizable en Papelera
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '404':
+          $ref: '#/components/responses/ErrorResponse'
         '415':
           $ref: '#/components/responses/ErrorResponse'
 

@@ -6,6 +6,7 @@ import { TextFileEditor } from '../TextFileEditor';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { I18nProvider } from '../../../i18n';
 import { apiClient, ApiError } from '../../../api/apiClient';
+import * as filesApi from '../../files/filesApi';
 
 function renderEditor(fileId = 'f1', initialLocale?: string) {
   return render(
@@ -97,15 +98,22 @@ describe('TextFileEditor', () => {
     expect(await screen.findByText('Files Root')).toBeInTheDocument();
   });
 
-  it('shows read-only warning when backend rejects binary with 415 BINARY_FILE_NOT_EDITABLE', async () => {
+  it('shows read-only warning when backend rejects binary with 415 BINARY_FILE_NOT_EDITABLE and displays error toast if download fails', async () => {
     vi.spyOn(apiClient, 'get').mockRejectedValue(
       new ApiError(415, 'BINARY_FILE_NOT_EDITABLE', 'Los archivos binarios no pueden abrirse en el editor.')
     );
+    vi.spyOn(filesApi, 'downloadAuthenticatedFile').mockRejectedValue(
+      new ApiError(404, 'NOT_FOUND', 'Blob faltante al descargar binario.')
+    );
 
+    const user = userEvent.setup();
     renderEditor('bin-1');
 
     expect(await screen.findByText(/archivo binario no editable/i)).toBeInTheDocument();
     expect(screen.getByText(/solo lectura/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /descargar/i }));
+    expect(await screen.findByText('Blob faltante al descargar binario.')).toBeInTheDocument();
   });
 
   it('displays conflict recovery controls on 409 CONFLICT_MODIFIED', async () => {

@@ -867,6 +867,18 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
     });
   };
 
+  const handleDownloadFile = useCallback(
+    (file: Pick<FileItem, 'id' | 'name'>) => {
+      void downloadAuthenticatedFile(file).catch((err) => {
+        notify(
+          err instanceof ApiError ? err.message : t('common.serverCommunicationError'),
+          'danger'
+        );
+      });
+    },
+    [notify, t]
+  );
+
   // Primary open / preview action
   const handleOpenItem = useCallback(
     (item: SelectableItem) => {
@@ -883,10 +895,10 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
       } else if (canPreviewFile(file)) {
         setPreviewFile(file);
       } else {
-        void downloadAuthenticatedFile(file);
+        handleDownloadFile(file);
       }
     },
-    [navigate]
+    [navigate, handleDownloadFile]
   );
 
   // Right-click or touch long-press on an item
@@ -1460,7 +1472,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
           id: 'download-file',
           label: t('files.download'),
           icon: <Download className="h-4 w-4" strokeWidth={1.75} />,
-          onClick: () => void downloadAuthenticatedFile(single.file),
+          onClick: () => handleDownloadFile(single.file),
         });
       }
 
@@ -1580,6 +1592,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
     handleCopySelection,
     handleCutSelection,
     handlePasteClipboard,
+    handleDownloadFile,
     requestDeleteSelection,
     t,
   ]);
@@ -1954,7 +1967,7 @@ export function FilesPage({ onShareTarget, datePrefs }: FilesPageProps) {
         canShare={Boolean(onShareTarget)}
         onOpenSingle={handleOpenItem}
         onShowInfo={() => setInfoPanelOpen(true)}
-        onDownloadSingle={(item) => void downloadAuthenticatedFile(item.file)}
+        onDownloadSingle={(item) => handleDownloadFile(item.file)}
         onShareSingle={(item) => onShareTarget?.({ type: item.type, id: item.id, name: item.name })}
         onRenameSingle={(item) => {
           setRenameTarget({ type: item.type, id: item.id, name: item.name });

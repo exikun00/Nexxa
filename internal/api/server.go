@@ -197,8 +197,14 @@ func NewRouter(cfg ServerConfig) chi.Router {
 					tokens:  cfg.TokenManager,
 					tickets: ticketStore,
 				}
-				// Supports both Authorization: Bearer <jwt> and single-use ?ticket=... query param.
-				r.With(fh.requireDownloadAuth).Get("/files/{id}/download", fh.handleDownloadFile)
+				// Streaming download and preview endpoints support both Authorization: Bearer <jwt>
+				// and short-lived (60s) scoped ?ticket=... query params for GET and HEAD.
+				r.With(fh.requireScopedTicketAuth(security.TicketScopeDownload)).Get("/files/{id}/download", fh.handleDownloadFile)
+				r.With(fh.requireScopedTicketAuth(security.TicketScopeDownload)).Head("/files/{id}/download", fh.handleDownloadFile)
+				r.With(fh.requireScopedTicketAuth(security.TicketScopePreview)).Get("/files/{id}/preview", fh.handlePreviewFile)
+				r.With(fh.requireScopedTicketAuth(security.TicketScopePreview)).Head("/files/{id}/preview", fh.handlePreviewFile)
+				r.With(fh.requireScopedTicketAuth(security.TicketScopeTrashPreview)).Get("/trash/files/{id}/preview", fh.handlePreviewTrashedFile)
+				r.With(fh.requireScopedTicketAuth(security.TicketScopeTrashPreview)).Head("/trash/files/{id}/preview", fh.handlePreviewTrashedFile)
 			}
 
 			// Authenticated endpoints requiring initial password change to be completed
@@ -231,7 +237,7 @@ func NewRouter(cfg ServerConfig) chi.Router {
 					r.Get("/files/{id}/content", fh.handleGetFileContent)
 					r.Put("/files/{id}/content", fh.handleUpdateFileContent)
 					r.Post("/files/{id}/download-ticket", fh.handleCreateDownloadTicket)
-					r.Get("/files/{id}/preview", fh.handlePreviewFile)
+					r.Post("/files/{id}/preview-ticket", fh.handleCreatePreviewTicket)
 					r.Get("/files/{id}/thumbnail", fh.handleGetFileThumbnail)
 					r.Get("/files/{id}/zip-entries", fh.handleListZipEntries)
 					r.Delete("/files/{id}", fh.handleDeleteFile)
@@ -240,7 +246,7 @@ func NewRouter(cfg ServerConfig) chi.Router {
 					r.Get("/trash", fh.handleListTrash)
 					r.Post("/trash/restore", fh.handleRestoreTrash)
 					r.Post("/trash/restore-all", fh.handleRestoreAllTrash)
-					r.Get("/trash/files/{id}/preview", fh.handlePreviewTrashedFile)
+					r.Post("/trash/files/{id}/preview-ticket", fh.handleCreateTrashedPreviewTicket)
 					r.Get("/trash/files/{id}/content", fh.handleGetTrashedFileContent)
 					r.Get("/trash/files/{id}/zip-entries", fh.handleListTrashedZipEntries)
 					r.Delete("/trash/{type}/{id}", fh.handlePurgeTrashItem)

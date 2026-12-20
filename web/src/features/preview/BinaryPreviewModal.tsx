@@ -15,13 +15,14 @@ import { apiClient, ApiError } from '../../api/apiClient';
 import { Modal } from '../../components/ui/Modal';
 import { Button } from '../../components/ui/Button';
 import { Badge, Spinner } from '../../components/ui/Badge';
+import { useOptionalToast } from '../../components/ui/Toast';
 import { FileTypeIcon } from '../../components/icons/FileTypeIcon';
 import {
   extractExtension,
   getHumanFileTypeLabel,
   getNativePreviewKind,
 } from '../../components/icons/fileTypeCatalog';
-import { downloadAuthenticatedFile, formatBytes } from '../files/filesApi';
+import { downloadAuthenticatedFile, formatBytes, requestPreviewTicket } from '../files/filesApi';
 import { translate, useI18n } from '../../i18n';
 import type { FileContentResponse, FileItem, ZipEntriesResponse } from '../../types/api';
 
@@ -132,6 +133,7 @@ export function BinaryPreviewModal({
   hideDownload = false,
 }: BinaryPreviewModalProps) {
   const [objectUrl, setObjectUrl] = useState<string | null>(null);
+  const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [textContent, setTextContent] = useState<string | null>(null);
   const [fontFamily, setFontFamily] = useState<string | null>(null);
   const [zipData, setZipData] = useState<ZipEntriesResponse | null>(null);
@@ -141,6 +143,7 @@ export function BinaryPreviewModal({
   const [zoom, setZoom] = useState(1);
   const [maximized, setMaximized] = useState(false);
   const { t, locale, language } = useI18n();
+  const toast = useOptionalToast();
 
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
@@ -166,6 +169,7 @@ export function BinaryPreviewModal({
   useEffect(() => {
     if (!file) {
       setObjectUrl(null);
+      setStreamUrl(null);
       setTextContent(null);
       setFontFamily(null);
       setZipData(null);
@@ -184,6 +188,7 @@ export function BinaryPreviewModal({
     setError(null);
     setUnsupportedByServer(false);
     setObjectUrl(null);
+    setStreamUrl(null);
     setTextContent(null);
     setFontFamily(null);
     setZipData(null);
@@ -300,7 +305,35 @@ export function BinaryPreviewModal({
       };
     }
 
-    // Native blob previews: image, svg, video, audio, pdf
+    // Real HTTP streaming (Range 206) for video, audio, and PDF via short-lived scoped preview tickets.
+    // Never buffers the file in browser RAM via res.blob() or falls back silently.
+    if (previewKind === 'video' || previewKind === 'audio' || previewKind === 'pdf') {
+      const isTrashed = Boolean(customPreviewPath?.startsWith('/trash/files/'));
+      requestPreviewTicket(file.id, { trashed: isTrashed, signal: controller.signal })
+        .then((res) => {
+          if (cancelled) return;
+          setStreamUrl(res.preview_url);
+        })
+        .catch((err) => {
+          if (cancelled || controller.signal.aborted) return;
+          if (isPreviewNotSupportedError(err)) {
+            setUnsupportedByServer(true);
+            onCloseRef.current();
+            return;
+          }
+          setError(err instanceof ApiError ? err.message : translate(localeRef.current, 'preview.loadError'));
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+
+      return () => {
+        cancelled = true;
+        controller.abort();
+      };
+    }
+
+    // Native blob previews: image, svg
     apiClient
       .fetchRaw(previewPath, { signal: controller.signal })
       .then((res) => res.blob())
@@ -419,7 +452,20 @@ export function BinaryPreviewModal({
           </div>
 
           {!hideDownload && (
-            <Button size="sm" onClick={() => void downloadAuthenticatedFile(file)}>
+            <Button
+              size="sm"
+              onClick={() => {
+                void downloadAuthenticatedFile(file).catch((err) => {
+                  const message =
+                    err instanceof ApiError ? err.message : t('common.serverCommunicationError');
+                  if (toast) {
+                    toast.notify(message, 'danger');
+                  } else {
+                    setError(message);
+                  }
+                });
+              }}
+            >
               <Download className="h-4 w-4" strokeWidth={1.75} />
               {t('preview.download')}
             </Button>
@@ -470,22 +516,22 @@ export function BinaryPreviewModal({
             </div>
           )}
 
-          {/* PDF Native Viewer */}
-          {!loading && !error && objectUrl && isPdf && (
+          {/* PDF Native Viewer (streaming via scoped preview ticket) */}
+          {!loading && !error && streamUrl && isPdf && (
             <iframe
-              src={objectUrl}
+              src={streamUrl}
               title={file.name}
               className={`w-full border-0 rounded-lg ${maximized ? 'h-full min-h-[75vh]' : 'h-[60vh]'}`}
             />
           )}
 
-          {/* Audio Player with centered FileTypeIcon */}
-          {!loading && !error && objectUrl && isAudio && (
+          {/* Audio Player with centered FileTypeIcon (streaming via scoped preview ticket) */}
+          {!loading && !error && streamUrl && isAudio && (
             <div className="m-auto w-full max-w-md flex flex-col items-center gap-4 py-6">
               <FileTypeIcon filename={file.name} mimeType={file.mime_type} size="xl" />
               <audio
                 controls
-                src={objectUrl}
+                src={streamUrl}
                 className="w-full"
                 aria-label={file.name}
                 draggable={false}
@@ -494,13 +540,13 @@ export function BinaryPreviewModal({
             </div>
           )}
 
-          {/* Video Player */}
-          {!loading && !error && objectUrl && isVideo && (
+          {/* Video Player (streaming via scoped preview ticket) */}
+          {!loading && !error && streamUrl && isVideo && (
             <div className="m-auto w-full h-full flex items-center justify-center">
               <video
                 controls
                 playsInline
-                src={objectUrl}
+                src={streamUrl}
                 draggable={false}
                 onDragStart={preventDragStart}
                 className={

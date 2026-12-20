@@ -2,8 +2,10 @@ import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { BinaryPreviewModal } from '../BinaryPreviewModal';
+import { ToastProvider } from '../../../components/ui/Toast';
 import { I18nProvider } from '../../../i18n';
 import { apiClient, ApiError } from '../../../api/apiClient';
+import * as filesApi from '../../files/filesApi';
 import type { FileItem } from '../../../types/api';
 
 function makeFile(name: string, mime: string, extra?: Partial<FileItem>): FileItem {
@@ -103,25 +105,116 @@ describe('BinaryPreviewModal & Portal Modal', () => {
     expect(document.body.style.overflow).toBe('');
   });
 
-  it('renders audio element with FileTypeIcon for audio files', async () => {
-    render(<BinaryPreviewModal file={makeFile('pista.mp3', 'audio/mpeg')} onClose={() => {}} />);
+  it('streams audio directly via preview-ticket URL without buffering Blob in RAM', async () => {
+    const fetchRawSpy = vi.spyOn(apiClient, 'fetchRaw');
+    const postSpy = vi.spyOn(apiClient, 'post').mockResolvedValue({
+      ticket: 'audio-ticket',
+      expires_in_seconds: 60,
+      preview_url: '/api/v1/files/aud-1/preview?ticket=audio-ticket',
+    });
+
+    render(<BinaryPreviewModal file={makeFile('pista.mp3', 'audio/mpeg', { id: 'aud-1' })} onClose={() => {}} />);
 
     await waitFor(() => {
       const audio = document.querySelector('audio');
       expect(audio).not.toBeNull();
-      expect(audio?.getAttribute('src')).toBe('blob:mock-preview-url');
+      expect(audio?.getAttribute('src')).toBe('/api/v1/files/aud-1/preview?ticket=audio-ticket');
     });
+    expect(postSpy).toHaveBeenCalledWith(
+      '/files/aud-1/preview-ticket',
+      undefined,
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+    expect(fetchRawSpy).not.toHaveBeenCalled();
+    expect(createObjectURLMock).not.toHaveBeenCalled();
   });
 
-  it('renders video element with playsInline and draggable=false for video files', async () => {
-    render(<BinaryPreviewModal file={makeFile('clip.mp4', 'video/mp4')} onClose={() => {}} />);
+  it('streams video directly via preview-ticket URL with playsInline and draggable=false without Blob buffering', async () => {
+    const fetchRawSpy = vi.spyOn(apiClient, 'fetchRaw');
+    const postSpy = vi.spyOn(apiClient, 'post').mockResolvedValue({
+      ticket: 'video-ticket',
+      expires_in_seconds: 60,
+      preview_url: '/api/v1/files/vid-1/preview?ticket=video-ticket',
+    });
+
+    render(<BinaryPreviewModal file={makeFile('clip.mp4', 'video/mp4', { id: 'vid-1' })} onClose={() => {}} />);
 
     await waitFor(() => {
       const video = document.querySelector('video');
       expect(video).not.toBeNull();
-      expect(video?.getAttribute('src')).toBe('blob:mock-preview-url');
+      expect(video?.getAttribute('src')).toBe('/api/v1/files/vid-1/preview?ticket=video-ticket');
       expect(video?.getAttribute('draggable')).toBe('false');
     });
+    expect(postSpy).toHaveBeenCalledWith(
+      '/files/vid-1/preview-ticket',
+      undefined,
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+    expect(fetchRawSpy).not.toHaveBeenCalled();
+    expect(createObjectURLMock).not.toHaveBeenCalled();
+  });
+
+  it('streams PDF via /trash/files/{id}/preview-ticket when customPreviewPath targets trash and never falls back to Blob on ticket error', async () => {
+    const fetchRawSpy = vi.spyOn(apiClient, 'fetchRaw');
+    const postSpy = vi.spyOn(apiClient, 'post').mockResolvedValue({
+      ticket: 'trash-pdf-ticket',
+      expires_in_seconds: 60,
+      preview_url: '/api/v1/trash/files/pdf-9/preview?ticket=trash-pdf-ticket',
+    });
+
+    const { unmount } = render(
+      <BinaryPreviewModal
+        file={makeFile('contrato.pdf', 'application/pdf', { id: 'pdf-9' })}
+        customPreviewPath="/trash/files/pdf-9/preview"
+        onClose={() => {}}
+      />
+    );
+
+    await waitFor(() => {
+      const iframe = document.querySelector('iframe');
+      expect(iframe).not.toBeNull();
+      expect(iframe?.getAttribute('src')).toBe('/api/v1/trash/files/pdf-9/preview?ticket=trash-pdf-ticket');
+    });
+    expect(postSpy).toHaveBeenCalledWith(
+      '/trash/files/pdf-9/preview-ticket',
+      undefined,
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    );
+    expect(fetchRawSpy).not.toHaveBeenCalled();
+    expect(createObjectURLMock).not.toHaveBeenCalled();
+
+    unmount();
+
+    // If preview-ticket fails, show explicit error alert and NEVER fall back silently to fetchRaw/res.blob()
+    postSpy.mockRejectedValueOnce(new ApiError(500, 'TICKET_ERROR', 'No se pudo emitir ticket de vista previa.'));
+    render(<BinaryPreviewModal file={makeFile('pelicula.mp4', 'video/mp4', { id: 'vid-err' })} onClose={() => {}} />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('No se pudo emitir ticket de vista previa.');
+    expect(fetchRawSpy).not.toHaveBeenCalled();
+    expect(createObjectURLMock).not.toHaveBeenCalled();
+  });
+
+  it('shows an error toast instead of unhandled rejection when Download button fails inside BinaryPreviewModal', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(apiClient, 'post').mockResolvedValue({
+      ticket: 'vid-dl-err',
+      expires_in_seconds: 60,
+      preview_url: '/api/v1/files/vid-dl/preview?ticket=vid-dl-err',
+    });
+    vi.spyOn(filesApi, 'downloadAuthenticatedFile').mockRejectedValue(
+      new ApiError(404, 'NOT_FOUND', 'El archivo ya no está disponible para descarga.')
+    );
+
+    render(
+      <ToastProvider>
+        <BinaryPreviewModal file={makeFile('demo.mp4', 'video/mp4', { id: 'vid-dl' })} onClose={() => {}} />
+      </ToastProvider>
+    );
+
+    const downloadBtn = await screen.findByRole('button', { name: /descargar/i });
+    await user.click(downloadBtn);
+
+    expect(await screen.findByText('El archivo ya no está disponible para descarga.')).toBeInTheDocument();
   });
 
   it('renders CSV files as a clean read-only table', async () => {

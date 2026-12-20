@@ -187,8 +187,39 @@ export interface DownloadTicketResponse {
   download_url: string;
 }
 
+export interface PreviewTicketResponse {
+  ticket: string;
+  expires_in_seconds: number;
+  preview_url: string;
+}
+
 /**
- * Requests a single-use cryptographic download ticket (60s TTL) and triggers a native
+ * Requests a short-lived (60s) cryptographic preview ticket bound to scope "preview"
+ * or "trash_preview" so <video>, <audio>, and <iframe> can stream directly with HTTP Range
+ * without buffering the file in browser RAM.
+ */
+export async function requestPreviewTicket(
+  fileId: string,
+  options?: { trashed?: boolean; signal?: AbortSignal }
+): Promise<PreviewTicketResponse> {
+  const endpoint = options?.trashed
+    ? `/trash/files/${encodeURIComponent(fileId)}/preview-ticket`
+    : `/files/${encodeURIComponent(fileId)}/preview-ticket`;
+  const data = await apiClient.post<PreviewTicketResponse>(endpoint, undefined, {
+    signal: options?.signal,
+  });
+  if (!data?.preview_url) {
+    throw new ApiError(
+      500,
+      'INVALID_PREVIEW_TICKET',
+      translate(getCachedLocale(), 'common.serverCommunicationError')
+    );
+  }
+  return data;
+}
+
+/**
+ * Requests a short-lived (60s) cryptographic download ticket and triggers a native
  * browser streaming download without buffering the file in browser RAM.
  */
 export async function downloadAuthenticatedFile(file: Pick<FileItem, 'id' | 'name'>): Promise<void> {
