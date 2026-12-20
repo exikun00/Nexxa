@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -62,7 +61,8 @@ func NewSearchRepository(db *database.DB) *SearchRepository {
 }
 
 // Search executes a global search combining FTS5 full-text matching (unicode61 remove_diacritics 2)
-// and normalized substring matching on file names / note titles, with date & scope filtering.
+// and normalized substring matching on file names / note titles, with exact SQL counting,
+// full-set sorting, and pagination (no hidden candidate caps or silent truncation).
 func (r *SearchRepository) Search(ctx context.Context, ownerID string, filter SearchFilter) ([]SearchResultItem, int, error) {
 	scope := filter.Scope
 	if scope == "" {
@@ -77,16 +77,28 @@ func (r *SearchRepository) Search(ctx context.Context, ownerID string, filter Se
 	includeNotes := scope == "all" || scope == "notes"
 
 	// Tag filter only applies to notes; only_plain_text=true narrows to plain-text files.
-	if filter.Tag != "" {
+	trimmedTag := strings.TrimSpace(filter.Tag)
+	normTag := textnorm.Normalize(trimmedTag)
+	if trimmedTag != "" {
 		includeFiles = false
+		if normTag == "" {
+			return []SearchResultItem{}, 0, nil
+		}
 	}
 	if filter.OnlyPlainText != nil && *filter.OnlyPlainText {
 		includeNotes = false
 	}
+	if !includeFiles && !includeNotes {
+		return []SearchResultItem{}, 0, nil
+	}
+
+	if filter.Offset < 0 {
+		filter.Offset = 0
+	}
 
 	trimmedQ := strings.TrimSpace(filter.Query)
 	if trimmedQ == "" {
-		return r.browseFiltered(ctx, ownerID, includeFiles, includeNotes, dateCol, filter)
+		return r.browseFiltered(ctx, ownerID, includeFiles, includeNotes, dateCol, normTag, filter)
 	}
 
 	ftsQuery := textnorm.BuildFTSQuery(trimmedQ)
@@ -95,537 +107,505 @@ func (r *SearchRepository) Search(ctx context.Context, ownerID string, filter Se
 		return []SearchResultItem{}, 0, nil
 	}
 
-	merged := make(map[string]SearchResultItem)
-
-	// 1. Primary FTS5 search (title, body, tags) with BM25 relevance and safe [[MATCH]] snippets.
-	if ftsQuery != "" {
-		ftsItems, err := r.queryFTS(ctx, ownerID, ftsQuery, includeFiles, includeNotes, dateCol, filter)
-		if err != nil {
-			return nil, 0, err
-		}
-		for _, item := range ftsItems {
-			merged[item.EntityType+":"+item.EntityID] = item
-		}
-	}
-
-	// 2. Complement with normalized substring matching on compound filenames/titles
-	//    (e.g. "reporte_Ángel_2026.pdf" matched by "angel").
-	if normQ != "" {
-		subItems, err := r.queryNormalizedSubstrings(ctx, ownerID, normQ, includeFiles, includeNotes, dateCol, filter)
-		if err != nil {
-			return nil, 0, err
-		}
-		for _, item := range subItems {
-			key := item.EntityType + ":" + item.EntityID
-			if _, exists := merged[key]; !exists {
-				merged[key] = item
-			}
-		}
-	}
-
-	all := make([]SearchResultItem, 0, len(merged))
-	for _, item := range merged {
-		all = append(all, item)
-	}
-
-	sortSearchResults(all, filter.Sort)
-
-	total := len(all)
-	if filter.Offset >= total {
-		return []SearchResultItem{}, total, nil
-	}
-	end := total
-	if filter.Limit > 0 && filter.Offset+filter.Limit < end {
-		end = filter.Offset + filter.Limit
-	}
-	return all[filter.Offset:end], total, nil
+	return r.searchWithQuery(ctx, ownerID, ftsQuery, normQ, includeFiles, includeNotes, dateCol, normTag, filter)
 }
 
-func (r *SearchRepository) queryFTS(
+func (r *SearchRepository) searchWithQuery(
 	ctx context.Context,
-	ownerID, ftsQuery string,
+	ownerID, ftsQuery, normQ string,
 	includeFiles, includeNotes bool,
-	dateCol string,
+	dateCol, normTag string,
 	filter SearchFilter,
-) ([]SearchResultItem, error) {
-	if !includeFiles && !includeNotes {
-		return nil, nil
-	}
-
-	normTag := textnorm.Normalize(filter.Tag)
-	var (
-		where []string
-		args  []any
-	)
-	args = append(args, ftsQuery, ownerID, ownerID)
-
-	// At least one joined active entity must exist.
-	var typeConds []string
-	if includeFiles {
-		fileCond := "f.id IS NOT NULL"
-		if filter.OnlyPlainText != nil {
-			if *filter.OnlyPlainText {
-				fileCond += " AND f.is_plain_text = 1"
-			} else {
-				fileCond += " AND f.is_plain_text = 0"
-			}
-		}
-		typeConds = append(typeConds, "("+fileCond+")")
-	}
-	if includeNotes {
-		typeConds = append(typeConds, "(n.id IS NOT NULL)")
-	}
-	where = append(where, "("+strings.Join(typeConds, " OR ")+")")
-
-	dateExpr := "COALESCE(f." + dateCol + ", n." + dateCol + ")"
-	if filter.DateFrom != nil {
-		where = append(where, dateExpr+" >= ?")
-		args = append(args, domain.FormatTime(*filter.DateFrom))
-	}
-	if filter.DateTo != nil {
-		where = append(where, dateExpr+" <= ?")
-		args = append(args, domain.FormatTime(*filter.DateTo))
-	}
-
-	sqlLimit := searchCandidateLimit(filter, normTag != "")
-	args = append(args, sqlLimit)
-
-	query := `
-		WITH fts_matches AS (
-			SELECT
-				entity_id,
-				entity_type,
-				bm25(search_index, 0.0, 0.0, 10.0, 1.0, 3.0) AS rank,
-				snippet(search_index, 2, '[[MATCH]]', '[[/MATCH]]', '…', 12) AS title_snippet,
-				snippet(search_index, 3, '[[MATCH]]', '[[/MATCH]]', '…', 18) AS body_snippet
-			FROM search_index
-			WHERE search_index MATCH ?
-		)
-		SELECT
-			m.entity_id,
-			m.entity_type,
-			m.rank,
-			m.title_snippet,
-			m.body_snippet,
-			COALESCE(f.name, n.title)             AS title,
-			COALESCE(f.created_at, n.created_at)  AS created_at,
-			COALESCE(f.updated_at, n.updated_at)  AS updated_at,
-			f.folder_id,
-			f.mime_type,
-			f.size_bytes,
-			f.is_plain_text,
-			n.is_pinned,
-			n.tags_json
-		FROM fts_matches m
-		LEFT JOIN files f ON m.entity_type = 'file' AND f.id = m.entity_id AND f.owner_id = ? AND f.deleted_at IS NULL
-		LEFT JOIN notes n ON m.entity_type = 'note' AND n.id = m.entity_id AND n.owner_id = ? AND n.deleted_at IS NULL
-		WHERE ` + strings.Join(where, " AND ") + `
-		ORDER BY m.rank ASC, updated_at DESC
-		LIMIT ?`
-
-	rows, err := r.db.Reader().QueryContext(ctx, query, args...)
+) ([]SearchResultItem, int, error) {
+	tx, err := r.db.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return nil, fmt.Errorf("execute fts5 search: %w", err)
+		return nil, 0, fmt.Errorf("begin search tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var (
+		tagPred string
+		tagArg  any
+	)
+	if normTag != "" && includeNotes {
+		var ok bool
+		tagPred, tagArg, ok, err = buildNormalizedTagPredicate(ctx, tx, ownerID, "n", normTag)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !ok {
+			return []SearchResultItem{}, 0, nil
+		}
+	}
+
+	likePattern := ""
+	if normQ != "" {
+		likePattern = "%" + escapeLike(normQ) + "%"
+	}
+
+	ftsTypeCond := ""
+	if includeFiles && !includeNotes {
+		ftsTypeCond = " AND entity_type = 'file'"
+	} else if !includeFiles && includeNotes {
+		ftsTypeCond = " AND entity_type = 'note'"
+	}
+
+	// 1. Exact count query over deduplicated (entity_type, entity_id) matches without computing snippets or bm25.
+	var (
+		countCTEs     []string
+		countArgs     []any
+		countBranches []string
+	)
+	if ftsQuery != "" {
+		countCTEs = append(countCTEs, `
+			fts_keys AS MATERIALIZED (
+				SELECT entity_id, entity_type
+				FROM search_index
+				WHERE search_index MATCH ?`+ftsTypeCond+`
+			)`)
+		countArgs = append(countArgs, ftsQuery)
+
+		if includeFiles {
+			fileWhere, fileArgs := buildSearchFileWhere(ownerID, dateCol, filter, nil, nil)
+			countBranches = append(countBranches, `
+				SELECT 'file' AS entity_type, f.id AS entity_id
+				FROM fts_keys m
+				JOIN files f ON m.entity_type = 'file' AND f.id = m.entity_id
+				WHERE `+fileWhere)
+			countArgs = append(countArgs, fileArgs...)
+		}
+		if includeNotes {
+			noteWhere, noteArgs := buildSearchNoteWhere(ownerID, dateCol, tagPred, tagArg, filter, nil, nil)
+			countBranches = append(countBranches, `
+				SELECT 'note' AS entity_type, n.id AS entity_id
+				FROM fts_keys m
+				JOIN notes n ON m.entity_type = 'note' AND n.id = m.entity_id
+				WHERE `+noteWhere)
+			countArgs = append(countArgs, noteArgs...)
+		}
+	}
+	if normQ != "" {
+		if includeFiles {
+			fileWhere, fileArgs := buildSearchFileWhere(ownerID, dateCol, filter, []string{`f.name_normalized LIKE ? ESCAPE '\'`}, []any{likePattern})
+			countBranches = append(countBranches, `
+				SELECT 'file' AS entity_type, f.id AS entity_id
+				FROM files f
+				WHERE `+fileWhere)
+			countArgs = append(countArgs, fileArgs...)
+		}
+		if includeNotes {
+			noteWhere, noteArgs := buildSearchNoteWhere(ownerID, dateCol, tagPred, tagArg, filter, []string{`n.title_normalized LIKE ? ESCAPE '\'`}, []any{likePattern})
+			countBranches = append(countBranches, `
+				SELECT 'note' AS entity_type, n.id AS entity_id
+				FROM notes n
+				WHERE `+noteWhere)
+			countArgs = append(countArgs, noteArgs...)
+		}
+	}
+
+	var countSQL strings.Builder
+	if len(countCTEs) > 0 {
+		countSQL.WriteString("WITH ")
+		countSQL.WriteString(strings.Join(countCTEs, ",\n"))
+		countSQL.WriteString("\n")
+	}
+	countSQL.WriteString("SELECT COUNT(*) FROM (\n")
+	countSQL.WriteString(strings.Join(countBranches, "\nUNION\n"))
+	countSQL.WriteString("\n) AS matched_keys")
+
+	var total int
+	if err := tx.QueryRowContext(ctx, countSQL.String(), countArgs...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count search results: %w", err)
+	}
+	if total == 0 || filter.Offset >= total {
+		return []SearchResultItem{}, total, nil
+	}
+
+	// 2. Unified CTE combining FTS5 hits (priority 1, bm25 + snippets) and normalized substring
+	//    hits (priority 2), deduplicated per (entity_type, entity_id), sorted across the full
+	//    result set before applying LIMIT/OFFSET.
+	var (
+		dataCTEs     []string
+		dataArgs     []any
+		dataBranches []string
+	)
+	if ftsQuery != "" {
+		dataCTEs = append(dataCTEs, `
+			fts_raw AS MATERIALIZED (
+				SELECT
+					entity_id,
+					entity_type,
+					bm25(search_index, 0.0, 0.0, 10.0, 1.0, 3.0) AS rank,
+					snippet(search_index, 2, '[[MATCH]]', '[[/MATCH]]', '…', 12) AS title_snippet,
+					snippet(search_index, 3, '[[MATCH]]', '[[/MATCH]]', '…', 18) AS body_snippet
+				FROM search_index
+				WHERE search_index MATCH ?`+ftsTypeCond+`
+			)`)
+		dataArgs = append(dataArgs, ftsQuery)
+
+		if includeFiles {
+			fileWhere, fileArgs := buildSearchFileWhere(ownerID, dateCol, filter, nil, nil)
+			dataBranches = append(dataBranches, `
+				SELECT
+					f.id            AS entity_id,
+					'file'          AS entity_type,
+					m.rank          AS rank,
+					m.title_snippet AS title_snippet,
+					m.body_snippet  AS body_snippet,
+					f.name          AS title,
+					f.created_at    AS created_at,
+					f.updated_at    AS updated_at,
+					f.folder_id     AS folder_id,
+					f.mime_type     AS mime_type,
+					f.size_bytes    AS size_bytes,
+					f.is_plain_text AS is_plain_text,
+					NULL            AS is_pinned,
+					NULL            AS tags_json,
+					1               AS source_priority
+				FROM fts_raw m
+				JOIN files f ON m.entity_type = 'file' AND f.id = m.entity_id
+				WHERE `+fileWhere)
+			dataArgs = append(dataArgs, fileArgs...)
+		}
+		if includeNotes {
+			noteWhere, noteArgs := buildSearchNoteWhere(ownerID, dateCol, tagPred, tagArg, filter, nil, nil)
+			// Never select notes.content in search queries.
+			dataBranches = append(dataBranches, `
+				SELECT
+					n.id            AS entity_id,
+					'note'          AS entity_type,
+					m.rank          AS rank,
+					m.title_snippet AS title_snippet,
+					m.body_snippet  AS body_snippet,
+					n.title         AS title,
+					n.created_at    AS created_at,
+					n.updated_at    AS updated_at,
+					NULL            AS folder_id,
+					NULL            AS mime_type,
+					NULL            AS size_bytes,
+					NULL            AS is_plain_text,
+					n.is_pinned     AS is_pinned,
+					n.tags_json     AS tags_json,
+					1               AS source_priority
+				FROM fts_raw m
+				JOIN notes n ON m.entity_type = 'note' AND n.id = m.entity_id
+				WHERE `+noteWhere)
+			dataArgs = append(dataArgs, noteArgs...)
+		}
+	}
+	if normQ != "" {
+		if includeFiles {
+			fileWhere, fileArgs := buildSearchFileWhere(ownerID, dateCol, filter, []string{`f.name_normalized LIKE ? ESCAPE '\'`}, []any{likePattern})
+			dataBranches = append(dataBranches, `
+				SELECT
+					f.id            AS entity_id,
+					'file'          AS entity_type,
+					-0.5            AS rank,
+					NULL            AS title_snippet,
+					NULL            AS body_snippet,
+					f.name          AS title,
+					f.created_at    AS created_at,
+					f.updated_at    AS updated_at,
+					f.folder_id     AS folder_id,
+					f.mime_type     AS mime_type,
+					f.size_bytes    AS size_bytes,
+					f.is_plain_text AS is_plain_text,
+					NULL            AS is_pinned,
+					NULL            AS tags_json,
+					2               AS source_priority
+				FROM files f
+				WHERE `+fileWhere)
+			dataArgs = append(dataArgs, fileArgs...)
+		}
+		if includeNotes {
+			noteWhere, noteArgs := buildSearchNoteWhere(ownerID, dateCol, tagPred, tagArg, filter, []string{`n.title_normalized LIKE ? ESCAPE '\'`}, []any{likePattern})
+			// Never select notes.content in search queries.
+			dataBranches = append(dataBranches, `
+				SELECT
+					n.id            AS entity_id,
+					'note'          AS entity_type,
+					-0.5            AS rank,
+					NULL            AS title_snippet,
+					NULL            AS body_snippet,
+					n.title         AS title,
+					n.created_at    AS created_at,
+					n.updated_at    AS updated_at,
+					NULL            AS folder_id,
+					NULL            AS mime_type,
+					NULL            AS size_bytes,
+					NULL            AS is_plain_text,
+					n.is_pinned     AS is_pinned,
+					n.tags_json     AS tags_json,
+					2               AS source_priority
+				FROM notes n
+				WHERE `+noteWhere)
+			dataArgs = append(dataArgs, noteArgs...)
+		}
+	}
+
+	dataCTEs = append(dataCTEs,
+		`candidates AS (`+strings.Join(dataBranches, "\nUNION ALL\n")+`)`,
+		`deduped AS (
+			SELECT
+				*,
+				ROW_NUMBER() OVER (
+					PARTITION BY entity_type, entity_id
+					ORDER BY source_priority ASC, rank ASC
+				) AS rn
+			FROM candidates
+		)`,
+	)
+
+	dataSQL := "WITH " + strings.Join(dataCTEs, ",\n") + `
+		SELECT
+			entity_id, entity_type, rank, title_snippet, body_snippet,
+			title, created_at, updated_at, folder_id, mime_type,
+			size_bytes, is_plain_text, is_pinned, tags_json, source_priority
+		FROM deduped
+		WHERE rn = 1
+		ORDER BY ` + searchQueryOrderBySQL(filter.Sort)
+
+	dataSQL, dataArgs = appendLimitOffset(dataSQL, dataArgs, filter.Limit, filter.Offset)
+
+	rows, err := tx.QueryContext(ctx, dataSQL, dataArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("execute unified search: %w", err)
 	}
 	defer rows.Close()
 
-	var items []SearchResultItem
+	items := make([]SearchResultItem, 0)
 	for rows.Next() {
-		item, err := scanSearchRow(rows)
+		item, sourcePriority, err := scanSearchRow(rows)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
-		if normTag != "" && !matchesNormalizedTag(item.Tags, normTag) {
-			continue
+		if sourcePriority == 2 && normQ != "" {
+			snippet := highlightAccentInsensitive(item.Title, normQ)
+			item.TitleSnippet = &snippet
 		}
 		items = append(items, item)
 	}
-	return items, rows.Err()
-}
-
-func (r *SearchRepository) queryNormalizedSubstrings(
-	ctx context.Context,
-	ownerID, normQ string,
-	includeFiles, includeNotes bool,
-	dateCol string,
-	filter SearchFilter,
-) ([]SearchResultItem, error) {
-	likePattern := "%" + escapeLike(normQ) + "%"
-	normTag := textnorm.Normalize(filter.Tag)
-	orderCol := searchOrderColumn(filter.Sort)
-	sqlLimit := searchCandidateLimit(filter, normTag != "")
-	var items []SearchResultItem
-
-	if includeFiles {
-		where := []string{"owner_id = ?", "deleted_at IS NULL", `name_normalized LIKE ? ESCAPE '\'`}
-		args := []any{ownerID, likePattern}
-
-		if filter.OnlyPlainText != nil {
-			if *filter.OnlyPlainText {
-				where = append(where, "is_plain_text = 1")
-			} else {
-				where = append(where, "is_plain_text = 0")
-			}
-		}
-		if filter.DateFrom != nil {
-			where = append(where, dateCol+" >= ?")
-			args = append(args, domain.FormatTime(*filter.DateFrom))
-		}
-		if filter.DateTo != nil {
-			where = append(where, dateCol+" <= ?")
-			args = append(args, domain.FormatTime(*filter.DateTo))
-		}
-		args = append(args, sqlLimit)
-
-		rows, err := r.db.Reader().QueryContext(
-			ctx,
-			`SELECT id, folder_id, name, mime_type, size_bytes, is_plain_text, created_at, updated_at
-			 FROM files WHERE `+strings.Join(where, " AND ")+` ORDER BY `+orderCol+` DESC, id ASC LIMIT ?`,
-			args...,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("substring search files: %w", err)
-		}
-		for rows.Next() {
-			var (
-				id, name, mimeType, createdStr, updatedStr string
-				folderID                                   sql.NullString
-				sizeBytes                                  int64
-				isPlain                                    int
-			)
-			if err := rows.Scan(&id, &folderID, &name, &mimeType, &sizeBytes, &isPlain, &createdStr, &updatedStr); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			createdAt, err := parseDBTime(createdStr)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			updatedAt, err := parseDBTime(updatedStr)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			plainBool := isPlain == 1
-			sz := sizeBytes
-			mt := mimeType
-			var fid *string
-			if folderID.Valid {
-				s := folderID.String
-				fid = &s
-			}
-			snippet := highlightAccentInsensitive(name, normQ)
-			items = append(items, SearchResultItem{
-				EntityID:     id,
-				EntityType:   "file",
-				Title:        name,
-				TitleSnippet: &snippet,
-				FolderID:     fid,
-				MimeType:     &mt,
-				SizeBytes:    &sz,
-				IsPlainText:  &plainBool,
-				Tags:         []string{},
-				CreatedAt:    createdAt,
-				UpdatedAt:    updatedAt,
-				rank:         -0.5, // slightly lower priority than direct FTS5 hits if both exist
-			})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
 	}
-
-	if includeNotes {
-		where := []string{"owner_id = ?", "deleted_at IS NULL", `title_normalized LIKE ? ESCAPE '\'`}
-		args := []any{ownerID, likePattern}
-
-		if filter.DateFrom != nil {
-			where = append(where, dateCol+" >= ?")
-			args = append(args, domain.FormatTime(*filter.DateFrom))
-		}
-		if filter.DateTo != nil {
-			where = append(where, dateCol+" <= ?")
-			args = append(args, domain.FormatTime(*filter.DateTo))
-		}
-		args = append(args, sqlLimit)
-
-		rows, err := r.db.Reader().QueryContext(
-			ctx,
-			`SELECT id, title, is_pinned, tags_json, created_at, updated_at
-			 FROM notes WHERE `+strings.Join(where, " AND ")+` ORDER BY `+orderCol+` DESC, id ASC LIMIT ?`,
-			args...,
-		)
-		if err != nil {
-			return nil, fmt.Errorf("substring search notes: %w", err)
-		}
-		for rows.Next() {
-			var (
-				id, title, tagsJSON, createdStr, updatedStr string
-				isPinned                                    int
-			)
-			if err := rows.Scan(&id, &title, &isPinned, &tagsJSON, &createdStr, &updatedStr); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			createdAt, err := parseDBTime(createdStr)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			updatedAt, err := parseDBTime(updatedStr)
-			if err != nil {
-				rows.Close()
-				return nil, err
-			}
-			pinnedBool := isPinned == 1
-			var tags []string
-			_ = json.Unmarshal([]byte(tagsJSON), &tags)
-			if tags == nil {
-				tags = []string{}
-			}
-			if normTag != "" && !matchesNormalizedTag(tags, normTag) {
-				continue
-			}
-			snippet := highlightAccentInsensitive(title, normQ)
-			items = append(items, SearchResultItem{
-				EntityID:     id,
-				EntityType:   "note",
-				Title:        title,
-				TitleSnippet: &snippet,
-				IsPinned:     &pinnedBool,
-				Tags:         tags,
-				CreatedAt:    createdAt,
-				UpdatedAt:    updatedAt,
-				rank:         -0.5,
-			})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-
-	return items, nil
+	return items, total, nil
 }
 
 func (r *SearchRepository) browseFiltered(
 	ctx context.Context,
 	ownerID string,
 	includeFiles, includeNotes bool,
-	dateCol string,
+	dateCol, normTag string,
 	filter SearchFilter,
 ) ([]SearchResultItem, int, error) {
-	normTag := textnorm.Normalize(filter.Tag)
-	sortMode := filter.Sort
-	if sortMode == "" || sortMode == "relevance" {
-		sortMode = "updated_desc"
+	tx, err := r.db.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin browse search tx: %w", err)
 	}
-	orderCol := searchOrderColumn(sortMode)
+	defer func() { _ = tx.Rollback() }()
 
-	limit := filter.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-	fetchLimit := filter.Offset + limit
-	if normTag != "" {
-		fetchLimit = maxSearchCandidateRows
-	} else if fetchLimit > maxSearchCandidateRows {
-		fetchLimit = maxSearchCandidateRows
-	}
-
-	all := make([]SearchResultItem, 0)
-	exactTotal := 0
-
-	if includeFiles {
-		where := []string{"owner_id = ?", "deleted_at IS NULL"}
-		args := []any{ownerID}
-		if filter.OnlyPlainText != nil {
-			if *filter.OnlyPlainText {
-				where = append(where, "is_plain_text = 1")
-			} else {
-				where = append(where, "is_plain_text = 0")
-			}
-		}
-		if filter.DateFrom != nil {
-			where = append(where, dateCol+" >= ?")
-			args = append(args, domain.FormatTime(*filter.DateFrom))
-		}
-		if filter.DateTo != nil {
-			where = append(where, dateCol+" <= ?")
-			args = append(args, domain.FormatTime(*filter.DateTo))
-		}
-		whereSQL := strings.Join(where, " AND ")
-
-		var fileCount int
-		if err := r.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM files WHERE `+whereSQL, args...).Scan(&fileCount); err != nil {
-			return nil, 0, err
-		}
-		exactTotal += fileCount
-
-		qArgs := append(append([]any(nil), args...), fetchLimit)
-		rows, err := r.db.Reader().QueryContext(
-			ctx,
-			`SELECT id, folder_id, name, mime_type, size_bytes, is_plain_text, created_at, updated_at
-			 FROM files WHERE `+whereSQL+` ORDER BY `+orderCol+` DESC, id ASC LIMIT ?`,
-			qArgs...,
-		)
+	var (
+		tagPred string
+		tagArg  any
+	)
+	if normTag != "" && includeNotes {
+		var ok bool
+		tagPred, tagArg, ok, err = buildNormalizedTagPredicate(ctx, tx, ownerID, "n", normTag)
 		if err != nil {
 			return nil, 0, err
 		}
-		for rows.Next() {
-			var (
-				id, name, mimeType, createdStr, updatedStr string
-				folderID                                   sql.NullString
-				sizeBytes                                  int64
-				isPlain                                    int
-			)
-			if err := rows.Scan(&id, &folderID, &name, &mimeType, &sizeBytes, &isPlain, &createdStr, &updatedStr); err != nil {
-				rows.Close()
-				return nil, 0, err
-			}
-			createdAt, err := parseDBTime(createdStr)
-			if err != nil {
-				rows.Close()
-				return nil, 0, err
-			}
-			updatedAt, err := parseDBTime(updatedStr)
-			if err != nil {
-				rows.Close()
-				return nil, 0, err
-			}
-			plainBool := isPlain == 1
-			sz := sizeBytes
-			mt := mimeType
-			var fid *string
-			if folderID.Valid {
-				s := folderID.String
-				fid = &s
-			}
-			all = append(all, SearchResultItem{
-				EntityID:    id,
-				EntityType:  "file",
-				Title:       name,
-				FolderID:    fid,
-				MimeType:    &mt,
-				SizeBytes:   &sz,
-				IsPlainText: &plainBool,
-				Tags:        []string{},
-				CreatedAt:   createdAt,
-				UpdatedAt:   updatedAt,
-			})
+		if !ok {
+			return []SearchResultItem{}, 0, nil
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, 0, err
-		}
+	}
+
+	var (
+		countBranches []string
+		countArgs     []any
+		dataBranches  []string
+		dataArgs      []any
+	)
+
+	if includeFiles {
+		fileWhere, fileArgs := buildSearchFileWhere(ownerID, dateCol, filter, nil, nil)
+		countBranches = append(countBranches, `SELECT f.id FROM files f WHERE `+fileWhere)
+		countArgs = append(countArgs, fileArgs...)
+
+		dataBranches = append(dataBranches, `
+			SELECT
+				f.id            AS entity_id,
+				'file'          AS entity_type,
+				0.0             AS rank,
+				NULL            AS title_snippet,
+				NULL            AS body_snippet,
+				f.name          AS title,
+				f.created_at    AS created_at,
+				f.updated_at    AS updated_at,
+				f.folder_id     AS folder_id,
+				f.mime_type     AS mime_type,
+				f.size_bytes    AS size_bytes,
+				f.is_plain_text AS is_plain_text,
+				NULL            AS is_pinned,
+				NULL            AS tags_json,
+				0               AS source_priority
+			FROM files f
+			WHERE `+fileWhere)
+		dataArgs = append(dataArgs, fileArgs...)
 	}
 
 	if includeNotes {
-		where := []string{"owner_id = ?", "deleted_at IS NULL"}
-		args := []any{ownerID}
-		if filter.DateFrom != nil {
-			where = append(where, dateCol+" >= ?")
-			args = append(args, domain.FormatTime(*filter.DateFrom))
-		}
-		if filter.DateTo != nil {
-			where = append(where, dateCol+" <= ?")
-			args = append(args, domain.FormatTime(*filter.DateTo))
-		}
-		whereSQL := strings.Join(where, " AND ")
+		noteWhere, noteArgs := buildSearchNoteWhere(ownerID, dateCol, tagPred, tagArg, filter, nil, nil)
+		countBranches = append(countBranches, `SELECT n.id FROM notes n WHERE `+noteWhere)
+		countArgs = append(countArgs, noteArgs...)
 
-		if normTag == "" {
-			var noteCount int
-			if err := r.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM notes WHERE `+whereSQL, args...).Scan(&noteCount); err != nil {
-				return nil, 0, err
-			}
-			exactTotal += noteCount
-		}
+		// Never select notes.content in browse/search queries.
+		dataBranches = append(dataBranches, `
+			SELECT
+				n.id            AS entity_id,
+				'note'          AS entity_type,
+				0.0             AS rank,
+				NULL            AS title_snippet,
+				NULL            AS body_snippet,
+				n.title         AS title,
+				n.created_at    AS created_at,
+				n.updated_at    AS updated_at,
+				NULL            AS folder_id,
+				NULL            AS mime_type,
+				NULL            AS size_bytes,
+				NULL            AS is_plain_text,
+				n.is_pinned     AS is_pinned,
+				n.tags_json     AS tags_json,
+				0               AS source_priority
+			FROM notes n
+			WHERE `+noteWhere)
+		dataArgs = append(dataArgs, noteArgs...)
+	}
 
-		qArgs := append(append([]any(nil), args...), fetchLimit)
-		rows, err := r.db.Reader().QueryContext(
-			ctx,
-			`SELECT id, title, is_pinned, tags_json, created_at, updated_at
-			 FROM notes WHERE `+whereSQL+` ORDER BY `+orderCol+` DESC, id ASC LIMIT ?`,
-			qArgs...,
-		)
+	var total int
+	countSQL := `SELECT COUNT(*) FROM (` + strings.Join(countBranches, "\nUNION ALL\n") + `) AS browse_rows`
+	if err := tx.QueryRowContext(ctx, countSQL, countArgs...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("count browse results: %w", err)
+	}
+	if total == 0 || filter.Offset >= total {
+		return []SearchResultItem{}, total, nil
+	}
+
+	dataSQL := `SELECT
+		entity_id, entity_type, rank, title_snippet, body_snippet,
+		title, created_at, updated_at, folder_id, mime_type,
+		size_bytes, is_plain_text, is_pinned, tags_json, source_priority
+	FROM (` + strings.Join(dataBranches, "\nUNION ALL\n") + `) AS browse_rows
+	ORDER BY ` + browseOrderBySQL(filter.Sort)
+
+	dataSQL, dataArgs = appendLimitOffset(dataSQL, dataArgs, filter.Limit, filter.Offset)
+
+	rows, err := tx.QueryContext(ctx, dataSQL, dataArgs...)
+	if err != nil {
+		return nil, 0, fmt.Errorf("query browse results: %w", err)
+	}
+	defer rows.Close()
+
+	items := make([]SearchResultItem, 0)
+	for rows.Next() {
+		item, _, err := scanSearchRow(rows)
 		if err != nil {
 			return nil, 0, err
 		}
-		for rows.Next() {
-			var (
-				id, title, tagsJSON, createdStr, updatedStr string
-				isPinned                                    int
-			)
-			if err := rows.Scan(&id, &title, &isPinned, &tagsJSON, &createdStr, &updatedStr); err != nil {
-				rows.Close()
-				return nil, 0, err
-			}
-			createdAt, err := parseDBTime(createdStr)
-			if err != nil {
-				rows.Close()
-				return nil, 0, err
-			}
-			updatedAt, err := parseDBTime(updatedStr)
-			if err != nil {
-				rows.Close()
-				return nil, 0, err
-			}
-			pinnedBool := isPinned == 1
-			var tags []string
-			_ = json.Unmarshal([]byte(tagsJSON), &tags)
-			if tags == nil {
-				tags = []string{}
-			}
-			if normTag != "" && !matchesNormalizedTag(tags, normTag) {
-				continue
-			}
-			all = append(all, SearchResultItem{
-				EntityID:   id,
-				EntityType: "note",
-				Title:      title,
-				IsPinned:   &pinnedBool,
-				Tags:       tags,
-				CreatedAt:  createdAt,
-				UpdatedAt:  updatedAt,
-			})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, 0, err
-		}
+		items = append(items, item)
 	}
-
-	sortSearchResults(all, sortMode)
-
-	total := exactTotal
-	if normTag != "" {
-		total = len(all)
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
 	}
-	if filter.Offset >= len(all) {
-		return []SearchResultItem{}, total, nil
-	}
-	end := len(all)
-	if filter.Limit > 0 && filter.Offset+filter.Limit < end {
-		end = filter.Offset + filter.Limit
-	}
-	return all[filter.Offset:end], total, nil
+	return items, total, nil
 }
 
-func scanSearchRow(rows *sql.Rows) (SearchResultItem, error) {
+func buildSearchFileWhere(ownerID, dateCol string, filter SearchFilter, extraConds []string, extraArgs []any) (string, []any) {
+	where := []string{"f.owner_id = ?", "f.deleted_at IS NULL"}
+	args := []any{ownerID}
+	where = append(where, extraConds...)
+	args = append(args, extraArgs...)
+
+	if filter.OnlyPlainText != nil {
+		if *filter.OnlyPlainText {
+			where = append(where, "f.is_plain_text = 1")
+		} else {
+			where = append(where, "f.is_plain_text = 0")
+		}
+	}
+	if filter.DateFrom != nil {
+		where = append(where, "f."+dateCol+" >= ?")
+		args = append(args, domain.FormatTime(*filter.DateFrom))
+	}
+	if filter.DateTo != nil {
+		where = append(where, "f."+dateCol+" <= ?")
+		args = append(args, domain.FormatTime(*filter.DateTo))
+	}
+	return strings.Join(where, " AND "), args
+}
+
+func buildSearchNoteWhere(ownerID, dateCol, tagPred string, tagArg any, filter SearchFilter, extraConds []string, extraArgs []any) (string, []any) {
+	where := []string{"n.owner_id = ?", "n.deleted_at IS NULL"}
+	args := []any{ownerID}
+	where = append(where, extraConds...)
+	args = append(args, extraArgs...)
+
+	if tagPred != "" {
+		where = append(where, tagPred)
+		args = append(args, tagArg)
+	}
+	if filter.DateFrom != nil {
+		where = append(where, "n."+dateCol+" >= ?")
+		args = append(args, domain.FormatTime(*filter.DateFrom))
+	}
+	if filter.DateTo != nil {
+		where = append(where, "n."+dateCol+" <= ?")
+		args = append(args, domain.FormatTime(*filter.DateTo))
+	}
+	return strings.Join(where, " AND "), args
+}
+
+func searchQueryOrderBySQL(sortBy string) string {
+	switch sortBy {
+	case "created_desc":
+		return "created_at DESC, entity_id ASC, entity_type ASC"
+	case "updated_desc":
+		return "updated_at DESC, entity_id ASC, entity_type ASC"
+	default: // relevance (BM25: more negative = higher relevance in SQLite FTS5)
+		return "rank ASC, updated_at DESC, entity_id ASC, entity_type ASC"
+	}
+}
+
+func browseOrderBySQL(sortBy string) string {
+	if sortBy == "created_desc" {
+		return "created_at DESC, entity_id ASC, entity_type ASC"
+	}
+	return "updated_at DESC, entity_id ASC, entity_type ASC"
+}
+
+func appendLimitOffset(query string, args []any, limit, offset int) (string, []any) {
+	if limit > 0 {
+		return query + ` LIMIT ? OFFSET ?`, append(args, limit, offset)
+	}
+	if offset > 0 {
+		return query + ` LIMIT -1 OFFSET ?`, append(args, offset)
+	}
+	return query, args
+}
+
+func scanSearchRow(rows *sql.Rows) (SearchResultItem, int, error) {
 	var (
-		item         SearchResultItem
-		titleSnippet sql.NullString
-		bodySnippet  sql.NullString
-		createdStr   string
-		updatedStr   string
-		folderID     sql.NullString
-		mimeType     sql.NullString
-		sizeBytes    sql.NullInt64
-		isPlain      sql.NullInt64
-		isPinned     sql.NullInt64
-		tagsJSON     sql.NullString
+		item           SearchResultItem
+		titleSnippet   sql.NullString
+		bodySnippet    sql.NullString
+		createdStr     string
+		updatedStr     string
+		folderID       sql.NullString
+		mimeType       sql.NullString
+		sizeBytes      sql.NullInt64
+		isPlain        sql.NullInt64
+		isPinned       sql.NullInt64
+		tagsJSON       sql.NullString
+		sourcePriority int
 	)
 	if err := rows.Scan(
 		&item.EntityID,
@@ -642,8 +622,9 @@ func scanSearchRow(rows *sql.Rows) (SearchResultItem, error) {
 		&isPlain,
 		&isPinned,
 		&tagsJSON,
+		&sourcePriority,
 	); err != nil {
-		return SearchResultItem{}, err
+		return SearchResultItem{}, 0, err
 	}
 
 	if titleSnippet.Valid && titleSnippet.String != "" {
@@ -675,7 +656,9 @@ func scanSearchRow(rows *sql.Rows) (SearchResultItem, error) {
 		item.IsPinned = &b
 	}
 	if tagsJSON.Valid && tagsJSON.String != "" {
-		_ = json.Unmarshal([]byte(tagsJSON.String), &item.Tags)
+		if err := json.Unmarshal([]byte(tagsJSON.String), &item.Tags); err != nil {
+			return SearchResultItem{}, 0, fmt.Errorf("unmarshal search result tags_json: %w", err)
+		}
 	}
 	if item.Tags == nil {
 		item.Tags = []string{}
@@ -683,73 +666,12 @@ func scanSearchRow(rows *sql.Rows) (SearchResultItem, error) {
 
 	var err error
 	if item.CreatedAt, err = parseDBTime(createdStr); err != nil {
-		return SearchResultItem{}, err
+		return SearchResultItem{}, 0, err
 	}
 	if item.UpdatedAt, err = parseDBTime(updatedStr); err != nil {
-		return SearchResultItem{}, err
+		return SearchResultItem{}, 0, err
 	}
-	return item, nil
-}
-
-func sortSearchResults(items []SearchResultItem, sortBy string) {
-	sort.Slice(items, func(i, j int) bool {
-		switch sortBy {
-		case "created_desc":
-			if !items[i].CreatedAt.Equal(items[j].CreatedAt) {
-				return items[i].CreatedAt.After(items[j].CreatedAt)
-			}
-		case "updated_desc":
-			if !items[i].UpdatedAt.Equal(items[j].UpdatedAt) {
-				return items[i].UpdatedAt.After(items[j].UpdatedAt)
-			}
-		default: // relevance (BM25: more negative = higher relevance in SQLite FTS5)
-			if items[i].rank != items[j].rank {
-				return items[i].rank < items[j].rank
-			}
-			if !items[i].UpdatedAt.Equal(items[j].UpdatedAt) {
-				return items[i].UpdatedAt.After(items[j].UpdatedAt)
-			}
-		}
-		return items[i].EntityID < items[j].EntityID
-	})
-}
-
-const maxSearchCandidateRows = 2000
-
-func searchCandidateLimit(filter SearchFilter, hasPostFilter bool) int {
-	if hasPostFilter {
-		return maxSearchCandidateRows
-	}
-	need := filter.Offset + filter.Limit
-	if filter.Limit <= 0 {
-		need = filter.Offset + 50
-	}
-	if need < 200 {
-		need = 200
-	}
-	if need > maxSearchCandidateRows {
-		need = maxSearchCandidateRows
-	}
-	return need
-}
-
-func searchOrderColumn(sortBy string) string {
-	if sortBy == "created_desc" {
-		return "created_at"
-	}
-	return "updated_at"
-}
-
-func matchesNormalizedTag(tags []string, normTag string) bool {
-	if normTag == "" {
-		return true
-	}
-	for _, t := range tags {
-		if textnorm.Normalize(t) == normTag {
-			return true
-		}
-	}
-	return false
+	return item, sourcePriority, nil
 }
 
 func escapeLike(s string) string {

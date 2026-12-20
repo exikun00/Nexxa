@@ -109,25 +109,47 @@ func (r *NoteRepository) GetByID(ctx context.Context, ownerID, id string) (domai
 
 // List returns active note summaries matching filter WITHOUT selecting the full content column.
 func (r *NoteRepository) List(ctx context.Context, ownerID string, filter NoteListFilter) ([]domain.Note, int, error) {
+	tx, err := r.db.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, 0, fmt.Errorf("begin list notes tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
 	var (
 		where []string
 		args  []any
 	)
-	where = append(where, "owner_id = ?", "deleted_at IS NULL")
+	where = append(where, "n.owner_id = ?", "n.deleted_at IS NULL")
 	args = append(args, ownerID)
 
-	normTag := textnorm.Normalize(filter.Tag)
+	trimmedTag := strings.TrimSpace(filter.Tag)
+	if trimmedTag != "" {
+		normTag := textnorm.Normalize(trimmedTag)
+		if normTag == "" {
+			return []domain.Note{}, 0, nil
+		}
+		tagPred, tagArg, ok, err := buildNormalizedTagPredicate(ctx, tx, ownerID, "n", normTag)
+		if err != nil {
+			return nil, 0, err
+		}
+		if !ok {
+			return []domain.Note{}, 0, nil
+		}
+		where = append(where, tagPred)
+		args = append(args, tagArg)
+	}
+
 	if filter.Pinned != nil {
 		if *filter.Pinned {
-			where = append(where, "is_pinned = 1")
+			where = append(where, "n.is_pinned = 1")
 		} else {
-			where = append(where, "is_pinned = 0")
+			where = append(where, "n.is_pinned = 0")
 		}
 	}
 
-	dateCol := "updated_at"
+	dateCol := "n.updated_at"
 	if filter.DateField == "created_at" {
-		dateCol = "created_at"
+		dateCol = "n.created_at"
 	}
 	if filter.DateFrom != nil {
 		where = append(where, dateCol+" >= ?")
@@ -140,65 +162,41 @@ func (r *NoteRepository) List(ctx context.Context, ownerID string, filter NoteLi
 
 	whereSQL := strings.Join(where, " AND ")
 
-	orderBy := "is_pinned DESC, updated_at DESC"
-	switch filter.Sort {
-	case "created_desc":
-		orderBy = "is_pinned DESC, created_at DESC"
-	case "updated_desc":
-		orderBy = "is_pinned DESC, updated_at DESC"
-	}
-
-	if normTag != "" {
-		// Accent-insensitive tag filter over bounded note summaries (excerpt only, never full content).
-		query := `SELECT id, owner_id, title, title_normalized, excerpt, is_pinned, tags_json, version, created_at, updated_at, deleted_at
-		          FROM notes WHERE ` + whereSQL + ` ORDER BY ` + orderBy + ` LIMIT ?`
-		qArgs := append(append([]any(nil), args...), maxSearchCandidateRows)
-		rows, err := r.db.Reader().QueryContext(ctx, query, qArgs...)
-		if err != nil {
-			return nil, 0, fmt.Errorf("list notes by tag: %w", err)
-		}
-		defer rows.Close()
-
-		matched := make([]domain.Note, 0)
-		for rows.Next() {
-			n, err := scanNoteSummaryFrom(rows)
-			if err != nil {
-				return nil, 0, err
-			}
-			if matchesNormalizedTag(n.Tags, normTag) {
-				matched = append(matched, n)
-			}
-		}
-		if err := rows.Err(); err != nil {
-			return nil, 0, err
-		}
-		total := len(matched)
-		if filter.Offset >= total {
-			return []domain.Note{}, total, nil
-		}
-		end := total
-		if filter.Limit > 0 && filter.Offset+filter.Limit < end {
-			end = filter.Offset + filter.Limit
-		}
-		return matched[filter.Offset:end], total, nil
-	}
-
 	var total int
-	if err := r.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM notes WHERE `+whereSQL, args...).Scan(&total); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM notes n WHERE `+whereSQL, args...).Scan(&total); err != nil {
 		return nil, 0, fmt.Errorf("count notes: %w", err)
 	}
 
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	if total == 0 || offset >= total {
+		return []domain.Note{}, total, nil
+	}
+
+	orderBy := "n.is_pinned DESC, n.updated_at DESC, n.id ASC"
+	switch filter.Sort {
+	case "created_desc":
+		orderBy = "n.is_pinned DESC, n.created_at DESC, n.id ASC"
+	case "updated_desc":
+		orderBy = "n.is_pinned DESC, n.updated_at DESC, n.id ASC"
+	}
+
 	// Never select full content in List to stay O(1) RAM even for 10 MB notes.
-	query := `SELECT id, owner_id, title, title_normalized, excerpt, is_pinned, tags_json, version, created_at, updated_at, deleted_at
-	          FROM notes WHERE ` + whereSQL + ` ORDER BY ` + orderBy
+	query := `SELECT n.id, n.owner_id, n.title, n.title_normalized, n.excerpt, n.is_pinned, n.tags_json, n.version, n.created_at, n.updated_at, n.deleted_at
+	          FROM notes n WHERE ` + whereSQL + ` ORDER BY ` + orderBy
 
 	queryArgs := append([]any(nil), args...)
 	if filter.Limit > 0 {
 		query += ` LIMIT ? OFFSET ?`
-		queryArgs = append(queryArgs, filter.Limit, filter.Offset)
+		queryArgs = append(queryArgs, filter.Limit, offset)
+	} else if offset > 0 {
+		query += ` LIMIT -1 OFFSET ?`
+		queryArgs = append(queryArgs, offset)
 	}
 
-	rows, err := r.db.Reader().QueryContext(ctx, query, queryArgs...)
+	rows, err := tx.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, 0, fmt.Errorf("list notes: %w", err)
 	}
@@ -212,7 +210,72 @@ func (r *NoteRepository) List(ctx context.Context, ownerID string, filter NoteLi
 		}
 		items = append(items, n)
 	}
-	return items, total, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return items, total, nil
+}
+
+type noteQueryRunner interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// buildNormalizedTagPredicate resolves all distinct active tags for ownerID whose
+// accent/case-folded form equals normTag and returns an exact SQL EXISTS predicate
+// over json_each(<alias>.tags_json) with zero candidate-row truncation.
+func buildNormalizedTagPredicate(
+	ctx context.Context,
+	q noteQueryRunner,
+	ownerID string,
+	tableAlias string,
+	normTag string,
+) (predicate string, arg any, matched bool, err error) {
+	rows, err := q.QueryContext(
+		ctx,
+		`SELECT DISTINCT je.value
+		 FROM notes n, json_each(n.tags_json) je
+		 WHERE n.owner_id = ? AND n.deleted_at IS NULL`,
+		ownerID,
+	)
+	if err != nil {
+		return "", nil, false, fmt.Errorf("resolve normalized tags: %w", err)
+	}
+	defer rows.Close()
+
+	var exactTags []string
+	for rows.Next() {
+		var rawTag string
+		if err := rows.Scan(&rawTag); err != nil {
+			return "", nil, false, fmt.Errorf("scan distinct note tag: %w", err)
+		}
+		if textnorm.Normalize(rawTag) == normTag {
+			exactTags = append(exactTags, rawTag)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return "", nil, false, fmt.Errorf("iterate distinct note tags: %w", err)
+	}
+
+	if len(exactTags) == 0 {
+		return "", nil, false, nil
+	}
+
+	col := "tags_json"
+	if tableAlias != "" {
+		col = tableAlias + ".tags_json"
+	}
+	if len(exactTags) == 1 {
+		return fmt.Sprintf("EXISTS (SELECT 1 FROM json_each(%s) je WHERE je.value = ?)", col), exactTags[0], true, nil
+	}
+
+	rawJSON, err := json.Marshal(exactTags)
+	if err != nil {
+		return "", nil, false, fmt.Errorf("marshal matched tags: %w", err)
+	}
+	return fmt.Sprintf(
+		"EXISTS (SELECT 1 FROM json_each(%s) je WHERE je.value IN (SELECT value FROM json_each(?)))",
+		col,
+	), string(rawJSON), true, nil
 }
 
 // ListTags returns every distinct tag across active notes with usage counts.

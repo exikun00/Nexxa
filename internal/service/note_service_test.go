@@ -9,8 +9,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/exikun00/Nexxa/internal/domain"
 	"github.com/exikun00/Nexxa/internal/repository"
+	"github.com/exikun00/Nexxa/internal/textnorm"
 )
 
 func TestNoteServiceCRUDPinTagsConcurrencyAndTrash(t *testing.T) {
@@ -226,6 +229,177 @@ func TestConcurrentNotePartialPatchPreservesBothFieldsAndFTS(t *testing.T) {
 		}
 		if ftsBody != wantContent {
 			t.Fatalf("round %d FTS5 body desynced: got %q, want %q", round, ftsBody, wantContent)
+		}
+	}
+}
+
+func TestNoteListTagFilterExactCountOver2500AccentsAndNoContentColumn(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+	noteRepo := repository.NewNoteRepository(env.db)
+	noteSvc := NewNoteService(noteRepo)
+
+	baseTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	const (
+		matchedCount    = 260
+		pinnedMatched   = 5
+		distractorCount = 2300 // > 2000 newer notes push all 260 matched notes beyond any old 2000 cap
+		totalActive     = matchedCount + distractorCount
+	)
+
+	matchedIDs := make(map[string]bool, matchedCount)
+	pinnedIDs := make(map[string]bool, pinnedMatched)
+
+	tx, err := env.db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin seed notes tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 260 older notes matching tag "educacion" / "educación" (including dual-tag notes and pinned notes)
+	for i := 0; i < matchedCount; i++ {
+		id := uuid.NewString()
+		createdAt := baseTime.Add(time.Duration(i) * time.Second)
+		updatedAt := baseTime.Add(time.Duration(matchedCount-i) * time.Second)
+		isPinned := 0
+		if i < pinnedMatched {
+			isPinned = 1
+			pinnedIDs[id] = true
+		}
+		tagsJSON := `["educación"]`
+		if i%3 == 1 {
+			tagsJSON = `["educacion"]`
+		} else if i%3 == 2 {
+			tagsJSON = `["educación","educacion"]`
+		}
+		title := fmt.Sprintf("Apunte educación %03d", i)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO notes (id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 'CONTENIDO_PESADO_NO_SELECCIONAR', 'extracto-ok', ?, ?, 1, ?, ?)`,
+			id, env.ownerID, title, textnorm.Normalize(title), isPinned, tagsJSON,
+			domain.FormatTime(createdAt), domain.FormatTime(updatedAt),
+		); err != nil {
+			t.Fatalf("insert matched note %d: %v", i, err)
+		}
+		matchedIDs[id] = true
+	}
+
+	// 2300 newer distractor notes with another tag (so an old LIMIT 2000 before Go tag filter would find 0!)
+	for i := 0; i < distractorCount; i++ {
+		id := uuid.NewString()
+		ts := baseTime.Add(time.Duration(10000+i) * time.Second)
+		title := fmt.Sprintf("Nota distractora %04d", i)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO notes (id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 'CONTENIDO_PESADO_NO_SELECCIONAR', 'extracto-ok', 0, '["otros"]', 1, ?, ?)`,
+			id, env.ownerID, title, textnorm.Normalize(title),
+			domain.FormatTime(ts), domain.FormatTime(ts),
+		); err != nil {
+			t.Fatalf("insert distractor note %d: %v", i, err)
+		}
+	}
+
+	// 5 soft-deleted notes with tag "educación" that must NOT be counted
+	delStr := domain.FormatTime(baseTime.Add(50000 * time.Second))
+	for i := 0; i < 5; i++ {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO notes (id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at, deleted_at)
+			 VALUES (?, ?, 'Borrada', 'borrada', 'c', 'e', 0, '["educación"]', 1, ?, ?, ?)`,
+			uuid.NewString(), env.ownerID, domain.FormatTime(baseTime), domain.FormatTime(baseTime), delStr,
+		); err != nil {
+			t.Fatalf("insert deleted note %d: %v", i, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed notes tx: %v", err)
+	}
+
+	// 1. Direct NoteRepository.List with accent-insensitive tag "educacion" and limit=20:
+	//    verify exact total=260, complete pagination, pinned-first order, and NEVER selecting notes.content!
+	seen := make(map[string]bool, matchedCount)
+	for offset := 0; offset < matchedCount; offset += 20 {
+		page, total, err := noteRepo.List(ctx, env.ownerID, repository.NoteListFilter{
+			Tag:    "educacion",
+			Sort:   "updated_desc",
+			Limit:  20,
+			Offset: offset,
+		})
+		if err != nil {
+			t.Fatalf("noteRepo.List tag=educacion offset=%d: %v", offset, err)
+		}
+		if total != matchedCount {
+			t.Fatalf("noteRepo.List tag=educacion offset=%d total=%d, want %d", offset, total, matchedCount)
+		}
+		if len(page) != 20 {
+			t.Fatalf("noteRepo.List tag=educacion offset=%d len=%d, want 20", offset, len(page))
+		}
+		for idx, n := range page {
+			if n.Content != "" {
+				t.Fatalf("noteRepo.List leaked notes.content (%q) for note %s", n.Content, n.ID)
+			}
+			if n.Excerpt != "extracto-ok" {
+				t.Fatalf("noteRepo.List unexpected excerpt %q for note %s", n.Excerpt, n.ID)
+			}
+			if seen[n.ID] {
+				t.Fatalf("duplicate note %s across pages at offset=%d", n.ID, offset)
+			}
+			seen[n.ID] = true
+			if offset == 0 && idx < pinnedMatched && !pinnedIDs[n.ID] {
+				t.Errorf("expected pinned note at index %d, got unpinned %s", idx, n.ID)
+			}
+		}
+	}
+	if len(seen) != matchedCount {
+		t.Fatalf("paginated unique matched notes = %d, want %d", len(seen), matchedCount)
+	}
+	for id := range matchedIDs {
+		if !seen[id] {
+			t.Fatalf("missing matched note %s", id)
+		}
+	}
+
+	// 2. Accented uppercase query via NoteService.List with created_desc sort
+	svcPage, svcTotal, err := noteSvc.List(ctx, env.ownerID, repository.NoteListFilter{
+		Tag:    "EDUCACIÓN",
+		Sort:   "created_desc",
+		Limit:  20,
+		Offset: 0,
+	})
+	if err != nil || svcTotal != matchedCount || len(svcPage) != 20 {
+		t.Fatalf("noteSvc.List tag=EDUCACIÓN got (total=%d, len=%d, err=%v), want %d / 20",
+			svcTotal, len(svcPage), err, matchedCount)
+	}
+	// After the 5 pinned notes, remaining unpinned notes must be ordered by created_at DESC
+	for i := pinnedMatched + 1; i < len(svcPage); i++ {
+		if svcPage[i].CreatedAt.After(svcPage[i-1].CreatedAt) {
+			t.Errorf("created_desc out of order at %d: %v > %v", i, svcPage[i].CreatedAt, svcPage[i-1].CreatedAt)
+		}
+	}
+
+	// 3. Non-existent tag returns empty non-nil slice and total=0
+	noneItems, noneTotal, err := noteRepo.List(ctx, env.ownerID, repository.NoteListFilter{
+		Tag:   "no-existe-esta-etiqueta",
+		Limit: 20,
+	})
+	if err != nil || noneTotal != 0 || len(noneItems) != 0 || noneItems == nil {
+		t.Fatalf("non-existent tag got (len=%d, nil=%v, total=%d, err=%v), want empty non-nil slice and 0",
+			len(noneItems), noneItems == nil, noneTotal, err)
+	}
+
+	// 4. Unfiltered List with offset > 2000 returns exact total and never selects content
+	highPage, highTotal, err := noteRepo.List(ctx, env.ownerID, repository.NoteListFilter{
+		Limit:  20,
+		Offset: 2500,
+	})
+	if err != nil || highTotal != totalActive || len(highPage) != 20 {
+		t.Fatalf("unfiltered List offset=2500 got (total=%d, len=%d, err=%v), want %d / 20",
+			highTotal, len(highPage), err, totalActive)
+	}
+	for _, n := range highPage {
+		if n.Content != "" {
+			t.Fatalf("unfiltered List leaked notes.content for note %s", n.ID)
 		}
 	}
 }

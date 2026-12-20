@@ -3,13 +3,16 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
 
 	"github.com/exikun00/Nexxa/internal/database"
 	"github.com/exikun00/Nexxa/internal/domain"
@@ -17,9 +20,10 @@ import (
 	"github.com/exikun00/Nexxa/internal/security"
 	"github.com/exikun00/Nexxa/internal/service"
 	"github.com/exikun00/Nexxa/internal/storage"
+	"github.com/exikun00/Nexxa/internal/textnorm"
 )
 
-func setupNotesSearchAPITest(t *testing.T) (chi.Router, string) {
+func setupNotesSearchAPITestWithDB(t *testing.T) (chi.Router, *database.DB, string, string) {
 	t.Helper()
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -62,7 +66,13 @@ func setupNotesSearchAPITest(t *testing.T) (chi.Router, string) {
 		SearchService: searchSvc,
 		TokenManager:  tm,
 	})
-	return router, updated.AccessToken
+	return router, db, loginRes.User.ID, updated.AccessToken
+}
+
+func setupNotesSearchAPITest(t *testing.T) (chi.Router, string) {
+	t.Helper()
+	router, _, _, token := setupNotesSearchAPITestWithDB(t)
+	return router, token
 }
 
 func TestNotesAndSearchHTTPFlow(t *testing.T) {
@@ -141,5 +151,131 @@ func TestNotesAndSearchHTTPFlow(t *testing.T) {
 	delRec := doJSONReq(t, router, http.MethodDelete, "/api/v1/notes/"+note.ID, nil, token)
 	if delRec.Code != http.StatusNoContent {
 		t.Fatalf("delete note status = %d, want 204", delRec.Code)
+	}
+}
+
+func TestSearchAndNotesPaginationExactTotalHTTP(t *testing.T) {
+	ctx := context.Background()
+	router, db, ownerID, token := setupNotesSearchAPITestWithDB(t)
+
+	baseTime := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	const (
+		oldHighBM25 = 240
+		newLowBM25  = 20
+		totalMatch  = oldHighBM25 + newLowBM25 // 260 > 200
+	)
+
+	newestUpdatedIDs := make(map[string]bool, newLowBM25)
+	tx, err := db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin seed tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// 240 older high-BM25 notes with accented tag "gestión"
+	for i := 0; i < oldHighBM25; i++ {
+		id := uuid.NewString()
+		ts := baseTime.Add(time.Duration(i) * time.Minute)
+		title := fmt.Sprintf("Proyecto proyecto clave %03d", i)
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO notes (id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, 'proyecto proyecto importante', 'extracto', 0, '["gestión"]', 1, ?, ?)`,
+			id, ownerID, title, textnorm.Normalize(title), domain.FormatTime(ts), domain.FormatTime(ts),
+		); err != nil {
+			t.Fatalf("insert high-BM25 note %d: %v", i, err)
+		}
+		if err := repository.UpsertSearchIndexTx(ctx, tx, id, "note", title, "proyecto proyecto importante", "gestión"); err != nil {
+			t.Fatalf("index high-BM25 note %d: %v", i, err)
+		}
+	}
+
+	// 20 newest low-BM25 notes (outside top-200 BM25) with plain tag "gestion"
+	filler := strings.Repeat("texto neutro de relleno sin coincidencia ", 80)
+	for i := 0; i < newLowBM25; i++ {
+		id := uuid.NewString()
+		createdAt := baseTime.Add(time.Duration(5000+i) * time.Minute)
+		updatedAt := baseTime.Add(time.Duration(10000+i) * time.Minute)
+		title := fmt.Sprintf("Minuta operativa %02d", i)
+		body := filler + "proyecto " + filler
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO notes (id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, 'extracto', 0, '["gestion"]', 1, ?, ?)`,
+			id, ownerID, title, textnorm.Normalize(title), body, domain.FormatTime(createdAt), domain.FormatTime(updatedAt),
+		); err != nil {
+			t.Fatalf("insert low-BM25 note %d: %v", i, err)
+		}
+		if err := repository.UpsertSearchIndexTx(ctx, tx, id, "note", title, body, "gestion"); err != nil {
+			t.Fatalf("index low-BM25 note %d: %v", i, err)
+		}
+		newestUpdatedIDs[id] = true
+	}
+
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit seed tx: %v", err)
+	}
+
+	// 1. GET /api/v1/search?q=proyecto&limit=20&offset=... returns exact total=260 and full 260 unique items
+	seenSearch := make(map[string]bool, totalMatch)
+	for offset := 0; offset < totalMatch; offset += 20 {
+		u := fmt.Sprintf("/api/v1/search?q=proyecto&limit=20&offset=%d", offset)
+		rec := doJSONReq(t, router, http.MethodGet, u, nil, token)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, body = %s", u, rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Items  []repository.SearchResultItem `json:"items"`
+			Total  int                           `json:"total"`
+			Limit  int                           `json:"limit"`
+			Offset int                           `json:"offset"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode search response: %v", err)
+		}
+		if resp.Total != totalMatch || len(resp.Items) != 20 {
+			t.Fatalf("GET %s got total=%d len=%d, want %d / 20", u, resp.Total, len(resp.Items), totalMatch)
+		}
+		for _, it := range resp.Items {
+			seenSearch[it.EntityID] = true
+		}
+	}
+	if len(seenSearch) != totalMatch {
+		t.Fatalf("HTTP paginated search collected %d unique items, want %d", len(seenSearch), totalMatch)
+	}
+
+	// 2. GET /api/v1/search?q=proyecto&sort=updated_desc&limit=20&offset=0 returns the 20 newest low-BM25 notes first
+	recSort := doJSONReq(t, router, http.MethodGet, "/api/v1/search?q=proyecto&sort=updated_desc&limit=20&offset=0", nil, token)
+	if recSort.Code != http.StatusOK {
+		t.Fatalf("search updated_desc status = %d", recSort.Code)
+	}
+	var sortResp struct {
+		Items []repository.SearchResultItem `json:"items"`
+		Total int                           `json:"total"`
+	}
+	if err := json.Unmarshal(recSort.Body.Bytes(), &sortResp); err != nil {
+		t.Fatalf("decode sorted search response: %v", err)
+	}
+	if sortResp.Total != totalMatch || len(sortResp.Items) != 20 {
+		t.Fatalf("search updated_desc got total=%d len=%d, want %d / 20", sortResp.Total, len(sortResp.Items), totalMatch)
+	}
+	for i, it := range sortResp.Items {
+		if !newestUpdatedIDs[it.EntityID] {
+			t.Errorf("HTTP sort=updated_desc item[%d]=%s not in newest 20 low-BM25 set", i, it.EntityID)
+		}
+	}
+
+	// 3. GET /api/v1/notes?tag=gestion&limit=20&offset=0 matches both "gestión" and "gestion" with exact total=260
+	recNotes := doJSONReq(t, router, http.MethodGet, "/api/v1/notes?tag="+url.QueryEscape("gestion")+"&limit=20&offset=0", nil, token)
+	if recNotes.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/notes?tag=gestion status = %d, body = %s", recNotes.Code, recNotes.Body.String())
+	}
+	var notesResp struct {
+		Items []service.NoteSummary `json:"items"`
+		Total int                   `json:"total"`
+	}
+	if err := json.Unmarshal(recNotes.Body.Bytes(), &notesResp); err != nil {
+		t.Fatalf("decode notes response: %v", err)
+	}
+	if notesResp.Total != totalMatch || len(notesResp.Items) != 20 {
+		t.Fatalf("GET /api/v1/notes?tag=gestion got total=%d len=%d, want %d / 20", notesResp.Total, len(notesResp.Items), totalMatch)
 	}
 }
