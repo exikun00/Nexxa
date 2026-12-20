@@ -24,7 +24,12 @@ services:
       # - NEXXA_DEFAULT_LOCALE=es_DO
       # - NEXXA_TRASH_RETENTION_DAYS=30
       # - NEXXA_TRUST_PROXY=false
-      # - NEXXA_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12  # Recomendado en producción cuando NEXXA_TRUST_PROXY=true (IPs/CIDRs separados por coma)
+      # En producción (cuando NEXXA_TRUST_PROXY=true), especifica explícitamente los CIDRs reales
+      # de tu proxy (Nginx/Caddy/Traefik) en lugar de depender de los rangos privados por defecto.
+      # IMPORTANTE con Cloudflare + Nginx/Caddy: X-Forwarded-For se evalúa de derecha a izquierda
+      # antes que CF-Connecting-IP; incluye tanto el CIDR de tu proxy como los CIDRs de Cloudflare
+      # (https://www.cloudflare.com/ips/) para resolver la IP real del visitante.
+      # - NEXXA_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.18.0.2/32
       # - NEXXA_COOKIE_SECURE=auto
       # - NEXXA_LOG_LEVEL=info
       # - NEXXA_JWT_SECRET=          # Opcional (mín. 32 chars); si se omite se autogenera y guarda en nexxa.db

@@ -1,7 +1,7 @@
 # Nexxa (`nXa`)
 
 ![Version](https://img.shields.io/badge/version-v1.0.0-2E7D32?style=flat-square)
-![Go](https://img.shields.io/badge/Go-1.23%2B-2E7D32?style=flat-square&logo=go&logoColor=white)
+![Go](https://img.shields.io/badge/Go-1.26%2B-2E7D32?style=flat-square&logo=go&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/React%20%2B%20TypeScript-Vite%20%2B%20Tailwind-2E7D32?style=flat-square&logo=typescript&logoColor=white)
 ![SQLite](https://img.shields.io/badge/Database-SQLite%20%2B%20FTS5-2E7D32?style=flat-square&logo=sqlite&logoColor=white)
 ![OpenAPI](https://img.shields.io/badge/API-OpenAPI%203.1-2E7D32?style=flat-square&logo=openapiinitiative&logoColor=white)
@@ -29,7 +29,7 @@
 Todo el proyecto (backend Go + SQLite en Go puro sin CGO + interfaz React embebida con `go:embed`) se compila en **un único ejecutable nativo** (`./bin/nexxa`).
 
 ### Requisitos previos
-- **Go 1.23+**
+- **Go 1.26+**
 - **Node.js 20+** y **npm**
 
 ### Compilar el binario único
@@ -201,8 +201,10 @@ services:
       - NEXXA_DATA_DIR=/data
       # - NEXXA_MAX_STORAGE_GB=15
       # - NEXXA_MAX_UPLOAD_MB=512
-      # - NEXXA_TRUST_PROXY=true      # Activar detrás de Cloudflare Tunnel / Nginx / Caddy
-      # - NEXXA_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12  # IPs/CIDRs de tus proxies confiables en producción
+      # - NEXXA_TRUST_PROXY=true      # Activar detrás de Cloudflare / Nginx / Caddy
+      # En producción (especialmente con Cloudflare + Nginx/Caddy), especifica los CIDRs reales
+      # de tus proxies (y los de Cloudflare si aplica) en lugar de depender de los rangos privados por defecto:
+      # - NEXXA_TRUSTED_PROXIES=127.0.0.1/32,::1/128,172.18.0.2/32
       # - NEXXA_COOKIE_SECURE=auto
 ```
 
@@ -272,6 +274,10 @@ Por defecto, la imagen Docker se mantiene ligera (`INSTALL_MEDIA_TOOLS=false`) u
   docker compose up -d --build
   ```
 
+### Healthcheck dual-stack (IPv4 / IPv6)
+
+La imagen Docker incluye un `HEALTHCHECK` nativo (`--interval=30s --timeout=3s --start-period=5s --retries=3`) con soporte dual-stack: consulta `http://127.0.0.1:${NEXXA_PORT:-8080}/api/v1/health` y, si falla, realiza un respaldo automático contra `http://[::1]:${NEXXA_PORT:-8080}/api/v1/health`. De este modo funciona de forma transparente tanto en contenedores IPv4, IPv6-only como dual-stack, respetando además cualquier puerto configurado en `NEXXA_PORT`.
+
 ### Variables de entorno (Docker / Producción)
 
 Todas las variables son opcionales: si se omiten o permanecen comentadas en [docker-compose.yml](docker-compose.yml), Nexxa usa automáticamente su valor por defecto.
@@ -307,14 +313,29 @@ Todas las variables son opcionales: si se omiten o permanecen comentadas en [doc
   - Como respaldo (si `X-Forwarded-For` no está presente), se acepta una IP válida en `CF-Connecting-IP` o `X-Real-IP` únicamente desde un proxy confiable.
   - La detección automática de HTTPS (`--cookie-secure=auto` vía `X-Forwarded-Proto: https`) también exige que la conexión provenga de un proxy confiable.
   - Si `--trust-proxy=true` se habilita sin `--trusted-proxies`, Nexxa aplica por defecto los rangos loopback/privados (`127.0.0.1/32`, `::1/128`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`) y registra una advertencia en los logs de arranque.
+- **Advertencia operativa para despliegues con Cloudflare + Nginx/Caddy:** Nexxa evalúa `X-Forwarded-For` **antes** que `CF-Connecting-IP`, recorriendo la cadena **de derecha a izquierda** y saltando únicamente los saltos incluidos en `--trusted-proxies`. Si expones Nexxa detrás de **Cloudflare → Nginx/Caddy** y dependes de los rangos privados por defecto (o solo confías en la IP interna de Nginx/Caddy), el recorrido se detendrá en la IP pública del nodo de borde de Cloudflare en lugar de llegar a la IP real del visitante, agrupando erróneamente a múltiples usuarios bajo los mismos límites de *rate limiting*. En producción debes configurar explícitamente `--trusted-proxies` / `NEXXA_TRUSTED_PROXIES` con el CIDR exacto de tu proxy local **y** los rangos IPv4/IPv6 publicados por Cloudflare (`https://www.cloudflare.com/ips/`):
+
+  ```bash
+  # Ejemplo CLI (sustituye 172.18.0.2/32 por la IP/CIDR real de tu Nginx o Caddy
+  # e incluye la lista completa actualizada de CIDRs IPv4/IPv6 de Cloudflare):
+  ./bin/nexxa \
+    --trust-proxy=true \
+    --trusted-proxies="127.0.0.1/32,::1/128,172.18.0.2/32,173.245.48.0/20,103.21.244.0/22,103.22.200.0/22,103.31.4.0/22,141.101.64.0/18,108.162.192.0/18,190.93.240.0/20,188.114.96.0/20,197.234.240.0/22,198.41.128.0/17,162.158.0.0/15,104.16.0.0/13,104.24.0.0/14,172.64.0.0/13,131.0.72.0/22,2400:cb00::/32,2606:4700::/32,2803:f800::/32,2405:b500::/32,2405:8100::/32,2a06:98c0::/29,2c0f:f248::/32"
+  ```
+
+  *(En despliegues donde únicamente existe un proxy local sin Cloudflare delante, limita `--trusted-proxies` estrictamente a las IPs/CIDRs exactas de ese proxy, p. ej. `127.0.0.1/32,::1/128` o `172.18.0.2/32`.)*
 - **Rate limiting consciente de IPv6:** los limitadores de login, cambio de credenciales, desbloqueo de enlaces compartidos y conexiones SSE públicas usan la dirección exacta `/32` en IPv4 y el prefijo canónico `/64` en IPv6, evitando evasiones mediante rotación de direcciones dentro de una misma subred `/64`.
 
-### Descargas autenticadas en streaming y seguridad de enlaces compartidos
+### Descargas y previsualización multimedia en streaming y seguridad de enlaces compartidos
 
-- **Tickets criptográficos de descarga en streaming:** el cliente web solicita un ticket de un solo uso vía `POST /api/v1/files/{id}/download-ticket` (TTL de 60 s, almacenado únicamente como hash SHA-256 en memoria acotada) y dispara la descarga directa contra `GET /api/v1/files/{id}/download?ticket=...` sin cargar el archivo completo en la memoria RAM del navegador. El endpoint mantiene compatibilidad con `Authorization: Bearer <jwt>` y peticiones `Range`.
+- **Tickets criptográficos de streaming de vida corta (TTL 60 s):** para evitar cargar archivos completos en la memoria RAM del navegador y permitir reproducción nativa con búsqueda aleatoria (*seeking*), el cliente web solicita tickets acotados de 60 segundos almacenados únicamente como hashes SHA-256 en memoria acotada y vinculados criptográficamente a `(userID, sessionID, fileID, scope)`:
+  - **Descarga de archivos:** `POST /api/v1/files/{id}/download-ticket` (ámbito `download`) → `GET` / `HEAD /api/v1/files/{id}/download?ticket=...`
+  - **Previsualización multimedia (archivos activos):** `POST /api/v1/files/{id}/preview-ticket` (ámbito `preview`) → `GET` / `HEAD /api/v1/files/{id}/preview?ticket=...`
+  - **Previsualización multimedia (Papelera):** `POST /api/v1/trash/files/{id}/preview-ticket` (ámbito `trash_preview`) → `GET` / `HEAD /api/v1/trash/files/{id}/preview?ticket=...`
+  - Cada ticket es **reutilizable dentro de su ventana de 60 s** para soportar peticiones `HEAD` y múltiples segmentos HTTP `Range` (`206 Partial Content`), no puede cruzarse entre archivos ni ámbitos distintos, responde con `Cache-Control: no-store` y `Referrer-Policy: no-referrer`, y queda revocado inmediatamente al cerrar o revocar la sesión propietaria. Los tres endpoints mantienen compatibilidad completa con `Authorization: Bearer <jwt>`, `HEAD` y `Range`.
 - **Enlaces públicos endurecidos (`/s/:token`):**
   - Cuando un enlace define `max_downloads`, el contador se incrementa atómicamente y las descargas se sirven completas (`Accept-Ranges: none`) para impedir evasiones del límite mediante peticiones parciales `Range`; los enlaces sin límite conservan soporte completo de `Range` (`206 Partial Content`).
-  - Los tokens de desbloqueo de enlaces con contraseña están vinculados criptográficamente al hash de la contraseña vigente: cambiar o eliminar la contraseña invalida al instante cualquier token emitido previamente.
+  - Los tokens de desbloqueo de enlaces con contraseña están vinculados criptográficamente al hash de la contraseña vigente: cambiar o eliminar la contraseña invalida al instante cualquier token emitido previamente. Al desbloquear desde el navegador, el servidor emite una cookie `HttpOnly` acotada a `/api/v1/public/shares/{token}` para descargar sin exponer el token en la URL (los clientes API también pueden usar la cabecera `X-Share-Unlock-Token` o `?unlock=`).
   - Enviar un archivo o carpeta a la **Papelera** revoca inmediatamente todos sus enlaces públicos asociados y notifica a los clientes SSE; el *janitor* purga además enlaces expirados o agotados con más de 24 horas de antigüedad.
 
 ---
