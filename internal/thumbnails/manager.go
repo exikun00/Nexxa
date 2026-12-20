@@ -178,7 +178,14 @@ func (m *Manager) ReconcileOnStartup(ctx context.Context) error {
 	// 1. Scan all physical files under baseDir.
 	diskFiles := make(map[string]int64)
 	if err := filepath.WalkDir(m.baseDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != m.baseDir && strings.HasPrefix(d.Name(), ".tmp-") {
+				_ = os.RemoveAll(path)
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".tmp-") {
@@ -724,7 +731,14 @@ func (m *Manager) wipeDiskLocked() error {
 
 func (m *Manager) cleanupTempFilesLocked() error {
 	return filepath.WalkDir(m.baseDir, func(path string, d os.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if path != m.baseDir && strings.HasPrefix(d.Name(), ".tmp-") {
+				_ = os.RemoveAll(path)
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".tmp-") {

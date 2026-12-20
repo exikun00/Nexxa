@@ -22,6 +22,7 @@ type FileQuotaStats struct {
 	UsagePercent    float64 `json:"usage_percent"`
 	OverQuota       bool    `json:"over_quota"`
 	UploadsDisabled bool    `json:"uploads_disabled"`
+	MissingBlobs    int     `json:"missing_blobs,omitempty"`
 }
 
 // StorageCategoryBreakdown sums deterministically to FileQuotaStats.UsedBytes.
@@ -112,8 +113,9 @@ func (s *StorageService) GetStats(ctx context.Context) (StorageStats, error) {
 	}
 
 	var (
-		usedBytes  int64
-		categories StorageCategoryBreakdown
+		usedBytes    int64
+		missingBlobs int
+		categories   StorageCategoryBreakdown
 	)
 
 	for _, rec := range records {
@@ -123,6 +125,7 @@ func (s *StorageService) GetStats(ctx context.Context) (StorageStats, error) {
 				size = physSize
 			} else {
 				slog.Error("missing_physical_blob_in_quota_scan", "blob_id", rec.BlobID, "name", rec.Name)
+				missingBlobs++
 				size = 0
 			}
 		}
@@ -163,6 +166,7 @@ func (s *StorageService) GetStats(ctx context.Context) (StorageStats, error) {
 		UsagePercent:    usagePercent,
 		OverQuota:       usedBytes > s.maxStorageBytes,
 		UploadsDisabled: s.maxStorageBytes == 0,
+		MissingBlobs:    missingBlobs,
 	}
 
 	s.mu.RLock()

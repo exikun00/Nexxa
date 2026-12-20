@@ -1074,20 +1074,58 @@ func (r *TrashRepository) PurgeExpired(ctx context.Context, now time.Time, defau
 	}
 
 	var (
-		entityIDs, blobIDs, thumbRelPaths, revokedTokens []string
-		ownerSummaries                                   []OwnerPurgeSummary
+		fileIDs, searchDeleteIDs, blobIDs, thumbRelPaths, revokedTokens []string
+		ownerSummaries                                                  []OwnerPurgeSummary
 	)
 	for _, pol := range policies {
 		summary := OwnerPurgeSummary{OwnerID: pol.id}
-		var ownerFileCount int
+		var (
+			ownerFileIDs   []string
+			ownerFolderIDs []string
+		)
+
+		// Expand all expired folders recursively so ON DELETE CASCADE descendants are accounted for
+		// before executing any DELETE (preventing orphan blobs, thumbnails, shares, or search_index rows).
+		ownerFolderIDs, err = collectStringsTx(
+			ctx, tx,
+			`WITH RECURSIVE expired_folders(id, depth) AS (
+				SELECT id, 0
+				FROM folders
+				WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at < ?
+				UNION
+				SELECT f.id, ef.depth + 1
+				FROM folders f
+				JOIN expired_folders ef ON f.parent_id = ef.id
+				WHERE f.owner_id = ? AND ef.depth < 128
+			)
+			SELECT id FROM expired_folders`,
+			pol.id, pol.cutoff, pol.id,
+		)
+		if err != nil {
+			return PurgeResult{}, err
+		}
 
 		rows, err := tx.QueryContext(
 			ctx,
-			`SELECT f.id, f.blob_id, ft.rel_path, f.trashed_by_folder_id
-			 FROM files f
-			 LEFT JOIN file_thumbnails ft ON ft.file_id = f.id
-			 WHERE f.owner_id = ? AND f.deleted_at IS NOT NULL AND f.deleted_at < ?`,
-			pol.id, pol.cutoff,
+			`WITH RECURSIVE expired_folders(id, depth) AS (
+				SELECT id, 0
+				FROM folders
+				WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at < ?
+				UNION
+				SELECT f.id, ef.depth + 1
+				FROM folders f
+				JOIN expired_folders ef ON f.parent_id = ef.id
+				WHERE f.owner_id = ? AND ef.depth < 128
+			)
+			SELECT f.id, f.blob_id, ft.rel_path, f.trashed_by_folder_id
+			FROM files f
+			LEFT JOIN file_thumbnails ft ON ft.file_id = f.id
+			WHERE f.owner_id = ?
+			  AND (
+				(f.deleted_at IS NOT NULL AND f.deleted_at < ?)
+				OR f.folder_id IN (SELECT id FROM expired_folders)
+			  )`,
+			pol.id, pol.cutoff, pol.id, pol.id, pol.cutoff,
 		)
 		if err != nil {
 			return PurgeResult{}, err
@@ -1102,8 +1140,9 @@ func (r *TrashRepository) PurgeExpired(ctx context.Context, now time.Time, defau
 				rows.Close()
 				return PurgeResult{}, err
 			}
-			ownerFileCount++
-			entityIDs = append(entityIDs, id)
+			ownerFileIDs = append(ownerFileIDs, id)
+			fileIDs = append(fileIDs, id)
+			searchDeleteIDs = append(searchDeleteIDs, id)
 			blobIDs = append(blobIDs, bid)
 			if rel.Valid && rel.String != "" {
 				thumbRelPaths = append(thumbRelPaths, rel.String)
@@ -1136,34 +1175,38 @@ func (r *TrashRepository) PurgeExpired(ctx context.Context, now time.Time, defau
 			return PurgeResult{}, err
 		}
 		summary.NoteIDs = expiredNotes
-		summary.StorageChanged = ownerFileCount > 0 || len(expiredFolders) > 0
+		searchDeleteIDs = append(searchDeleteIDs, expiredNotes...)
+		summary.StorageChanged = len(ownerFileIDs) > 0 || len(expiredFolders) > 0 || len(ownerFolderIDs) > 0
 
-		fileShareTokens, err := collectStringsTx(
-			ctx, tx,
-			`SELECT token FROM share_links WHERE owner_id = ? AND target_type = 'file' AND target_id IN (SELECT id FROM files WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at < ?)`,
-			pol.id, pol.id, pol.cutoff,
-		)
-		if err != nil {
-			return PurgeResult{}, err
+		for _, fid := range ownerFileIDs {
+			tokens, err := collectStringsTx(
+				ctx, tx,
+				`SELECT token FROM share_links WHERE owner_id = ? AND target_type = 'file' AND target_id = ?`,
+				pol.id, fid,
+			)
+			if err != nil {
+				return PurgeResult{}, err
+			}
+			revokedTokens = append(revokedTokens, tokens...)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM share_links WHERE owner_id = ? AND target_type = 'file' AND target_id = ?`, pol.id, fid); err != nil {
+				return PurgeResult{}, err
+			}
 		}
-		revokedTokens = append(revokedTokens, fileShareTokens...)
+		for _, fid := range ownerFolderIDs {
+			tokens, err := collectStringsTx(
+				ctx, tx,
+				`SELECT token FROM share_links WHERE owner_id = ? AND target_type = 'folder' AND target_id = ?`,
+				pol.id, fid,
+			)
+			if err != nil {
+				return PurgeResult{}, err
+			}
+			revokedTokens = append(revokedTokens, tokens...)
+			if _, err := tx.ExecContext(ctx, `DELETE FROM share_links WHERE owner_id = ? AND target_type = 'folder' AND target_id = ?`, pol.id, fid); err != nil {
+				return PurgeResult{}, err
+			}
+		}
 
-		folderShareTokens, err := collectStringsTx(
-			ctx, tx,
-			`SELECT token FROM share_links WHERE owner_id = ? AND target_type = 'folder' AND target_id IN (SELECT id FROM folders WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at < ?)`,
-			pol.id, pol.id, pol.cutoff,
-		)
-		if err != nil {
-			return PurgeResult{}, err
-		}
-		revokedTokens = append(revokedTokens, folderShareTokens...)
-
-		if _, err := tx.ExecContext(ctx, `DELETE FROM share_links WHERE owner_id = ? AND target_type = 'file' AND target_id IN (SELECT id FROM files WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at < ?)`, pol.id, pol.id, pol.cutoff); err != nil {
-			return PurgeResult{}, err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM share_links WHERE owner_id = ? AND target_type = 'folder' AND target_id IN (SELECT id FROM folders WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at < ?)`, pol.id, pol.id, pol.cutoff); err != nil {
-			return PurgeResult{}, err
-		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE owner_id = ? AND deleted_at IS NOT NULL AND deleted_at < ?`, pol.id, pol.cutoff); err != nil {
 			return PurgeResult{}, err
 		}
@@ -1179,7 +1222,7 @@ func (r *TrashRepository) PurgeExpired(ctx context.Context, now time.Time, defau
 		}
 	}
 
-	if err := DeleteSearchIndexTx(ctx, tx, entityIDs...); err != nil {
+	if err := DeleteSearchIndexTx(ctx, tx, searchDeleteIDs...); err != nil {
 		return PurgeResult{}, err
 	}
 
@@ -1188,7 +1231,7 @@ func (r *TrashRepository) PurgeExpired(ctx context.Context, now time.Time, defau
 	}
 	return PurgeResult{
 		BlobIDs:            blobIDs,
-		FileIDs:            entityIDs,
+		FileIDs:            fileIDs,
 		ThumbnailRelPaths:  thumbRelPaths,
 		RevokedShareTokens: revokedTokens,
 		OwnerSummaries:     ownerSummaries,

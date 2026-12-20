@@ -31,8 +31,8 @@ import (
 
 const (
 	maxThumbDimension   = 400
-	maxSourceDimension  = 16000
-	maxSourcePixels     = int64(80_000_000)
+	maxSourceDimension  = 10000
+	maxSourcePixels     = int64(25_000_000)
 	maxSafeSVGBytes     = 256 * 1024
 	textSampleReadBytes = 4 * 1024
 	externalToolTimeout = 15 * time.Second
@@ -52,8 +52,11 @@ var (
 	videoExts = map[string]bool{
 		".mp4": true, ".webm": true, ".mov": true, ".mkv": true, ".avi": true, ".m4v": true, ".ogv": true,
 	}
-	svgEventAttrRe     = regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
-	svgExternalHrefRe  = regexp.MustCompile(`(?i)(?:xlink:)?href\s*=\s*["']\s*(?:https?:|//)`)
+	svgEventAttrRe          = regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
+	svgExternalHrefRe       = regexp.MustCompile(`(?i)(?:xlink:)?href\s*=\s*["']\s*(?:https?:|//)`)
+	svgCSSExternalURLRe     = regexp.MustCompile(`(?i)url\s*\(\s*['"]?\s*(?:https?:|//|data:text/html)`)
+	svgObfuscatedAttrRe     = regexp.MustCompile(`(?i)\b(?:(?:xlink:)?href|style)\s*=\s*(?:"[^"]*&#[^"]*"|'[^']*&#[^']*'|[^\s>]*&#[^\s>]*)`)
+	svgObfuscatedStyleTagRe = regexp.MustCompile(`(?is)<style\b[^>]*>[^<]*&#`)
 )
 
 // GeneratedArtifact points to a freshly generated temporary thumbnail inside baseDir.
@@ -122,6 +125,22 @@ func (g *Generator) CanGenerate(file domain.File) bool {
 		return g.caps.VideoMode() != "fallback"
 	case file.IsPlainText || strings.HasPrefix(mimeBase, "text/"):
 		return true
+	default:
+		return false
+	}
+}
+
+// canRetryUnsupported reports whether a previously unsupported file should be retried
+// during backfill because the host now provides an external PDF or video thumbnail tool.
+func (g *Generator) canRetryUnsupported(file domain.File) bool {
+	ext := strings.ToLower(filepath.Ext(file.Name))
+	mimeBase := baseMIME(file.MimeType)
+
+	switch {
+	case mimeBase == "application/pdf" || ext == ".pdf":
+		return g.caps.PDFMode() != "fallback"
+	case strings.HasPrefix(mimeBase, "video/") || videoExts[ext]:
+		return g.caps.VideoMode() != "fallback"
 	default:
 		return false
 	}
@@ -262,6 +281,7 @@ func isStaticSafeSVG(s string) bool {
 	}
 	forbidden := []string{
 		"<script", "<foreignobject", "<iframe", "<object", "<embed",
+		"<animate", "<set", "<handler", "@import",
 		"javascript:", "vbscript:", "data:text/html",
 	}
 	for _, token := range forbidden {
@@ -269,7 +289,11 @@ func isStaticSafeSVG(s string) bool {
 			return false
 		}
 	}
-	if svgEventAttrRe.MatchString(s) || svgExternalHrefRe.MatchString(s) {
+	if svgEventAttrRe.MatchString(s) ||
+		svgExternalHrefRe.MatchString(s) ||
+		svgCSSExternalURLRe.MatchString(s) ||
+		svgObfuscatedAttrRe.MatchString(s) ||
+		svgObfuscatedStyleTagRe.MatchString(s) {
 		return false
 	}
 	return true
@@ -402,6 +426,7 @@ func (g *Generator) generateVideo(ctx context.Context, file domain.File) (*Gener
 			tctx,
 			g.caps.FFmpegPath,
 			"-nostdin", "-hide_banner", "-loglevel", "error",
+			"-protocol_whitelist", "file",
 			"-ss", seek,
 			"-i", blobPath,
 			"-frames:v", "1",
@@ -446,24 +471,18 @@ func (g *Generator) generatePDF(ctx context.Context, file domain.File) (*Generat
 	tctx, cancel := context.WithTimeout(ctx, externalToolTimeout)
 	defer cancel()
 
-	tmpPrefixFile, err := os.CreateTemp(g.baseDir, ".tmp-pdf-*")
+	tmpDir, err := os.MkdirTemp(g.baseDir, ".tmp-pdf-*")
 	if err != nil {
-		return nil, fmt.Errorf("%w: create pdf temp: %v", ErrFailed, err)
+		return nil, fmt.Errorf("%w: create pdf temp dir: %v", ErrFailed, err)
 	}
-	prefix := tmpPrefixFile.Name()
-	_ = tmpPrefixFile.Close()
-	_ = os.Remove(prefix)
+	defer func() { _ = os.RemoveAll(tmpDir) }()
 
+	prefix := filepath.Join(tmpDir, "page")
 	outPath := prefix + ".png"
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(outPath)
-		}
-	}()
 
+	usedMuTool := g.caps.PDFToPPMPath == ""
 	var cmd *exec.Cmd
-	if g.caps.PDFToPPMPath != "" {
+	if !usedMuTool {
 		cmd = exec.CommandContext(
 			tctx,
 			g.caps.PDFToPPMPath,
@@ -487,10 +506,78 @@ func (g *Generator) generatePDF(ctx context.Context, file domain.File) (*Generat
 	if err != nil {
 		return nil, fmt.Errorf("%w: inspect pdf output: %v", ErrFailed, err)
 	}
-	cleanup = false
+
+	if usedMuTool && (w > maxThumbDimension || h > maxThumbDimension) {
+		if w <= 0 || h <= 0 ||
+			w > maxSourceDimension || h > maxSourceDimension ||
+			int64(w)*int64(h) > maxSourcePixels {
+			return nil, ErrUnsupported
+		}
+		rf, err := os.Open(outPath)
+		if err != nil {
+			return nil, fmt.Errorf("%w: open mutool output: %v", ErrFailed, err)
+		}
+		src, _, decErr := image.Decode(rf)
+		_ = rf.Close()
+		if decErr != nil {
+			return nil, fmt.Errorf("%w: decode mutool png: %v", ErrFailed, decErr)
+		}
+
+		dst := resizeAspectFit(src, maxThumbDimension)
+		bounds := dst.Bounds()
+
+		tmpFile, err := os.CreateTemp(g.baseDir, ".tmp-thumb-*")
+		if err != nil {
+			return nil, fmt.Errorf("%w: create resized pdf temp: %v", ErrFailed, err)
+		}
+		dstPath := tmpFile.Name()
+		cleanupDst := true
+		defer func() {
+			if cleanupDst {
+				_ = tmpFile.Close()
+				_ = os.Remove(dstPath)
+			}
+		}()
+
+		enc := png.Encoder{CompressionLevel: png.BestSpeed}
+		if err := enc.Encode(tmpFile, dst); err != nil {
+			return nil, fmt.Errorf("%w: encode resized pdf png: %v", ErrFailed, err)
+		}
+		if err := tmpFile.Sync(); err != nil {
+			return nil, fmt.Errorf("%w: sync resized pdf png: %v", ErrFailed, err)
+		}
+		info, err := tmpFile.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("%w: stat resized pdf png: %v", ErrFailed, err)
+		}
+		if err := tmpFile.Close(); err != nil {
+			return nil, fmt.Errorf("%w: close resized pdf png: %v", ErrFailed, err)
+		}
+		cleanupDst = false
+
+		return &GeneratedArtifact{
+			TempPath:  dstPath,
+			Ext:       ".png",
+			MimeType:  "image/png",
+			SizeBytes: info.Size(),
+			Width:     bounds.Dx(),
+			Height:    bounds.Dy(),
+		}, nil
+	}
+
+	tmpFile, err := os.CreateTemp(g.baseDir, ".tmp-thumb-*")
+	if err != nil {
+		return nil, fmt.Errorf("%w: create final pdf temp: %v", ErrFailed, err)
+	}
+	dstPath := tmpFile.Name()
+	_ = tmpFile.Close()
+	if err := os.Rename(outPath, dstPath); err != nil {
+		_ = os.Remove(dstPath)
+		return nil, fmt.Errorf("%w: move pdf temp: %v", ErrFailed, err)
+	}
 
 	return &GeneratedArtifact{
-		TempPath:  outPath,
+		TempPath:  dstPath,
 		Ext:       ".png",
 		MimeType:  "image/png",
 		SizeBytes: size,

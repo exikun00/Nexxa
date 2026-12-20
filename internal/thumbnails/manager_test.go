@@ -689,3 +689,291 @@ func TestThumbnailVersionedPathPreservesPreviousOnSQLiteFailure(t *testing.T) {
 		t.Fatalf("expected committed v2 thumbnail, got version=%d svg=%s", c2.Version, string(svg2))
 	}
 }
+
+func makeIHDRPNG(w, h uint32) []byte {
+	var buf bytes.Buffer
+	buf.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	ihdr := make([]byte, 13)
+	binary.BigEndian.PutUint32(ihdr[0:4], w)
+	binary.BigEndian.PutUint32(ihdr[4:8], h)
+	ihdr[8] = 8
+	ihdr[9] = 2
+	writeChunk := func(typ string, data []byte) {
+		var lenBuf [4]byte
+		binary.BigEndian.PutUint32(lenBuf[:], uint32(len(data)))
+		buf.Write(lenBuf[:])
+		buf.WriteString(typ)
+		buf.Write(data)
+		crc := crc32.NewIEEE()
+		_, _ = crc.Write([]byte(typ))
+		_, _ = crc.Write(data)
+		var crcBuf [4]byte
+		binary.BigEndian.PutUint32(crcBuf[:], crc.Sum32())
+		buf.Write(crcBuf[:])
+	}
+	writeChunk("IHDR", ihdr)
+	writeChunk("IEND", nil)
+	return buf.Bytes()
+}
+
+func TestGenerateVideoPassesProtocolWhitelistFile(t *testing.T) {
+	ctx := context.Background()
+	env := newThumbTestEnv(t)
+
+	if err := os.MkdirAll(env.thumbsDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll thumbsDir: %v", err)
+	}
+
+	// Write a minimal valid JPEG fixture that our fake ffmpeg script will copy to the output path.
+	fixtureJPG := filepath.Join(t.TempDir(), "frame.jpg")
+	if err := os.WriteFile(fixtureJPG, makeTestJPEG(t, 160, 90), 0o600); err != nil {
+		t.Fatalf("write fixture jpg: %v", err)
+	}
+	argsLog := filepath.Join(t.TempDir(), "ffmpeg-args.txt")
+	fakeFFmpeg := filepath.Join(t.TempDir(), "fake-ffmpeg.sh")
+	script := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$@\" > '" + argsLog + "'\n" +
+		"out=\"\"\n" +
+		"for a in \"$@\"; do out=\"$a\"; done\n" +
+		"cp '" + fixtureJPG + "' \"$out\"\n"
+	if err := os.WriteFile(fakeFFmpeg, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake ffmpeg: %v", err)
+	}
+
+	vidFile, err := env.files.UploadFile(ctx, env.ownerID, nil, "clip.mp4", bytes.NewReader([]byte("fake mp4 bytes")))
+	if err != nil {
+		t.Fatalf("upload mp4: %v", err)
+	}
+
+	gen := NewGenerator(env.blobs, env.thumbsDir, Capabilities{FFmpegPath: fakeFFmpeg})
+	art, err := gen.Generate(ctx, vidFile)
+	if err != nil {
+		t.Fatalf("Generate video: %v", err)
+	}
+	defer art.Discard()
+
+	rawArgs, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatalf("read ffmpeg args log: %v", err)
+	}
+	args := strings.Split(strings.TrimSpace(string(rawArgs)), "\n")
+
+	wlIdx, iIdx := -1, -1
+	for idx, a := range args {
+		if a == "-protocol_whitelist" && idx+1 < len(args) && args[idx+1] == "file" {
+			wlIdx = idx
+		}
+		if a == "-i" {
+			iIdx = idx
+		}
+	}
+	if wlIdx == -1 {
+		t.Fatalf("expected '-protocol_whitelist file' in ffmpeg args, got: %v", args)
+	}
+	if iIdx == -1 || wlIdx >= iIdx {
+		t.Fatalf("expected '-protocol_whitelist file' before '-i', got wlIdx=%d iIdx=%d args=%v", wlIdx, iIdx, args)
+	}
+}
+
+func TestGeneratePDFMuToolResizesOversizedOutputAndCleansTempDir(t *testing.T) {
+	ctx := context.Background()
+	env := newThumbTestEnv(t)
+
+	if err := os.MkdirAll(env.thumbsDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll thumbsDir: %v", err)
+	}
+
+	// Prepare an oversized 1200x600 PNG that fake mutool will emit.
+	bigPNG := filepath.Join(t.TempDir(), "big-page.png")
+	if err := os.WriteFile(bigPNG, makeTestPNG(t, 1200, 600, false), 0o600); err != nil {
+		t.Fatalf("write big png: %v", err)
+	}
+	fakeMuTool := filepath.Join(t.TempDir(), "fake-mutool.sh")
+	script := "#!/bin/sh\n" +
+		"out=\"\"\n" +
+		"while [ $# -gt 0 ]; do\n" +
+		"  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n" +
+		"  shift\n" +
+		"done\n" +
+		"cp '" + bigPNG + "' \"$out\"\n"
+	if err := os.WriteFile(fakeMuTool, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake mutool: %v", err)
+	}
+
+	pdfFile, err := env.files.UploadFile(ctx, env.ownerID, nil, "plano.pdf", bytes.NewReader([]byte("%PDF-1.7\n%%EOF\n")))
+	if err != nil {
+		t.Fatalf("upload pdf: %v", err)
+	}
+
+	gen := NewGenerator(env.blobs, env.thumbsDir, Capabilities{MuToolPath: fakeMuTool})
+	art, err := gen.Generate(ctx, pdfFile)
+	if err != nil {
+		t.Fatalf("Generate pdf via mutool: %v", err)
+	}
+	defer art.Discard()
+
+	if art.Width != maxThumbDimension || art.Height != 200 || art.MimeType != "image/png" {
+		t.Fatalf("expected resized 400x200 image/png from mutool, got %dx%d %q", art.Width, art.Height, art.MimeType)
+	}
+
+	// Verify the temporary .tmp-pdf-* directory was cleaned up completely.
+	entries, err := os.ReadDir(env.thumbsDir)
+	if err != nil {
+		t.Fatalf("ReadDir thumbsDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".tmp-pdf-") {
+			t.Errorf("leftover pdf temp entry found in thumbsDir: %s", e.Name())
+		}
+	}
+}
+
+func TestIsStaticSafeSVGHardening(t *testing.T) {
+	unsafeCases := []struct {
+		name string
+		svg  string
+	}{
+		{"css_url_https", `<svg xmlns="http://www.w3.org/2000/svg"><rect style="background:url(https://evil.example/a.png)"/></svg>`},
+		{"css_url_http_quoted", `<svg xmlns="http://www.w3.org/2000/svg"><rect style="fill: url('http://evil.example/x')"/></svg>`},
+		{"css_url_proto_relative", `<svg xmlns="http://www.w3.org/2000/svg"><style>.a{background:url(//evil.example/x)}</style></svg>`},
+		{"css_url_data_html", `<svg xmlns="http://www.w3.org/2000/svg"><rect style="background:url(data:text/html,foo)"/></svg>`},
+		{"css_import", `<svg xmlns="http://www.w3.org/2000/svg"><style>@import "https://evil.example/a.css";</style></svg>`},
+		{"smil_animate", `<svg xmlns="http://www.w3.org/2000/svg"><animate attributeName="href" to="javascript:alert(1)"/></svg>`},
+		{"smil_set", `<svg xmlns="http://www.w3.org/2000/svg"><set attributeName="onmouseover" to="alert(1)"/></svg>`},
+		{"smil_handler", `<svg xmlns="http://www.w3.org/2000/svg"><handler>alert(1)</handler></svg>`},
+		{"entity_href_decimal", `<svg xmlns="http://www.w3.org/2000/svg"><a href="&#106;avascript:alert(1)"><rect/></a></svg>`},
+		{"entity_xlink_href_hex", `<svg xmlns="http://www.w3.org/2000/svg"><use xlink:href="&#x68;ttp://evil.example/a.svg#x"/></svg>`},
+		{"entity_style_attr", `<svg xmlns="http://www.w3.org/2000/svg"><rect style="background:&#x75;rl(http://evil.example/x)"/></svg>`},
+		{"entity_style_tag", `<svg xmlns="http://www.w3.org/2000/svg"><style>.a{background:&#117;rl(https://evil.example/x)}</style></svg>`},
+	}
+
+	for _, tc := range unsafeCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if isStaticSafeSVG(tc.svg) {
+				t.Errorf("expected isStaticSafeSVG to reject %s: %s", tc.name, tc.svg)
+			}
+		})
+	}
+
+	safeCases := []struct {
+		name string
+		svg  string
+	}{
+		{"local_gradient_url", `<svg xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="g"><stop offset="0%"/></linearGradient></defs><rect fill="url(#g)"/></svg>`},
+		{"text_entity", `<svg xmlns="http://www.w3.org/2000/svg"><text x="4" y="14">&#169; Nexxa</text></svg>`},
+	}
+	for _, tc := range safeCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			if !isStaticSafeSVG(tc.svg) {
+				t.Errorf("expected isStaticSafeSVG to accept %s: %s", tc.name, tc.svg)
+			}
+		})
+	}
+}
+
+func TestRasterPixelAndDimensionLimits(t *testing.T) {
+	ctx := context.Background()
+	env := newThumbTestEnv(t)
+	if err := os.MkdirAll(env.thumbsDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	gen := NewGenerator(env.blobs, env.thumbsDir, Capabilities{})
+
+	// 6000x6000 = 36 MP (> 25 MP limit) must return ErrUnsupported.
+	overPixels, err := env.files.UploadFile(ctx, env.ownerID, nil, "36mp.png", bytes.NewReader(makeIHDRPNG(6000, 6000)))
+	if err != nil {
+		t.Fatalf("upload 36mp: %v", err)
+	}
+	if _, err := gen.Generate(ctx, overPixels); err != ErrUnsupported {
+		t.Fatalf("expected ErrUnsupported for 6000x6000 (36MP), got: %v", err)
+	}
+
+	// 11000x100 (> 10000 maxSourceDimension) must return ErrUnsupported.
+	overDim, err := env.files.UploadFile(ctx, env.ownerID, nil, "wide.png", bytes.NewReader(makeIHDRPNG(11000, 100)))
+	if err != nil {
+		t.Fatalf("upload wide: %v", err)
+	}
+	if _, err := gen.Generate(ctx, overDim); err != ErrUnsupported {
+		t.Fatalf("expected ErrUnsupported for 11000x100 (>10000 dim), got: %v", err)
+	}
+}
+
+func TestRunBackfillSkipsPermanentlyUnsupportedImagesAndRetriesExternalToolsOnly(t *testing.T) {
+	ctx := context.Background()
+	env := newThumbTestEnv(t)
+
+	badSVG, err := env.files.UploadFile(ctx, env.ownerID, nil, "malo.svg", strings.NewReader(`<svg><script>alert(1)</script></svg>`))
+	if err != nil {
+		t.Fatalf("upload bad svg: %v", err)
+	}
+	bombPNG, err := env.files.UploadFile(ctx, env.ownerID, nil, "bomb.png", bytes.NewReader(makeIHDRPNG(6000, 6000)))
+	if err != nil {
+		t.Fatalf("upload bomb png: %v", err)
+	}
+	pdfFile, err := env.files.UploadFile(ctx, env.ownerID, nil, "doc.pdf", bytes.NewReader([]byte("%PDF-1.7\n%%EOF\n")))
+	if err != nil {
+		t.Fatalf("upload pdf: %v", err)
+	}
+
+	// Simulate an earlier run with no PDF/video tools: all three ended up marked 'unsupported'.
+	oldTS := domain.FormatTime(time.Now().UTC().Add(-2 * time.Hour))
+	for _, id := range []string{badSVG.ID, bombPNG.ID, pdfFile.ID} {
+		if _, err := env.db.Writer().ExecContext(
+			ctx,
+			`INSERT INTO file_thumbnails (file_id, status, rel_path, mime_type, size_bytes, width, height, version, updated_at)
+			 VALUES (?, 'unsupported', '', '', 0, 0, 0, 1, ?)`,
+			id, oldTS,
+		); err != nil {
+			t.Fatalf("seed unsupported row %s: %v", id, err)
+		}
+	}
+
+	// Now create a Manager with a working fake mutool (PDFMode() != "fallback").
+	fixturePNG := filepath.Join(t.TempDir(), "page.png")
+	if err := os.WriteFile(fixturePNG, makeTestPNG(t, 200, 260, false), 0o600); err != nil {
+		t.Fatalf("write fixture png: %v", err)
+	}
+	fakeMuTool := filepath.Join(t.TempDir(), "fake-mutool.sh")
+	script := "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n  shift\ndone\ncp '" + fixturePNG + "' \"$out\"\n"
+	if err := os.WriteFile(fakeMuTool, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake mutool: %v", err)
+	}
+
+	mgr := NewManager(env.db, env.blobs, env.thumbsDir, 10<<20, discardLogger())
+	mgr.caps = Capabilities{MuToolPath: fakeMuTool}
+	mgr.generator = NewGenerator(env.blobs, env.thumbsDir, mgr.caps)
+	if err := mgr.ReconcileOnStartup(ctx); err != nil {
+		t.Fatalf("ReconcileOnStartup: %v", err)
+	}
+	mgr.Start(ctx, 2)
+	defer mgr.Stop()
+
+	mgr.StartBackfill()
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := mgr.WaitIdle(waitCtx); err != nil {
+		t.Fatalf("WaitIdle: %v", err)
+	}
+
+	// PDF MUST have been retried and become 'ready'.
+	c, err := mgr.OpenThumbnail(ctx, env.ownerID, pdfFile.ID)
+	if err != nil {
+		t.Fatalf("expected unsupported PDF to be retried when PDF tool is available: %v", err)
+	}
+	_ = c.File.Close()
+
+	// Permanently unsupported SVG and bomb PNG MUST NOT have been reprocessed (updated_at unchanged).
+	for _, id := range []string{badSVG.ID, bombPNG.ID} {
+		var status, updatedAt string
+		if err := env.db.Reader().QueryRowContext(
+			ctx,
+			`SELECT status, updated_at FROM file_thumbnails WHERE file_id = ?`,
+			id,
+		).Scan(&status, &updatedAt); err != nil {
+			t.Fatalf("query file_thumbnails for %s: %v", id, err)
+		}
+		if status != "unsupported" || updatedAt != oldTS {
+			t.Errorf("file %s should NOT be reprocessed during backfill: got status=%q updated_at=%q (want unsupported, %q)", id, status, updatedAt, oldTS)
+		}
+	}
+}

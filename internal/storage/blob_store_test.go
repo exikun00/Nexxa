@@ -246,3 +246,57 @@ func TestStagedBlobIsValidUTF8Stream(t *testing.T) {
 	}
 	stagedMissing.Discard()
 }
+
+func TestBlobStoreIsValidUTF8Stream(t *testing.T) {
+	store, err := NewBlobStore(filepath.Join(t.TempDir(), "blobs"))
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	const chunk = 32 * 1024
+
+	// 1. Committed valid UTF-8 blob straddling 32 KiB boundary -> true.
+	var validBuf bytes.Buffer
+	validBuf.Write(bytes.Repeat([]byte("a"), chunk-2))
+	validBuf.WriteString("€😀")
+	validBuf.Write(bytes.Repeat([]byte("b"), chunk+256))
+	sValid, err := store.StageBytes(validBuf.Bytes(), int64(validBuf.Len()+1024))
+	if err != nil {
+		t.Fatalf("StageBytes valid: %v", err)
+	}
+	validID, _, err := sValid.CommitCAS()
+	if err != nil {
+		t.Fatalf("CommitCAS valid: %v", err)
+	}
+	if ok, err := store.IsValidUTF8Stream(validID); err != nil || !ok {
+		t.Fatalf("BlobStore.IsValidUTF8Stream(valid) = (%v, %v), want (true, nil)", ok, err)
+	}
+
+	// 2. Committed blob with ASCII prefix and NUL byte past 32 KiB -> false.
+	nulPayload := append(bytes.Repeat([]byte("x"), chunk+512), 0x00, 'y')
+	sNul, err := store.StageBytes(nulPayload, int64(len(nulPayload)+1024))
+	if err != nil {
+		t.Fatalf("StageBytes nul: %v", err)
+	}
+	nulID, _, err := sNul.CommitCAS()
+	if err != nil {
+		t.Fatalf("CommitCAS nul: %v", err)
+	}
+	if ok, err := store.IsValidUTF8Stream(nulID); err != nil || ok {
+		t.Fatalf("BlobStore.IsValidUTF8Stream(nul) = (%v, %v), want (false, nil)", ok, err)
+	}
+
+	// 3. Committed blob with ASCII prefix and invalid UTF-8 past 32 KiB -> false.
+	badPayload := append(bytes.Repeat([]byte("x"), chunk+512), 0xFF, 0xFE)
+	sBad, err := store.StageBytes(badPayload, int64(len(badPayload)+1024))
+	if err != nil {
+		t.Fatalf("StageBytes bad: %v", err)
+	}
+	badID, _, err := sBad.CommitCAS()
+	if err != nil {
+		t.Fatalf("CommitCAS bad: %v", err)
+	}
+	if ok, err := store.IsValidUTF8Stream(badID); err != nil || ok {
+		t.Fatalf("BlobStore.IsValidUTF8Stream(badUTF8) = (%v, %v), want (false, nil)", ok, err)
+	}
+}

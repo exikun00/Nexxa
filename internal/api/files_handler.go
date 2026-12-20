@@ -261,7 +261,6 @@ func (h *filesHandler) handleUploadFile(w http.ResponseWriter, r *http.Request) 
 	ac, _ := AuthFromContext(r.Context())
 
 	const multipartOverheadBytes int64 = 2 << 20 // 2 MiB allowance for multipart framing & fields
-	const multipartQuotaMargin int64 = 4096      // conservative framing margin for early Content-Length quota rejection
 	maxUpload := h.files.MaxUploadBytes()
 	if maxUpload > 0 {
 		limitMB := maxUpload / (1024 * 1024)
@@ -281,8 +280,8 @@ func (h *filesHandler) handleUploadFile(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var estimatedPayload int64
-	if r.ContentLength > multipartQuotaMargin {
-		estimatedPayload = r.ContentLength - multipartQuotaMargin
+	if r.ContentLength > multipartOverheadBytes {
+		estimatedPayload = r.ContentLength - multipartOverheadBytes
 	}
 	if err := h.files.PreCheckUpload(r.Context(), estimatedPayload); err != nil {
 		WriteError(w, err)
@@ -740,7 +739,7 @@ func (h *filesHandler) serveFileStream(w http.ResponseWriter, r *http.Request, a
 			))
 			return
 		}
-		w.Header().Set("Content-Security-Policy", "sandbox")
+		w.Header().Set("Content-Security-Policy", previewCSP(file.MimeType))
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 	}
 
@@ -871,7 +870,7 @@ func (h *filesHandler) handlePreviewTrashedFile(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	w.Header().Set("Content-Security-Policy", "sandbox")
+	w.Header().Set("Content-Security-Policy", previewCSP(file.MimeType))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -903,6 +902,22 @@ func (h *filesHandler) handleGetTrashedFileContent(w http.ResponseWriter, r *htt
 // ============================================================================
 // Helpers
 // ============================================================================
+
+const (
+	previewCSPPDF     = "default-src 'none'; object-src 'self'; frame-ancestors 'self'"
+	previewCSPSandbox = "sandbox; frame-ancestors 'self'"
+)
+
+func previewCSP(mimeType string) string {
+	mimeBase := mimeType
+	if idx := strings.IndexByte(mimeBase, ';'); idx != -1 {
+		mimeBase = mimeBase[:idx]
+	}
+	if strings.EqualFold(strings.TrimSpace(mimeBase), "application/pdf") {
+		return previewCSPPDF
+	}
+	return previewCSPSandbox
+}
 
 func normalizeOptionalID(p *string) *string {
 	if p == nil {

@@ -279,3 +279,41 @@ func TestSearchAndNotesPaginationExactTotalHTTP(t *testing.T) {
 		t.Fatalf("GET /api/v1/notes?tag=gestion got total=%d len=%d, want %d / 20", notesResp.Total, len(notesResp.Items), totalMatch)
 	}
 }
+
+func TestSearchHighlightAccentInsensitiveCollapsesMultipleSpaces(t *testing.T) {
+	router, token := setupNotesSearchAPITest(t)
+
+	// Upload a file whose name contains multiple consecutive spaces and an accent.
+	// Querying a mid-word substring across the spaces triggers the LIKE branch (source_priority=2)
+	// which runs highlightAccentInsensitive(title, normQ).
+	upRec := doMultipartUpload(t, router, token, "", "Mi   documento   económico.pdf", []byte("%PDF-1.7\n%%EOF\n"))
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("upload status = %d, body = %s", upRec.Code, upRec.Body.String())
+	}
+
+	// Substring "i documento economico" does not match FTS prefix tokens ("i"* won't match "mi"),
+	// so it hits the LIKE substring path and calls highlightAccentInsensitive.
+	searchURL := "/api/v1/search?q=" + url.QueryEscape("i documento economico")
+	rec := doJSONReq(t, router, http.MethodGet, searchURL, nil, token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET %s status = %d, body = %s", searchURL, rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		Items []repository.SearchResultItem `json:"items"`
+		Total int                           `json:"total"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode search response: %v", err)
+	}
+	if resp.Total != 1 || len(resp.Items) != 1 {
+		t.Fatalf("expected 1 search result, got total=%d items=%+v", resp.Total, resp.Items)
+	}
+	if resp.Items[0].TitleSnippet == nil {
+		t.Fatalf("expected non-nil title_snippet")
+	}
+	wantSnippet := "M[[MATCH]]i   documento   económico[[/MATCH]].pdf"
+	if *resp.Items[0].TitleSnippet != wantSnippet {
+		t.Fatalf("title_snippet = %q, want %q", *resp.Items[0].TitleSnippet, wantSnippet)
+	}
+}

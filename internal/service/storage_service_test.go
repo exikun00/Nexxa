@@ -265,6 +265,9 @@ func TestStorageServiceGetStatsLogsIntegrityErrorOnMissingPhysicalBlob(t *testin
 	if stats.Files.UsedBytes != 0 {
 		t.Fatalf("UsedBytes = %d, want 0 when physical blob is missing", stats.Files.UsedBytes)
 	}
+	if stats.Files.MissingBlobs != 1 {
+		t.Fatalf("MissingBlobs = %d, want 1 when one physical blob is missing", stats.Files.MissingBlobs)
+	}
 
 	logged := logBuf.String()
 	if !strings.Contains(logged, "level=ERROR") ||

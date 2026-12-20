@@ -46,12 +46,47 @@ type SubtreeFileClone struct {
 
 // CreateSubtreeAtomic inserts cloned folders, cloned files, and FTS5 entries inside a single
 // SQLite transaction so CopyFolder never leaves behind partial trees on error or collision.
-func (r *FolderRepository) CreateSubtreeAtomic(ctx context.Context, folders []domain.Folder, files []SubtreeFileClone) error {
+// When folders[0].ParentID != nil, verifies inside the Writer transaction that the destination
+// folder is active and (when sourceRootFolderID != "") not a descendant of sourceRootFolderID.
+// If readText is non-nil, it reads each plain-text file body on demand inside the loop so
+// copying large subtrees stays bounded in memory.
+func (r *FolderRepository) CreateSubtreeAtomic(
+	ctx context.Context,
+	folders []domain.Folder,
+	files []SubtreeFileClone,
+	sourceRootFolderID string,
+	readText PlainTextReader,
+) error {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin create folder subtree tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if len(folders) > 0 && folders[0].ParentID != nil {
+		destParent := *folders[0].ParentID
+		ownerID := folders[0].OwnerID
+		active, err := isFolderActiveTx(ctx, tx, ownerID, destParent)
+		if err != nil {
+			return fmt.Errorf("check destination folder active: %w", err)
+		}
+		if !active {
+			return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
+		}
+		if sourceRootFolderID != "" {
+			isCycle, err := isDescendantTx(ctx, tx, ownerID, destParent, sourceRootFolderID)
+			if err != nil {
+				return err
+			}
+			if isCycle {
+				return domain.NewError(
+					http.StatusBadRequest,
+					domain.ErrCodeInvalidMoveCycle,
+					"No puedes copiar una carpeta dentro de sí misma o de una de sus subcarpetas.",
+				)
+			}
+		}
+	}
 
 	for _, f := range folders {
 		if _, err := tx.ExecContext(
@@ -91,29 +126,69 @@ func (r *FolderRepository) CreateSubtreeAtomic(ctx context.Context, folders []do
 			}
 			return fmt.Errorf("insert cloned file: %w", err)
 		}
-		if err := UpsertSearchIndexTx(ctx, tx, fi.ID, "file", fi.Name, item.IndexBody, ""); err != nil {
+		body := item.IndexBody
+		if body == "" && readText != nil && fi.IsPlainText {
+			var rerr error
+			body, rerr = readText(fi)
+			if rerr != nil {
+				return rerr
+			}
+		}
+		if err := UpsertSearchIndexTx(ctx, tx, fi.ID, "file", fi.Name, body, ""); err != nil {
 			return err
 		}
 	}
 
 	return tx.Commit()
 }
-// Create inserts a new active folder.
+
+// Create inserts a new active folder, atomically verifying parent folder liveness inside a Writer
+// transaction when f.ParentID != nil.
 func (r *FolderRepository) Create(ctx context.Context, f domain.Folder) error {
-	_, err := r.db.Writer().ExecContext(
+	if f.ParentID == nil {
+		_, err := r.db.Writer().ExecContext(
+			ctx,
+			`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			f.ID, f.OwnerID, nil, f.Name, f.NameNormalized,
+			domain.FormatTime(f.CreatedAt), domain.FormatTime(f.UpdatedAt),
+		)
+		if err != nil {
+			if isUniqueConstraintErr(err) {
+				return domain.NewError(http.StatusConflict, domain.ErrCodeNameConflict, "Ya existe una carpeta con ese nombre en esta ubicación.")
+			}
+			return fmt.Errorf("create folder: %w", err)
+		}
+		return nil
+	}
+
+	tx, err := r.db.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin create folder tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	active, err := isFolderActiveTx(ctx, tx, f.OwnerID, *f.ParentID)
+	if err != nil {
+		return fmt.Errorf("check parent folder active: %w", err)
+	}
+	if !active {
+		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta padre no encontrada.")
+	}
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, created_at, updated_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		f.ID, f.OwnerID, nullableString(f.ParentID), f.Name, f.NameNormalized,
+		f.ID, f.OwnerID, *f.ParentID, f.Name, f.NameNormalized,
 		domain.FormatTime(f.CreatedAt), domain.FormatTime(f.UpdatedAt),
-	)
-	if err != nil {
+	); err != nil {
 		if isUniqueConstraintErr(err) {
 			return domain.NewError(http.StatusConflict, domain.ErrCodeNameConflict, "Ya existe una carpeta con ese nombre en esta ubicación.")
 		}
 		return fmt.Errorf("create folder: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
 
 // GetByID retrieves an active (non-trashed) folder owned by ownerID.

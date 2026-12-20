@@ -680,23 +680,52 @@ func escapeLike(s string) string {
 }
 
 // highlightAccentInsensitive wraps the first accent/case-insensitive match of normNeedle inside original
-// with [[MATCH]]...[[/MATCH]].
+// with [[MATCH]]...[[/MATCH]], collapsing consecutive whitespace consistently with textnorm.Normalize.
 func highlightAccentInsensitive(original, normNeedle string) string {
 	if normNeedle == "" {
 		return original
 	}
 	origRunes := []rune(original)
-	// Map each normalized rune back to its index in origRunes.
-	var normRunes []rune
-	var runeMap []int
+	// Map each normalized rune back to its [start, end) span in origRunes.
+	var (
+		normRunes  []rune
+		runeStart  []int
+		runeEnd    []int
+		inSpace    bool
+		spaceStart int
+		spaceEnd   int
+	)
 	for idx, r := range origRunes {
+		if unicode.IsSpace(r) {
+			if len(normRunes) > 0 {
+				if !inSpace {
+					inSpace = true
+					spaceStart = idx
+				}
+				spaceEnd = idx + 1
+			}
+			continue
+		}
 		decomp := norm.NFD.String(string(r))
+		emitted := false
 		for _, dr := range decomp {
 			if unicode.Is(unicode.Mn, dr) {
 				continue
 			}
+			if inSpace {
+				normRunes = append(normRunes, ' ')
+				runeStart = append(runeStart, spaceStart)
+				runeEnd = append(runeEnd, spaceEnd)
+				inSpace = false
+			}
 			normRunes = append(normRunes, unicode.ToLower(dr))
-			runeMap = append(runeMap, idx)
+			runeStart = append(runeStart, idx)
+			runeEnd = append(runeEnd, idx+1)
+			emitted = true
+		}
+		if !emitted && !inSpace && len(runeEnd) > 0 && runeEnd[len(runeEnd)-1] == idx {
+			// Attach standalone combining mark (NFD input) to the preceding base character.
+			runeEnd[len(runeEnd)-1] = idx + 1
 		}
 	}
 	needleRunes := []rune(normNeedle)
@@ -712,8 +741,8 @@ func highlightAccentInsensitive(original, normNeedle string) string {
 			}
 		}
 		if match {
-			startOrig := runeMap[i]
-			endOrig := runeMap[i+len(needleRunes)-1] + 1
+			startOrig := runeStart[i]
+			endOrig := runeEnd[i+len(needleRunes)-1]
 			return string(origRunes[:startOrig]) + "[[MATCH]]" + string(origRunes[startOrig:endOrig]) + "[[/MATCH]]" + string(origRunes[endOrig:])
 		}
 	}

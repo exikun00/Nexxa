@@ -167,7 +167,7 @@ func TestFilesHTTPFlowUploadRangePreviewEditAndDateFilter(t *testing.T) {
 		t.Errorf("Range download len = %d, want 16", dlRec.Body.Len())
 	}
 
-	// 4. Preview inline for PNG -> 200 with sandbox CSP
+	// 4. Preview inline for PNG -> 200 with sandbox; frame-ancestors 'self' CSP
 	pvReq := httptest.NewRequest(http.MethodGet, "/api/v1/files/"+pngFile.ID+"/preview", nil)
 	pvReq.Header.Set("Authorization", "Bearer "+token)
 	pvRec := httptest.NewRecorder()
@@ -175,8 +175,8 @@ func TestFilesHTTPFlowUploadRangePreviewEditAndDateFilter(t *testing.T) {
 	if pvRec.Code != http.StatusOK {
 		t.Fatalf("preview status = %d, want 200", pvRec.Code)
 	}
-	if pvRec.Header().Get("Content-Security-Policy") != "sandbox" {
-		t.Errorf("expected CSP sandbox on preview, got %q", pvRec.Header().Get("Content-Security-Policy"))
+	if pvRec.Header().Get("Content-Security-Policy") != "sandbox; frame-ancestors 'self'" {
+		t.Errorf("expected CSP sandbox; frame-ancestors 'self' on preview, got %q", pvRec.Header().Get("Content-Security-Policy"))
 	}
 
 	// 5. Editing binary PNG must return 415 BINARY_FILE_NOT_EDITABLE
@@ -464,8 +464,8 @@ func TestPreviewSVGFontZipEntriesAndTrashMetadata(t *testing.T) {
 	if svgPvRec.Code != http.StatusOK {
 		t.Fatalf("svg preview status = %d, want 200", svgPvRec.Code)
 	}
-	if svgPvRec.Header().Get("Content-Security-Policy") != "sandbox" {
-		t.Errorf("svg preview CSP = %q, want sandbox", svgPvRec.Header().Get("Content-Security-Policy"))
+	if svgPvRec.Header().Get("Content-Security-Policy") != "sandbox; frame-ancestors 'self'" {
+		t.Errorf("svg preview CSP = %q, want %q", svgPvRec.Header().Get("Content-Security-Policy"), "sandbox; frame-ancestors 'self'")
 	}
 	if svgPvRec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("svg preview nosniff = %q, want nosniff", svgPvRec.Header().Get("X-Content-Type-Options"))
@@ -1183,7 +1183,7 @@ func TestFilesPreviewTicketStreamingScopeAndTrashFlow(t *testing.T) {
 	if headRec.Code != http.StatusOK || headRec.Body.Len() != 0 {
 		t.Fatalf("HEAD /preview?ticket status=%d bodyLen=%d, want 200 & 0", headRec.Code, headRec.Body.Len())
 	}
-	if headRec.Header().Get("Cache-Control") != "no-store" || headRec.Header().Get("Referrer-Policy") != "no-referrer" || headRec.Header().Get("Content-Security-Policy") != "sandbox" {
+	if headRec.Header().Get("Cache-Control") != "no-store" || headRec.Header().Get("Referrer-Policy") != "no-referrer" || headRec.Header().Get("Content-Security-Policy") != "default-src 'none'; object-src 'self'; frame-ancestors 'self'" {
 		t.Errorf("HEAD /preview?ticket missing security headers: cc=%q rp=%q csp=%q",
 			headRec.Header().Get("Cache-Control"), headRec.Header().Get("Referrer-Policy"), headRec.Header().Get("Content-Security-Policy"))
 	}
@@ -1256,7 +1256,7 @@ func TestFilesPreviewTicketStreamingScopeAndTrashFlow(t *testing.T) {
 	if trRangeRec.Code != http.StatusPartialContent || trRangeRec.Body.String() != "%PDF-1.7" {
 		t.Fatalf("trash preview Range status=%d body=%q, want 206 '%%PDF-1.7'", trRangeRec.Code, trRangeRec.Body.String())
 	}
-	if trRangeRec.Header().Get("Cache-Control") != "no-store" || trRangeRec.Header().Get("Referrer-Policy") != "no-referrer" || trRangeRec.Header().Get("Content-Security-Policy") != "sandbox" {
+	if trRangeRec.Header().Get("Cache-Control") != "no-store" || trRangeRec.Header().Get("Referrer-Policy") != "no-referrer" || trRangeRec.Header().Get("Content-Security-Policy") != "default-src 'none'; object-src 'self'; frame-ancestors 'self'" {
 		t.Errorf("trash preview missing security headers: cc=%q rp=%q csp=%q",
 			trRangeRec.Header().Get("Cache-Control"), trRangeRec.Header().Get("Referrer-Policy"), trRangeRec.Header().Get("Content-Security-Policy"))
 	}
@@ -1296,5 +1296,142 @@ func TestFilesPreviewTicketStreamingScopeAndTrashFlow(t *testing.T) {
 
 	if ticketStore.Len() != 0 {
 		t.Fatalf("expected revoked session tickets to be evicted from store, got len=%d", ticketStore.Len())
+	}
+}
+
+func TestPreviewCSPPolicyPDFvsSVGAndImageActiveAndTrash(t *testing.T) {
+	router, token := setupFilesAPITest(t)
+
+	pdfUp := doMultipartUpload(t, router, token, "", "manual.pdf", []byte("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n"))
+	if pdfUp.Code != http.StatusCreated {
+		t.Fatalf("upload pdf status = %d, body = %s", pdfUp.Code, pdfUp.Body.String())
+	}
+	var pdfFile domain.File
+	_ = json.Unmarshal(pdfUp.Body.Bytes(), &pdfFile)
+
+	svgUp := doMultipartUpload(t, router, token, "", "vector.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle cx="5" cy="5" r="4"/></svg>`))
+	if svgUp.Code != http.StatusCreated {
+		t.Fatalf("upload svg status = %d, body = %s", svgUp.Code, svgUp.Body.String())
+	}
+	var svgFile domain.File
+	_ = json.Unmarshal(svgUp.Body.Bytes(), &svgFile)
+
+	const wantPDFCSP = "default-src 'none'; object-src 'self'; frame-ancestors 'self'"
+	const wantSandboxCSP = "sandbox; frame-ancestors 'self'"
+
+	checkHeaders := func(label, urlPath, wantCSP string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, urlPath, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status = %d, want 200 (body=%s)", label, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Content-Security-Policy"); got != wantCSP {
+			t.Errorf("%s CSP = %q, want %q", label, got, wantCSP)
+		}
+		if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("%s X-Content-Type-Options = %q, want nosniff", label, got)
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("%s Cache-Control = %q, want no-store", label, got)
+		}
+		if got := rec.Header().Get("Referrer-Policy"); got != "no-referrer" {
+			t.Errorf("%s Referrer-Policy = %q, want no-referrer", label, got)
+		}
+	}
+
+	// Active previews
+	checkHeaders("active pdf", "/api/v1/files/"+pdfFile.ID+"/preview", wantPDFCSP)
+	checkHeaders("active svg", "/api/v1/files/"+svgFile.ID+"/preview", wantSandboxCSP)
+
+	// Move both to Trash and verify trashed previews apply the exact same per-MIME CSP
+	if del := doJSONReq(t, router, http.MethodDelete, "/api/v1/files/"+pdfFile.ID, nil, token); del.Code != http.StatusNoContent {
+		t.Fatalf("delete pdf status = %d", del.Code)
+	}
+	if del := doJSONReq(t, router, http.MethodDelete, "/api/v1/files/"+svgFile.ID, nil, token); del.Code != http.StatusNoContent {
+		t.Fatalf("delete svg status = %d", del.Code)
+	}
+	checkHeaders("trashed pdf", "/api/v1/trash/files/"+pdfFile.ID+"/preview", wantPDFCSP)
+	checkHeaders("trashed svg", "/api/v1/trash/files/"+svgFile.ID+"/preview", wantSandboxCSP)
+}
+
+func TestMultipartUploadLargeFramingOverheadDoesNotFalseReject507(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	blobs, err := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("NewBlobStore: %v", err)
+	}
+
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+
+	authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+	fileRepo := repository.NewFileRepository(db)
+	fileSvc := service.NewFileService(repository.NewFolderRepository(db), fileRepo, blobs, 10*1024*1024, 1*1024*1024)
+	// Tight quota: 1000 bytes total.
+	storageSvc := service.NewStorageService(fileRepo, blobs, 1000, 1024)
+	fileSvc.SetStorageService(storageSvc)
+
+	_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+	if err != nil {
+		t.Fatalf("BootstrapAdmin: %v", err)
+	}
+	loginRes, err := authSvc.Login(ctx, service.LoginInput{
+		Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile,
+	})
+	if err != nil {
+		t.Fatalf("Login: %v", err)
+	}
+	claims, _ := tm.ParseAccessToken(loginRes.AccessToken)
+	updated, err := authSvc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, service.UpdateCredentialsInput{
+		CurrentPassword: tempPass, NewUsername: "angel", NewPassword: "StrongPassword#1",
+	})
+	if err != nil {
+		t.Fatalf("UpdateCredentials: %v", err)
+	}
+
+	router := NewRouter(ServerConfig{
+		Version:        "1.0.0-test",
+		CookieSecure:   "false",
+		Logger:         discardLogger(),
+		DB:             db,
+		AuthService:    authSvc,
+		FileService:    fileSvc,
+		TrashService:   service.NewTrashService(repository.NewTrashRepository(db), blobs, 30, 1*1024*1024),
+		StorageService: storageSvc,
+		TokenManager:   tm,
+	})
+
+	// Build a multipart body with >4096 bytes of extra form field overhead, but only a 200-byte file
+	// (which easily fits in the 1000-byte quota). Previously ContentLength - 4096 > 1000 falsely returned 507.
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	_ = mw.WriteField("metadata_padding", strings.Repeat("p", 8192))
+	part, err := mw.CreateFormFile("file", "small.txt")
+	if err != nil {
+		t.Fatalf("CreateFormFile: %v", err)
+	}
+	_, _ = part.Write(bytes.Repeat([]byte("a"), 200))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/files/upload", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+updated.AccessToken)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("small upload with large multipart overhead status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
 	}
 }
