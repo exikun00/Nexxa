@@ -15,7 +15,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -52,11 +51,6 @@ var (
 	videoExts = map[string]bool{
 		".mp4": true, ".webm": true, ".mov": true, ".mkv": true, ".avi": true, ".m4v": true, ".ogv": true,
 	}
-	svgEventAttrRe          = regexp.MustCompile(`(?i)\bon[a-z]+\s*=`)
-	svgExternalHrefRe       = regexp.MustCompile(`(?i)(?:xlink:)?href\s*=\s*["']\s*(?:https?:|//)`)
-	svgCSSExternalURLRe     = regexp.MustCompile(`(?i)url\s*\(\s*['"]?\s*(?:https?:|//|data:text/html)`)
-	svgObfuscatedAttrRe     = regexp.MustCompile(`(?i)\b(?:(?:xlink:)?href|style)\s*=\s*(?:"[^"]*&#[^"]*"|'[^']*&#[^']*'|[^\s>]*&#[^\s>]*)`)
-	svgObfuscatedStyleTagRe = regexp.MustCompile(`(?is)<style\b[^>]*>[^<]*&#`)
 )
 
 // GeneratedArtifact points to a freshly generated temporary thumbnail inside baseDir.
@@ -274,31 +268,6 @@ func (g *Generator) generateSafeSVG(file domain.File) (*GeneratedArtifact, error
 	return g.writeTempBytes(raw, ".svg", "image/svg+xml", 320, 320)
 }
 
-func isStaticSafeSVG(s string) bool {
-	lower := strings.ToLower(s)
-	if !strings.Contains(lower, "<svg") {
-		return false
-	}
-	forbidden := []string{
-		"<script", "<foreignobject", "<iframe", "<object", "<embed",
-		"<animate", "<set", "<handler", "@import",
-		"javascript:", "vbscript:", "data:text/html",
-	}
-	for _, token := range forbidden {
-		if strings.Contains(lower, token) {
-			return false
-		}
-	}
-	if svgEventAttrRe.MatchString(s) ||
-		svgExternalHrefRe.MatchString(s) ||
-		svgCSSExternalURLRe.MatchString(s) ||
-		svgObfuscatedAttrRe.MatchString(s) ||
-		svgObfuscatedStyleTagRe.MatchString(s) {
-		return false
-	}
-	return true
-}
-
 func (g *Generator) generateTextPreviewSVG(file domain.File) (*GeneratedArtifact, error) {
 	f, err := g.blobs.Open(file.BlobID)
 	if err != nil {
@@ -332,7 +301,7 @@ func renderTextPreviewSVG(filename, text string) []byte {
 		lineHeight   = 18
 	)
 
-	extLabel := strings.ToUpper(strings.TrimPrefix(filepath.Ext(filename), "."))
+	extLabel := sanitizeSVGTextLine(strings.ToUpper(strings.TrimPrefix(filepath.Ext(filename), ".")))
 	if extLabel == "" {
 		extLabel = "TXT"
 	}
