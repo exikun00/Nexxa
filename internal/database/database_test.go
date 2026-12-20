@@ -98,8 +98,8 @@ func TestOpenPragmasAndIdempotentMigrate(t *testing.T) {
 	if err := db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&count); err != nil {
 		t.Fatalf("count schema_migrations: %v", err)
 	}
-	if count != 7 {
-		t.Errorf("schema_migrations count = %d, want 7", count)
+	if count != 8 {
+		t.Errorf("schema_migrations count = %d, want 8", count)
 	}
 
 	// Verify Reader pool enforces PRAGMA query_only = ON while Writer allows writes.
@@ -380,5 +380,123 @@ func TestCloseRunsWALTruncateCheckpoint(t *testing.T) {
 	}
 	if count != totalRows {
 		t.Fatalf("row count after reopen = %d, want %d", count, totalRows)
+	}
+}
+
+func TestMigration0008UnicodeCasefoldUniquenessFreshAndUpgrade(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Fresh DB: Unicode case-folding uniqueness via name_lower on folders & files (root and child).
+	db, _ := openMigratedTestDB(t)
+	now := domain.FormatTime(time.Now().UTC())
+
+	if _, err := db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO users (id, username, password_hash, must_change_password, theme_color, theme_mode, created_at, updated_at)
+		 VALUES ('u1', 'admin', 'hash', 0, 'periwinkle', 'light', ?, ?)`,
+		now, now,
+	); err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	// Root folders: "Año" and "año" collide via Unicode name_lower.
+	if _, err := db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, name_lower, created_at, updated_at)
+		 VALUES ('dir1', 'u1', NULL, 'Año', 'ano', ?, ?, ?)`,
+		strings.ToLower("Año"), now, now,
+	); err != nil {
+		t.Fatalf("insert folder Año: %v", err)
+	}
+	if _, err := db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, name_lower, created_at, updated_at)
+		 VALUES ('dir2', 'u1', NULL, 'año', 'ano', ?, ?, ?)`,
+		strings.ToLower("año"), now, now,
+	); err == nil {
+		t.Fatalf("expected UNIQUE constraint error for Unicode-equivalent root folders Año/año")
+	}
+
+	// Child files inside dir1: "Árbol.txt" and "árbol.txt" collide via Unicode name_lower.
+	if _, err := db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO files (id, owner_id, folder_id, name, name_normalized, name_lower, blob_id, mime_type, size_bytes, sha256, is_plain_text, version, created_at, updated_at)
+		 VALUES ('file1', 'u1', 'dir1', 'Árbol.txt', 'arbol.txt', ?, 'b1', 'text/plain', 4, 'aa', 1, 1, ?, ?)`,
+		strings.ToLower("Árbol.txt"), now, now,
+	); err != nil {
+		t.Fatalf("insert file Árbol.txt: %v", err)
+	}
+	if _, err := db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO files (id, owner_id, folder_id, name, name_normalized, name_lower, blob_id, mime_type, size_bytes, sha256, is_plain_text, version, created_at, updated_at)
+		 VALUES ('file2', 'u1', 'dir1', 'árbol.txt', 'arbol.txt', ?, 'b2', 'text/plain', 4, 'bb', 1, 1, ?, ?)`,
+		strings.ToLower("árbol.txt"), now, now,
+	); err == nil {
+		t.Fatalf("expected UNIQUE constraint error for Unicode-equivalent files Árbol.txt/árbol.txt")
+	}
+
+	// 2. Upgrade path: apply migrations 1..7, insert pre-existing folders and files, then apply migration 8.
+	upgradePath := filepath.Join(t.TempDir(), "upgrade.db")
+	udb, err := Open(ctx, upgradePath)
+	if err != nil {
+		t.Fatalf("Open upgrade db: %v", err)
+	}
+	defer udb.Close()
+
+	if _, err := udb.Writer().ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	migs, err := loadMigrations()
+	if err != nil {
+		t.Fatalf("loadMigrations: %v", err)
+	}
+	for _, m := range migs {
+		if m.version >= 8 {
+			continue
+		}
+		if err := udb.applyMigration(ctx, m); err != nil {
+			t.Fatalf("apply pre-0008 migration %d: %v", m.version, err)
+		}
+	}
+
+	if _, err := udb.Writer().ExecContext(
+		ctx,
+		`INSERT INTO users (id, username, password_hash, must_change_password, theme_color, theme_mode, created_at, updated_at)
+		 VALUES ('u1', 'admin', 'hash', 0, 'periwinkle', 'light', ?, ?)`,
+		now, now,
+	); err != nil {
+		t.Fatalf("insert upgrade user: %v", err)
+	}
+	if _, err := udb.Writer().ExecContext(
+		ctx,
+		`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, created_at, updated_at)
+		 VALUES ('old-dir', 'u1', NULL, 'Proyectos', 'proyectos', ?, ?)`,
+		now, now,
+	); err != nil {
+		t.Fatalf("insert pre-existing folder: %v", err)
+	}
+	if _, err := udb.Writer().ExecContext(
+		ctx,
+		`INSERT INTO files (id, owner_id, folder_id, name, name_normalized, blob_id, mime_type, size_bytes, sha256, is_plain_text, version, created_at, updated_at)
+		 VALUES ('old-file', 'u1', 'old-dir', 'Notas.TXT', 'notas.txt', 'b-old', 'text/plain', 10, 'cc', 1, 1, ?, ?)`,
+		now, now,
+	); err != nil {
+		t.Fatalf("insert pre-existing file: %v", err)
+	}
+
+	// Run Migrate() to apply 0008 on top of existing rows.
+	if err := udb.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate() applying 0008 on existing rows failed: %v", err)
+	}
+
+	var dirLower, fileLower string
+	if err := udb.Reader().QueryRowContext(ctx, `SELECT name_lower FROM folders WHERE id = 'old-dir'`).Scan(&dirLower); err != nil {
+		t.Fatalf("read old-dir name_lower: %v", err)
+	}
+	if err := udb.Reader().QueryRowContext(ctx, `SELECT name_lower FROM files WHERE id = 'old-file'`).Scan(&fileLower); err != nil {
+		t.Fatalf("read old-file name_lower: %v", err)
+	}
+	if dirLower != "proyectos" || fileLower != "notas.txt" {
+		t.Fatalf("backfilled name_lower = (%q, %q), want (proyectos, notas.txt)", dirLower, fileLower)
 	}
 }

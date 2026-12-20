@@ -403,3 +403,76 @@ func TestNoteListTagFilterExactCountOver2500AccentsAndNoContentColumn(t *testing
 		}
 	}
 }
+
+func TestNoteServiceEnforcesStorageQuotaCreateUpdateAndPurge(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	fileRepo := repository.NewFileRepository(env.db)
+	noteRepo := repository.NewNoteRepository(env.db)
+	storageSvc := NewStorageService(fileRepo, env.blobs, 500, 1024)
+	storageSvc.SetNoteRepository(noteRepo)
+
+	noteSvc := NewNoteService(noteRepo)
+	noteSvc.SetStorageService(storageSvc)
+
+	// 1. Create a 200-byte note -> succeeds and counts toward UsedBytes, NotesBytes, and TextBytes.
+	n1, err := noteSvc.Create(ctx, env.ownerID, CreateNoteInput{
+		Title:   "Nota1",                      // 5 bytes
+		Content: strings.Repeat("a", 195),     // 195 bytes -> total 200 bytes
+	})
+	if err != nil {
+		t.Fatalf("Create n1 (200B): %v", err)
+	}
+
+	stats, err := storageSvc.GetStats(ctx)
+	if err != nil {
+		t.Fatalf("GetStats after n1: %v", err)
+	}
+	if stats.Files.UsedBytes != 200 || stats.Files.NotesBytes != 200 || stats.Categories.TextBytes != 200 {
+		t.Fatalf("unexpected stats after n1: files=%+v cats=%+v", stats.Files, stats.Categories)
+	}
+
+	// 2. Creating a 350-byte note (200 + 350 = 550 > 500) fails with 507 STORAGE_QUOTA_EXCEEDED.
+	var appErr *domain.AppError
+	if _, err := noteSvc.Create(ctx, env.ownerID, CreateNoteInput{
+		Title:   "Grande",
+		Content: strings.Repeat("b", 350),
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != 507 || appErr.Code != domain.ErrCodeStorageQuotaExceeded {
+		t.Fatalf("expected 507 STORAGE_QUOTA_EXCEEDED creating over-quota note, got: %v", err)
+	}
+
+	// 3. Updating n1 so it grows by +350 bytes (total 550 > 500) fails with 507 STORAGE_QUOTA_EXCEEDED.
+	tooBig := strings.Repeat("x", 545)
+	if _, err := noteSvc.Update(ctx, env.ownerID, n1.ID, UpdateNoteInput{Content: &tooBig}); !errors.As(err, &appErr) || appErr.HTTPStatus != 507 || appErr.Code != domain.ErrCodeStorageQuotaExceeded {
+		t.Fatalf("expected 507 STORAGE_QUOTA_EXCEEDED growing note past quota, got: %v", err)
+	}
+
+	// 4. Updating n1 within quota (growing to 450 bytes total) succeeds.
+	fits := strings.Repeat("y", 445)
+	if _, err := noteSvc.Update(ctx, env.ownerID, n1.ID, UpdateNoteInput{Content: &fits}); err != nil {
+		t.Fatalf("Update n1 within quota failed: %v", err)
+	}
+
+	// 5. Soft-deleting n1 keeps its 450 bytes counted until permanently purged.
+	if err := noteSvc.Delete(ctx, env.ownerID, n1.ID); err != nil {
+		t.Fatalf("Delete n1: %v", err)
+	}
+	if _, err := noteSvc.Create(ctx, env.ownerID, CreateNoteInput{
+		Title:   "Otra",
+		Content: strings.Repeat("z", 100),
+	}); !errors.As(err, &appErr) || appErr.HTTPStatus != 507 {
+		t.Fatalf("expected 507 while soft-deleted note still occupies quota, got: %v", err)
+	}
+
+	// 6. Permanently purging n1 frees the 450 bytes so creating a 400-byte note now succeeds.
+	if err := env.trash.PurgeItem(ctx, env.ownerID, "note", n1.ID); err != nil {
+		t.Fatalf("PurgeItem n1: %v", err)
+	}
+	if _, err := noteSvc.Create(ctx, env.ownerID, CreateNoteInput{
+		Title:   "Libre",
+		Content: strings.Repeat("z", 395),
+	}); err != nil {
+		t.Fatalf("Create note after purge failed: %v", err)
+	}
+}

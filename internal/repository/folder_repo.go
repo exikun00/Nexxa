@@ -14,6 +14,86 @@ import (
 	"github.com/exikun00/Nexxa/internal/textnorm"
 )
 
+// MaxFolderDepth is the maximum permitted nesting depth for folders (1 = root folder, 64 = deepest allowed).
+// Enforced atomically inside SQLite Writer transactions on create, move, copy, and restore so recursive
+// CTE queries (bounded at 128 = 2x MaxFolderDepth for legacy safety) can never silently truncate active trees.
+const MaxFolderDepth = 64
+
+func folderDepthLimitError() error {
+	return domain.NewError(
+		http.StatusBadRequest,
+		domain.ErrCodeValidation,
+		"Se alcanzó la profundidad máxima permitida de carpetas (64 niveles).",
+	)
+}
+
+func folderDepthTx(ctx context.Context, tx *sql.Tx, ownerID, folderID string) (int, error) {
+	var depth int
+	err := tx.QueryRowContext(
+		ctx,
+		`WITH RECURSIVE anc(id, parent_id, depth) AS (
+			SELECT id, parent_id, 1
+			FROM folders
+			WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+			UNION ALL
+			SELECT f.id, f.parent_id, a.depth + 1
+			FROM folders f
+			JOIN anc a ON f.id = a.parent_id
+			WHERE f.owner_id = ? AND f.deleted_at IS NULL AND a.depth < 128
+		)
+		SELECT COALESCE(MAX(depth), 0) FROM anc`,
+		folderID, ownerID, ownerID,
+	).Scan(&depth)
+	if err != nil {
+		return 0, fmt.Errorf("compute folder depth: %w", err)
+	}
+	return depth, nil
+}
+
+func activeSubtreeHeightTx(ctx context.Context, tx *sql.Tx, ownerID, rootFolderID string) (int, error) {
+	var height int
+	err := tx.QueryRowContext(
+		ctx,
+		`WITH RECURSIVE sub(id, depth) AS (
+			SELECT id, 0 FROM folders WHERE id = ? AND owner_id = ? AND deleted_at IS NULL
+			UNION ALL
+			SELECT f.id, s.depth + 1
+			FROM folders f
+			JOIN sub s ON f.parent_id = s.id
+			WHERE f.owner_id = ? AND f.deleted_at IS NULL AND s.depth < 128
+		)
+		SELECT COALESCE(MAX(depth), 0) FROM sub`,
+		rootFolderID, ownerID, ownerID,
+	).Scan(&height)
+	if err != nil {
+		return 0, fmt.Errorf("compute active subtree height: %w", err)
+	}
+	return height, nil
+}
+
+func clonedSubtreeHeight(folders []domain.Folder) int {
+	if len(folders) <= 1 {
+		return 0
+	}
+	depthByID := make(map[string]int, len(folders))
+	depthByID[folders[0].ID] = 0
+	maxHeight := 0
+	for i := 1; i < len(folders); i++ {
+		f := folders[i]
+		d := 0
+		if f.ParentID != nil {
+			if pd, ok := depthByID[*f.ParentID]; ok {
+				d = pd + 1
+			}
+		}
+		depthByID[f.ID] = d
+		if d > maxHeight {
+			maxHeight = d
+		}
+	}
+	return maxHeight
+}
+
 // BreadcrumbItem represents one ancestor segment in a folder path.
 type BreadcrumbItem struct {
 	ID   string `json:"id"`
@@ -44,18 +124,15 @@ type SubtreeFileClone struct {
 	IndexBody string
 }
 
-// CreateSubtreeAtomic inserts cloned folders, cloned files, and FTS5 entries inside a single
-// SQLite transaction so CopyFolder never leaves behind partial trees on error or collision.
-// When folders[0].ParentID != nil, verifies inside the Writer transaction that the destination
-// folder is active and (when sourceRootFolderID != "") not a descendant of sourceRootFolderID.
-// If readText is non-nil, it reads each plain-text file body on demand inside the loop so
-// copying large subtrees stays bounded in memory.
+// CreateSubtreeAtomic inserts cloned folders, cloned files, and pre-read FTS5 entries inside a single
+// SQLite Writer transaction (with zero disk I/O inside the transaction) so CopyFolder never leaves behind
+// partial trees on error or collision.
+// Atomically enforces destination liveness, ancestor cycle freedom, and MaxFolderDepth (64).
 func (r *FolderRepository) CreateSubtreeAtomic(
 	ctx context.Context,
 	folders []domain.Folder,
 	files []SubtreeFileClone,
 	sourceRootFolderID string,
-	readText PlainTextReader,
 ) error {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
@@ -63,37 +140,49 @@ func (r *FolderRepository) CreateSubtreeAtomic(
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if len(folders) > 0 && folders[0].ParentID != nil {
-		destParent := *folders[0].ParentID
-		ownerID := folders[0].OwnerID
-		active, err := isFolderActiveTx(ctx, tx, ownerID, destParent)
-		if err != nil {
-			return fmt.Errorf("check destination folder active: %w", err)
-		}
-		if !active {
-			return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
-		}
-		if sourceRootFolderID != "" {
-			isCycle, err := isDescendantTx(ctx, tx, ownerID, destParent, sourceRootFolderID)
+	if len(folders) > 0 {
+		subtreeHeight := clonedSubtreeHeight(folders)
+		if folders[0].ParentID != nil {
+			destParent := *folders[0].ParentID
+			ownerID := folders[0].OwnerID
+			active, err := isFolderActiveTx(ctx, tx, ownerID, destParent)
+			if err != nil {
+				return fmt.Errorf("check destination folder active: %w", err)
+			}
+			if !active {
+				return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta destino no encontrada.")
+			}
+			if sourceRootFolderID != "" {
+				isCycle, err := isDescendantTx(ctx, tx, ownerID, destParent, sourceRootFolderID)
+				if err != nil {
+					return err
+				}
+				if isCycle {
+					return domain.NewError(
+						http.StatusBadRequest,
+						domain.ErrCodeInvalidMoveCycle,
+						"No puedes copiar una carpeta dentro de sí misma o de una de sus subcarpetas.",
+					)
+				}
+			}
+			destDepth, err := folderDepthTx(ctx, tx, ownerID, destParent)
 			if err != nil {
 				return err
 			}
-			if isCycle {
-				return domain.NewError(
-					http.StatusBadRequest,
-					domain.ErrCodeInvalidMoveCycle,
-					"No puedes copiar una carpeta dentro de sí misma o de una de sus subcarpetas.",
-				)
+			if destDepth+1+subtreeHeight > MaxFolderDepth {
+				return folderDepthLimitError()
 			}
+		} else if 1+subtreeHeight > MaxFolderDepth {
+			return folderDepthLimitError()
 		}
 	}
 
 	for _, f := range folders {
 		if _, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			f.ID, f.OwnerID, nullableString(f.ParentID), f.Name, f.NameNormalized,
+			`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, name_lower, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			f.ID, f.OwnerID, nullableString(f.ParentID), f.Name, f.NameNormalized, strings.ToLower(f.Name),
 			domain.FormatTime(f.CreatedAt), domain.FormatTime(f.UpdatedAt),
 		); err != nil {
 			if isUniqueConstraintErr(err) {
@@ -115,9 +204,9 @@ func (r *FolderRepository) CreateSubtreeAtomic(
 		}
 		if _, err := tx.ExecContext(
 			ctx,
-			`INSERT INTO files (id, owner_id, folder_id, name, name_normalized, blob_id, mime_type, size_bytes, sha256, is_plain_text, version, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			fi.ID, fi.OwnerID, nullableString(fi.FolderID), fi.Name, fi.NameNormalized,
+			`INSERT INTO files (id, owner_id, folder_id, name, name_normalized, name_lower, blob_id, mime_type, size_bytes, sha256, is_plain_text, version, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			fi.ID, fi.OwnerID, nullableString(fi.FolderID), fi.Name, fi.NameNormalized, strings.ToLower(fi.Name),
 			fi.BlobID, fi.MimeType, fi.SizeBytes, fi.SHA256, plain, ver,
 			domain.FormatTime(fi.CreatedAt), domain.FormatTime(fi.UpdatedAt),
 		); err != nil {
@@ -126,15 +215,7 @@ func (r *FolderRepository) CreateSubtreeAtomic(
 			}
 			return fmt.Errorf("insert cloned file: %w", err)
 		}
-		body := item.IndexBody
-		if body == "" && readText != nil && fi.IsPlainText {
-			var rerr error
-			body, rerr = readText(fi)
-			if rerr != nil {
-				return rerr
-			}
-		}
-		if err := UpsertSearchIndexTx(ctx, tx, fi.ID, "file", fi.Name, body, ""); err != nil {
+		if err := UpsertSearchIndexTx(ctx, tx, fi.ID, "file", fi.Name, item.IndexBody, ""); err != nil {
 			return err
 		}
 	}
@@ -142,15 +223,15 @@ func (r *FolderRepository) CreateSubtreeAtomic(
 	return tx.Commit()
 }
 
-// Create inserts a new active folder, atomically verifying parent folder liveness inside a Writer
-// transaction when f.ParentID != nil.
+// Create inserts a new active folder, atomically verifying parent folder liveness and MaxFolderDepth (64)
+// inside a Writer transaction when f.ParentID != nil.
 func (r *FolderRepository) Create(ctx context.Context, f domain.Folder) error {
 	if f.ParentID == nil {
 		_, err := r.db.Writer().ExecContext(
 			ctx,
-			`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, created_at, updated_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			f.ID, f.OwnerID, nil, f.Name, f.NameNormalized,
+			`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, name_lower, created_at, updated_at)
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			f.ID, f.OwnerID, nil, f.Name, f.NameNormalized, strings.ToLower(f.Name),
 			domain.FormatTime(f.CreatedAt), domain.FormatTime(f.UpdatedAt),
 		)
 		if err != nil {
@@ -175,12 +256,19 @@ func (r *FolderRepository) Create(ctx context.Context, f domain.Folder) error {
 	if !active {
 		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Carpeta padre no encontrada.")
 	}
+	parentDepth, err := folderDepthTx(ctx, tx, f.OwnerID, *f.ParentID)
+	if err != nil {
+		return err
+	}
+	if parentDepth+1 > MaxFolderDepth {
+		return folderDepthLimitError()
+	}
 
 	if _, err := tx.ExecContext(
 		ctx,
-		`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		f.ID, f.OwnerID, *f.ParentID, f.Name, f.NameNormalized,
+		`INSERT INTO folders (id, owner_id, parent_id, name, name_normalized, name_lower, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.ID, f.OwnerID, *f.ParentID, f.Name, f.NameNormalized, strings.ToLower(f.Name),
 		domain.FormatTime(f.CreatedAt), domain.FormatTime(f.UpdatedAt),
 	); err != nil {
 		if isUniqueConstraintErr(err) {
@@ -231,14 +319,14 @@ func (r *FolderRepository) ListChildren(ctx context.Context, ownerID string, par
 		args = append(args, domain.FormatTime(*filter.DateTo))
 	}
 
-	orderBy := "LOWER(name) ASC"
+	orderBy := "COALESCE(NULLIF(name_lower, ''), LOWER(name)) ASC"
 	switch filter.Sort {
 	case "name_desc":
-		orderBy = "LOWER(name) DESC"
+		orderBy = "COALESCE(NULLIF(name_lower, ''), LOWER(name)) DESC"
 	case "updated_desc":
-		orderBy = "updated_at DESC, LOWER(name) ASC"
+		orderBy = "updated_at DESC, COALESCE(NULLIF(name_lower, ''), LOWER(name)) ASC"
 	case "created_desc":
-		orderBy = "created_at DESC, LOWER(name) ASC"
+		orderBy = "created_at DESC, COALESCE(NULLIF(name_lower, ''), LOWER(name)) ASC"
 	}
 
 	query := `SELECT id, owner_id, parent_id, name, name_normalized, created_at, updated_at, deleted_at, trashed_by_folder_id
@@ -267,7 +355,7 @@ func (r *FolderRepository) ListAllActive(ctx context.Context, ownerID string) ([
 		ctx,
 		`SELECT id, owner_id, parent_id, name, name_normalized, created_at, updated_at, deleted_at, trashed_by_folder_id
 		 FROM folders WHERE owner_id = ? AND deleted_at IS NULL
-		 ORDER BY LOWER(name) ASC`,
+		 ORDER BY COALESCE(NULLIF(name_lower, ''), LOWER(name)) ASC`,
 		ownerID,
 	)
 	if err != nil {
@@ -417,6 +505,17 @@ func (r *FolderRepository) UpdateAtomic(ctx context.Context, ownerID, folderID s
 				"No puedes mover una carpeta dentro de sí misma o de una de sus subcarpetas.",
 			)
 		}
+		newParentDepth, err := folderDepthTx(ctx, tx, ownerID, targetID)
+		if err != nil {
+			return domain.Folder{}, err
+		}
+		subtreeHeight, err := activeSubtreeHeightTx(ctx, tx, ownerID, folderID)
+		if err != nil {
+			return domain.Folder{}, err
+		}
+		if newParentDepth+1+subtreeHeight > MaxFolderDepth {
+			return domain.Folder{}, folderDepthLimitError()
+		}
 		existing.ParentID = &targetID
 	}
 
@@ -424,9 +523,9 @@ func (r *FolderRepository) UpdateAtomic(ctx context.Context, ownerID, folderID s
 	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE folders
-		 SET name = ?, name_normalized = ?, parent_id = ?, updated_at = ?
+		 SET name = ?, name_normalized = ?, name_lower = ?, parent_id = ?, updated_at = ?
 		 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
-		existing.Name, existing.NameNormalized, nullableString(existing.ParentID), domain.FormatTime(existing.UpdatedAt),
+		existing.Name, existing.NameNormalized, strings.ToLower(existing.Name), nullableString(existing.ParentID), domain.FormatTime(existing.UpdatedAt),
 		existing.ID, existing.OwnerID,
 	)
 	if err != nil {
@@ -465,9 +564,9 @@ func (r *FolderRepository) Update(ctx context.Context, f domain.Folder) (domain.
 	res, err := r.db.Writer().ExecContext(
 		ctx,
 		`UPDATE folders
-		 SET name = ?, name_normalized = ?, parent_id = ?, updated_at = ?
+		 SET name = ?, name_normalized = ?, name_lower = ?, parent_id = ?, updated_at = ?
 		 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
-		f.Name, f.NameNormalized, nullableString(f.ParentID), domain.FormatTime(f.UpdatedAt),
+		f.Name, f.NameNormalized, strings.ToLower(f.Name), nullableString(f.ParentID), domain.FormatTime(f.UpdatedAt),
 		f.ID, f.OwnerID,
 	)
 	if err != nil {
@@ -502,7 +601,7 @@ func (r *FolderRepository) ListSubtreeActive(ctx context.Context, ownerID, rootF
 		SELECT f.id, f.owner_id, f.parent_id, f.name, f.name_normalized, f.created_at, f.updated_at, f.deleted_at, f.trashed_by_folder_id
 		FROM folders f
 		JOIN sub s ON f.id = s.id
-		ORDER BY s.depth ASC, LOWER(f.name) ASC`,
+		ORDER BY s.depth ASC, COALESCE(NULLIF(f.name_lower, ''), LOWER(f.name)) ASC`,
 		rootFolderID, ownerID, ownerID,
 	)
 	if err != nil {
@@ -537,7 +636,7 @@ func (r *FolderRepository) ListSubtreeActive(ctx context.Context, ownerID, rootF
 		FROM files fi
 		JOIN sub s ON fi.folder_id = s.id
 		WHERE fi.owner_id = ? AND fi.deleted_at IS NULL
-		ORDER BY LOWER(fi.name) ASC`,
+		ORDER BY COALESCE(NULLIF(fi.name_lower, ''), LOWER(fi.name)) ASC`,
 		rootFolderID, ownerID, ownerID, ownerID,
 	)
 	if err != nil {

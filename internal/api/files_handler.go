@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -288,6 +289,13 @@ func (h *filesHandler) handleUploadFile(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	releaseSlot, err := h.files.AcquireUploadSlot(r.Context())
+	if err != nil {
+		WriteError(w, err)
+		return
+	}
+	defer releaseSlot()
+
 	mr, err := r.MultipartReader()
 	if err != nil {
 		var maxErr *http.MaxBytesError
@@ -333,8 +341,17 @@ func (h *filesHandler) handleUploadFile(w http.ResponseWriter, r *http.Request) 
 
 		switch part.FormName() {
 		case "folder_id":
-			raw, _ := io.ReadAll(io.LimitReader(part, 256))
+			raw, rerr := io.ReadAll(io.LimitReader(part, 256))
 			_ = part.Close()
+			if rerr != nil {
+				var maxErr *http.MaxBytesError
+				if errors.As(rerr, &maxErr) {
+					WriteError(w, domain.NewError(http.StatusRequestEntityTooLarge, domain.ErrCodePayloadTooLarge, "El archivo supera el límite máximo permitido."))
+					return
+				}
+				WriteError(w, domain.NewError(http.StatusBadRequest, domain.ErrCodeValidation, "Error leyendo el campo folder_id del formulario multipart."))
+				return
+			}
 			if s := strings.TrimSpace(string(raw)); s != "" {
 				folderID = &s
 			}
@@ -344,7 +361,7 @@ func (h *filesHandler) handleUploadFile(w http.ResponseWriter, r *http.Request) 
 				continue
 			}
 			filename = part.FileName()
-			s, serr := h.files.StageUpload(part)
+			s, serr := h.files.StageUploadContext(r.Context(), part)
 			_ = part.Close()
 			if serr != nil {
 				var maxErr *http.MaxBytesError
@@ -533,13 +550,13 @@ func (h *filesHandler) handleCreateDownloadTicket(w http.ResponseWriter, r *http
 	}
 	_ = blobFile.Close()
 
-	ticket, _, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID, security.TicketScopeDownload)
+	ticket, expiresAt, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID, security.TicketScopeDownload)
 	if err != nil {
 		WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo emitir el ticket de descarga.", err))
 		return
 	}
 
-	expiresIn := int(h.tickets.TTL().Seconds())
+	expiresIn := int(math.Round(time.Until(expiresAt).Seconds()))
 	if expiresIn < 1 {
 		expiresIn = 1
 	}
@@ -603,13 +620,13 @@ func (h *filesHandler) issuePreviewTicket(w http.ResponseWriter, r *http.Request
 		previewURLFmt = "/api/v1/trash/files/%s/preview?ticket=%s"
 	}
 
-	ticket, _, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID, scope)
+	ticket, expiresAt, err := h.tickets.Issue(ac.UserID, ac.SessionID, file.ID, scope)
 	if err != nil {
 		WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo emitir el ticket de previsualización.", err))
 		return
 	}
 
-	expiresIn := int(h.tickets.TTL().Seconds())
+	expiresIn := int(math.Round(time.Until(expiresAt).Seconds()))
 	if expiresIn < 1 {
 		expiresIn = 1
 	}
@@ -714,8 +731,8 @@ func (h *filesHandler) handleGetFileThumbnail(w http.ResponseWriter, r *http.Req
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("ETag", fmt.Sprintf(`"thumb-%s-v%d"`, content.FileID, content.Version))
 	w.Header().Set("Cache-Control", "private, max-age=3600")
-	if content.MimeType == "image/svg+xml" {
-		w.Header().Set("Content-Security-Policy", "sandbox")
+	if strings.EqualFold(content.MimeType, "image/svg+xml") {
+		w.Header().Set("Content-Security-Policy", previewCSPSVG)
 	}
 
 	http.ServeContent(w, r, content.FileID, content.UpdatedAt, content.File)
@@ -905,6 +922,7 @@ func (h *filesHandler) handleGetTrashedFileContent(w http.ResponseWriter, r *htt
 
 const (
 	previewCSPPDF     = "default-src 'none'; object-src 'self'; frame-ancestors 'self'"
+	previewCSPSVG     = "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'"
 	previewCSPSandbox = "sandbox; frame-ancestors 'self'"
 )
 
@@ -913,8 +931,12 @@ func previewCSP(mimeType string) string {
 	if idx := strings.IndexByte(mimeBase, ';'); idx != -1 {
 		mimeBase = mimeBase[:idx]
 	}
-	if strings.EqualFold(strings.TrimSpace(mimeBase), "application/pdf") {
+	base := strings.TrimSpace(mimeBase)
+	if strings.EqualFold(base, "application/pdf") {
 		return previewCSPPDF
+	}
+	if strings.EqualFold(base, "image/svg+xml") {
+		return previewCSPSVG
 	}
 	return previewCSPSandbox
 }

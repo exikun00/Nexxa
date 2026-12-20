@@ -107,6 +107,33 @@ func (r *NoteRepository) GetByID(ctx context.Context, ownerID, id string) (domai
 	return scanNoteFrom(row)
 }
 
+// GetByteSize returns the UTF-8 byte lengths of title and content for an active note without
+// transferring the full content body out of SQLite.
+func (r *NoteRepository) GetByteSize(ctx context.Context, ownerID, id string) (titleBytes, contentBytes int64, err error) {
+	err = r.db.Reader().QueryRowContext(
+		ctx,
+		`SELECT LENGTH(CAST(title AS BLOB)), LENGTH(CAST(content AS BLOB))
+		 FROM notes WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
+		id, ownerID,
+	).Scan(&titleBytes, &contentBytes)
+	if err != nil {
+		return 0, 0, err
+	}
+	return titleBytes, contentBytes, nil
+}
+
+// TotalBytes returns the total UTF-8 byte size of all notes (active and in Trash) stored in SQLite.
+func (r *NoteRepository) TotalBytes(ctx context.Context) (int64, error) {
+	var total int64
+	if err := r.db.Reader().QueryRowContext(
+		ctx,
+		`SELECT COALESCE(SUM(LENGTH(CAST(title AS BLOB)) + LENGTH(CAST(content AS BLOB))), 0) FROM notes`,
+	).Scan(&total); err != nil {
+		return 0, fmt.Errorf("sum note bytes: %w", err)
+	}
+	return total, nil
+}
+
 // List returns active note summaries matching filter WITHOUT selecting the full content column.
 func (r *NoteRepository) List(ctx context.Context, ownerID string, filter NoteListFilter) ([]domain.Note, int, error) {
 	tx, err := r.db.Reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})

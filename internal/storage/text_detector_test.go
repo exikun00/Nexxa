@@ -72,16 +72,53 @@ func TestValidatePlainTextPayloadAndItemName(t *testing.T) {
 func TestIsPreviewableMIME(t *testing.T) {
 	for _, safe := range []string{
 		"image/png", "image/jpeg", "image/svg+xml",
-		"application/pdf", "audio/mpeg", "video/mp4",
+		"image/bmp", "image/x-icon", "image/vnd.microsoft.icon",
+		"application/pdf", "audio/mpeg", "audio/opus", "audio/aac",
+		"video/mp4", "video/ogg",
 		"font/woff", "font/woff2", "font/ttf", "font/otf",
 	} {
 		if !IsPreviewableMIME(safe) {
 			t.Errorf("expected %q to be previewable", safe)
 		}
 	}
-	for _, unsafeOrUnsupported := range []string{"text/html", "text/html; charset=utf-8", "application/zip", "application/octet-stream"} {
+	for _, unsafeOrUnsupported := range []string{"text/html", "text/html; charset=utf-8", "application/zip", "application/octet-stream", "video/quicktime", "video/x-m4v"} {
 		if IsPreviewableMIME(unsafeOrUnsupported) {
 			t.Errorf("expected %q NOT to be previewable", unsafeOrUnsupported)
+		}
+	}
+}
+
+func TestPreviewableExtensionCatalogAlignment(t *testing.T) {
+	opaqueSample := []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05}
+	for _, tc := range []struct {
+		filename string
+		wantMIME string
+	}{
+		{"bitmap.bmp", "image/bmp"},
+		{"favicon.ico", "image/x-icon"},
+		{"voice.opus", "audio/opus"},
+		{"track.aac", "audio/aac"},
+		{"clip.ogv", "video/ogg"},
+	} {
+		mime, isPlain := DetectMIMEAndPlainText(tc.filename, opaqueSample, true)
+		if isPlain {
+			t.Errorf("%s: expected isPlain=false", tc.filename)
+		}
+		if mime != tc.wantMIME {
+			t.Errorf("%s: mime = %q, want %q", tc.filename, mime, tc.wantMIME)
+		}
+		if !IsPreviewableMIME(mime) {
+			t.Errorf("%s (%q): expected IsPreviewableMIME=true", tc.filename, mime)
+		}
+	}
+
+	for _, nonPreviewable := range []string{"video.mov", "movie.m4v"} {
+		mime, isPlain := DetectMIMEAndPlainText(nonPreviewable, opaqueSample, true)
+		if isPlain {
+			t.Errorf("%s: expected isPlain=false", nonPreviewable)
+		}
+		if IsPreviewableMIME(mime) {
+			t.Errorf("%s (%q): expected IsPreviewableMIME=false", nonPreviewable, mime)
 		}
 	}
 }
