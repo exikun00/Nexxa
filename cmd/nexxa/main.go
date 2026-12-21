@@ -121,6 +121,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	eventHub := service.NewEventHub()
 
 	storageSvc := service.NewStorageService(fileRepo, blobStore, cfg.MaxStorageBytes(), cfg.MaxThumbnailBytes())
+	storageSvc.SetNoteRepository(noteRepo)
 	if _, err := storageSvc.CheckOnStartup(ctx, logger); err != nil {
 		return fmt.Errorf("verify storage quota on startup: %w", err)
 	}
@@ -162,6 +163,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout 
 	trashSvc.SetEventHub(eventHub)
 	noteSvc := service.NewNoteService(noteRepo)
 	noteSvc.SetMaxContentBytes(cfg.MaxNoteBytes())
+	noteSvc.SetStorageService(storageSvc)
 	noteSvc.SetEventHub(eventHub)
 	if _, err := noteSvc.BackfillExcerpts(ctx); err != nil {
 		logger.Warn("backfill note excerpts failed", "error", err)

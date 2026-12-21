@@ -356,7 +356,9 @@ describe('SharesFlow (CreateShareModal, SharesPage & PublicSharePage)', () => {
 
     expect(await screen.findByText(/enlace protegido con contraseña/i)).toBeInTheDocument();
     expect(screen.queryByText('contrato.pdf')).not.toBeInTheDocument();
-    expect(MockEventSource.instances).toHaveLength(1);
+    await waitFor(() => {
+      expect(MockEventSource.instances).toHaveLength(1);
+    });
 
     const pwInput = screen.getByLabelText(/^contraseña$/i);
     await user.type(pwInput, 'mala');
