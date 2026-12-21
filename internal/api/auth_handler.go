@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/exikun00/Nexxa/internal/domain"
+	"github.com/exikun00/Nexxa/internal/security"
 	"github.com/exikun00/Nexxa/internal/service"
 )
 
@@ -24,9 +26,11 @@ const (
 )
 
 type authHandler struct {
-	auth         *service.AuthService
-	cookieSecure string // "auto", "true", "false"
-	trustProxy   bool
+	auth            *service.AuthService
+	tokens          *security.TokenManager
+	cookieSecure    string // "auto", "true", "false"
+	trustProxy      bool
+	ssePingInterval time.Duration
 }
 
 type loginRequest struct {
@@ -179,6 +183,19 @@ func (h *authHandler) serveUserSSE(w http.ResponseWriter, r *http.Request, legac
 		return
 	}
 
+	var tokenExpiresAt time.Time
+	if h.tokens != nil {
+		if rawTok, ok := extractBearerToken(r); ok {
+			if claims, err := h.tokens.ParseAccessToken(rawTok); err == nil && claims.ExpiresAt != nil {
+				tokenExpiresAt = claims.ExpiresAt.Time.UTC()
+			}
+		}
+	}
+	if !tokenExpiresAt.IsZero() && !time.Now().UTC().Before(tokenExpiresAt) {
+		WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Token inválido o expirado."))
+		return
+	}
+
 	familyID, err := h.auth.GetSessionFamilyID(r.Context(), ac.UserID, ac.SessionID)
 	if err != nil {
 		WriteError(w, domain.WrapError(http.StatusInternalServerError, domain.ErrCodeInternalError, "No se pudo verificar la sesión.", err))
@@ -199,6 +216,19 @@ func (h *authHandler) serveUserSSE(w http.ResponseWriter, r *http.Request, legac
 		return
 	}
 
+	var expTimer *time.Timer
+	var expCh <-chan time.Time
+	if !tokenExpiresAt.IsZero() {
+		d := time.Until(tokenExpiresAt)
+		if d <= 0 {
+			WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Token inválido o expirado."))
+			return
+		}
+		expTimer = time.NewTimer(d)
+		defer expTimer.Stop()
+		expCh = expTimer.C
+	}
+
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-cache, no-transform")
 	w.Header().Set("Connection", "keep-alive")
@@ -210,12 +240,27 @@ func (h *authHandler) serveUserSSE(w http.ResponseWriter, r *http.Request, legac
 	}
 	flusher.Flush()
 
-	ticker := time.NewTicker(25 * time.Second)
+	pingInterval := h.ssePingInterval
+	if pingInterval <= 0 {
+		pingInterval = 25 * time.Second
+	}
+	ticker := time.NewTicker(pingInterval)
 	defer ticker.Stop()
+
+	emitExpired := func() {
+		if !legacyRevokeOnly {
+			if _, err := io.WriteString(w, "event: auth.expired\ndata: {\"reason\":\"token_expired\"}\n\n"); err == nil {
+				flusher.Flush()
+			}
+		}
+	}
 
 	for {
 		select {
 		case <-r.Context().Done():
+			return
+		case <-expCh:
+			emitExpired()
 			return
 		case ev, open := <-ch:
 			if !open {
@@ -240,12 +285,51 @@ func (h *authHandler) serveUserSSE(w http.ResponseWriter, r *http.Request, legac
 				return
 			}
 		case <-ticker.C:
+			if !tokenExpiresAt.IsZero() && !time.Now().UTC().Before(tokenExpiresAt) {
+				emitExpired()
+				return
+			}
+			active, err := h.auth.IsSessionActive(r.Context(), ac.UserID, ac.SessionID)
+			if err != nil {
+				slog.WarnContext(r.Context(), "closing user SSE stream after session revalidation error",
+					"user_id", ac.UserID,
+					"session_id", ac.SessionID,
+					"error", err,
+				)
+				return
+			}
+			if !active {
+				evName := "session.revoked"
+				if legacyRevokeOnly {
+					evName = "revoked"
+				}
+				if _, werr := fmt.Fprintf(w, "event: %s\ndata: {\"reason\":\"session_expired\"}\n\n", evName); werr == nil {
+					flusher.Flush()
+				}
+				return
+			}
 			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
 				return
 			}
 			flusher.Flush()
 		}
 	}
+}
+
+func extractBearerToken(r *http.Request) (string, bool) {
+	rawHeader := strings.TrimSpace(r.Header.Get("Authorization"))
+	if rawHeader == "" {
+		return "", false
+	}
+	parts := strings.SplitN(rawHeader, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return "", false
+	}
+	tok := strings.TrimSpace(parts[1])
+	if tok == "" {
+		return "", false
+	}
+	return tok, true
 }
 
 func (h *authHandler) handleUpdateCredentials(w http.ResponseWriter, r *http.Request) {
@@ -371,7 +455,7 @@ func (h *authHandler) writeAuthTokenResponse(w http.ResponseWriter, r *http.Requ
 				MaxAge:   refreshCookieMaxAge,
 				HttpOnly: true,
 				Secure:   h.shouldSetSecureCookie(r),
-				SameSite: http.SameSiteLaxMode,
+				SameSite: http.SameSiteStrictMode,
 			})
 		}
 	} else {
@@ -394,7 +478,7 @@ func (h *authHandler) clearRefreshCookie(w http.ResponseWriter, r *http.Request)
 		MaxAge:   -1,
 		HttpOnly: true,
 		Secure:   h.shouldSetSecureCookie(r),
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 	})
 }
 

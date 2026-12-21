@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"runtime/debug"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5/middleware"
@@ -109,7 +108,7 @@ func CORS(allowedOrigins []string) func(http.Handler) http.Handler {
 			if origin != "" && slices.Contains(allowedOrigins, origin) {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Share-Unlock-Token")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match, X-Share-Unlock-Token, X-Share-Unlock")
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				if r.Method == http.MethodOptions {
 					w.WriteHeader(http.StatusNoContent)
@@ -195,20 +194,28 @@ func JSONRecoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 	}
 }
 
-const defaultJSONReadDeadline = 15 * time.Second
+const (
+	defaultJSONReadDeadline   = 15 * time.Second
+	defaultUploadReadDeadline = 30 * time.Minute
+)
 
-// RequestReadDeadline applies a defensive read deadline to non-streaming body requests
-// (skipping SSE streams and multipart uploads) when supported by the ResponseWriter,
-// and clears the deadline before returning so keep-alive connections are unaffected.
+// RequestReadDeadline applies a defensive read deadline to body-bearing requests
+// when supported by the ResponseWriter, and clears the deadline before returning
+// so keep-alive connections are unaffected.
+//
+// Never exempts based on Content-Type (which would allow Slowloris attacks via
+// spoofed multipart/ headers on unauthenticated routes). Only the exact upload
+// endpoint POST /api/v1/files/upload receives the extended upload read deadline
+// (defaultUploadReadDeadline = 30m).
 func RequestReadDeadline(timeout time.Duration) func(http.Handler) http.Handler {
 	if timeout <= 0 {
 		timeout = defaultJSONReadDeadline
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if shouldApplyJSONReadDeadline(r) {
+			if deadline, ok := readDeadlineForRequest(r, timeout); ok {
 				rc := http.NewResponseController(w)
-				if err := rc.SetReadDeadline(time.Now().Add(timeout)); err == nil {
+				if err := rc.SetReadDeadline(time.Now().Add(deadline)); err == nil {
 					defer func() {
 						_ = rc.SetReadDeadline(time.Time{})
 					}()
@@ -219,18 +226,14 @@ func RequestReadDeadline(timeout time.Duration) func(http.Handler) http.Handler 
 	}
 }
 
-func shouldApplyJSONReadDeadline(r *http.Request) bool {
+func readDeadlineForRequest(r *http.Request, defaultTimeout time.Duration) (time.Duration, bool) {
 	switch r.Method {
 	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
 	default:
-		return false
+		return 0, false
 	}
-	if r.URL.Path == "/api/v1/files/upload" {
-		return false
+	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/files/upload" {
+		return defaultUploadReadDeadline, true
 	}
-	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
-	if strings.HasPrefix(ct, "multipart/") {
-		return false
-	}
-	return true
+	return defaultTimeout, true
 }

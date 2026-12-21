@@ -25,30 +25,35 @@ type HealthChecker interface {
 // ServerConfig configures the HTTP router, baseline middlewares, and service dependencies.
 type ServerConfig struct {
 	Version            string
-	TrustProxy         bool
-	TrustedProxies     []string
-	CookieSecure       string
-	CORSOrigins        []string
-	Logger             *slog.Logger
-	DB                 HealthChecker
-	StartTime          time.Time
-	StaticFS           fs.FS
-	AuthService        *service.AuthService
-	FileService        *service.FileService
-	TrashService       *service.TrashService
-	NoteService        *service.NoteService
-	SearchService      *service.SearchService
-	ShareService       *service.ShareService
-	StorageService     *service.StorageService
-	ThumbnailManager   *thumbnails.Manager
-	EventHub           *service.EventHub
-	TokenManager       *security.TokenManager
-	LoginLimiter          *security.RateLimiter
-	RefreshLimiter        *security.RateLimiter
-	CredentialsLimiter    *security.RateLimiter
-	ShareUnlockIPLimiter  *security.RateLimiter
-	ShareUnlockLimiter    *security.RateLimiter
-	DownloadTicketStore   *security.DownloadTicketStore
+	TrustProxy              bool
+	TrustedProxies          []string
+	ExposeOpenAPI           bool
+	CookieSecure            string
+	CORSOrigins             []string
+	Logger                  *slog.Logger
+	DB                      HealthChecker
+	StartTime               time.Time
+	StaticFS                fs.FS
+	AuthService             *service.AuthService
+	FileService             *service.FileService
+	TrashService            *service.TrashService
+	NoteService             *service.NoteService
+	SearchService           *service.SearchService
+	ShareService            *service.ShareService
+	StorageService          *service.StorageService
+	ThumbnailManager        *thumbnails.Manager
+	EventHub                *service.EventHub
+	TokenManager            *security.TokenManager
+	LoginLimiter            *security.RateLimiter
+	RefreshLimiter          *security.RateLimiter
+	CredentialsLimiter      *security.RateLimiter
+	ShareInspectLimiter     *security.RateLimiter
+	ShareDownloadLimiter    *security.RateLimiter
+	ShareUnlockIPLimiter    *security.RateLimiter
+	ShareUnlockLimiter      *security.RateLimiter
+	MaxConcurrentPublicZIPs int
+	SSEPingInterval         time.Duration
+	DownloadTicketStore     *security.DownloadTicketStore
 }
 
 // HealthResponse is the payload returned by GET /api/v1/health.
@@ -122,10 +127,26 @@ func NewRouter(cfg ServerConfig) chi.Router {
 
 	r.Route("/api/v1", func(r chi.Router) {
 		r.Get("/health", handleHealth(cfg))
-		r.Get("/openapi.yaml", handleOpenAPISpec)
+		if cfg.ExposeOpenAPI {
+			r.Get("/openapi.yaml", handleOpenAPISpec)
+		} else if cfg.TokenManager != nil {
+			r.With(RequireAuth(cfg.TokenManager, cfg.AuthService)).Get("/openapi.yaml", handleOpenAPISpec)
+		} else {
+			r.Get("/openapi.yaml", func(w http.ResponseWriter, _ *http.Request) {
+				WriteError(w, domain.NewError(http.StatusUnauthorized, domain.ErrCodeUnauthorized, "Token de autenticación requerido."))
+			})
+		}
 
 		// Public share endpoints (no user auth required)
 		if cfg.ShareService != nil {
+			inspectLimiter := cfg.ShareInspectLimiter
+			if inspectLimiter == nil {
+				inspectLimiter = security.NewRateLimiter(60, time.Minute)
+			}
+			downloadLimiter := cfg.ShareDownloadLimiter
+			if downloadLimiter == nil {
+				downloadLimiter = security.NewRateLimiter(20, time.Minute)
+			}
 			unlockIPLimiter := cfg.ShareUnlockIPLimiter
 			if unlockIPLimiter == nil {
 				unlockIPLimiter = security.NewRateLimiter(20, time.Minute)
@@ -134,14 +155,22 @@ func NewRouter(cfg ServerConfig) chi.Router {
 			if unlockLimiter == nil {
 				unlockLimiter = security.NewRateLimiter(5, time.Minute)
 			}
-			sh := &shareHandler{
-				shares:       cfg.ShareService,
-				hub:          cfg.EventHub,
-				cookieSecure: cfg.CookieSecure,
-				trustProxy:   cfg.TrustProxy,
-				logger:       cfg.Logger,
+			maxPublicZIPs := cfg.MaxConcurrentPublicZIPs
+			if maxPublicZIPs <= 0 {
+				maxPublicZIPs = defaultMaxConcurrentPublicZIPs
 			}
-			r.Get("/public/shares/{token}", sh.handleInspectPublicShare)
+			sh := &shareHandler{
+				shares:          cfg.ShareService,
+				hub:             cfg.EventHub,
+				cookieSecure:    cfg.CookieSecure,
+				trustProxy:      cfg.TrustProxy,
+				logger:          cfg.Logger,
+				zipSem:          make(chan struct{}, maxPublicZIPs),
+				ssePingInterval: cfg.SSEPingInterval,
+			}
+			r.With(RateLimitMiddleware(inspectLimiter, func(r *http.Request) string {
+				return "share_inspect:" + rateLimitIPKey(clientIP(r))
+			})).Get("/public/shares/{token}", sh.handleInspectPublicShare)
 			r.Get("/public/shares/{token}/events", sh.handlePublicShareEvents)
 			r.With(
 				RateLimitMiddleware(unlockIPLimiter, func(r *http.Request) string {
@@ -151,7 +180,9 @@ func NewRouter(cfg ServerConfig) chi.Router {
 					return "share_unlock:" + rateLimitIPKey(clientIP(r)) + ":" + chi.URLParam(r, "token")
 				}),
 			).Post("/public/shares/{token}/unlock", sh.handleUnlockPublicShare)
-			r.Get("/public/shares/{token}/download", sh.handleDownloadPublicShare)
+			r.With(RateLimitMiddleware(downloadLimiter, func(r *http.Request) string {
+				return "share_download:" + rateLimitIPKey(clientIP(r))
+			})).Get("/public/shares/{token}/download", sh.handleDownloadPublicShare)
 		}
 
 		if cfg.AuthService != nil && cfg.TokenManager != nil {
@@ -165,9 +196,11 @@ func NewRouter(cfg ServerConfig) chi.Router {
 			}
 
 			ah := &authHandler{
-				auth:         cfg.AuthService,
-				cookieSecure: cfg.CookieSecure,
-				trustProxy:   cfg.TrustProxy,
+				auth:            cfg.AuthService,
+				tokens:          cfg.TokenManager,
+				cookieSecure:    cfg.CookieSecure,
+				trustProxy:      cfg.TrustProxy,
+				ssePingInterval: cfg.SSEPingInterval,
 			}
 
 			// Public auth endpoints

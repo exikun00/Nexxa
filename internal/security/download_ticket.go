@@ -7,8 +7,12 @@ import (
 )
 
 const (
-	// DefaultDownloadTicketTTL is the short lifetime for reusable streaming tickets.
+	// DefaultDownloadTicketTTL is the short lifetime for reusable download streaming tickets.
 	DefaultDownloadTicketTTL = 60 * time.Second
+	// DefaultPreviewTicketTTL is the lifetime for reusable preview streaming tickets
+	// (long enough for PDF range requests and audio/video seeking while still immediately
+	// revocable on session logout).
+	DefaultPreviewTicketTTL = 15 * time.Minute
 	// DefaultDownloadTicketMaxEntries bounds in-memory ticket storage against unbounded growth.
 	DefaultDownloadTicketMaxEntries = 10000
 	downloadTicketEntropyBytes      = 32
@@ -101,7 +105,11 @@ func (s *DownloadTicketStore) Issue(userID, sessionID, fileID, scope string) (ti
 	defer s.mu.Unlock()
 
 	now := s.nowFn().UTC()
-	expiresAt = now.Add(s.ttl)
+	effectiveTTL := s.ttl
+	if (scope == TicketScopePreview || scope == TicketScopeTrashPreview) && s.ttl == DefaultDownloadTicketTTL {
+		effectiveTTL = DefaultPreviewTicketTTL
+	}
+	expiresAt = now.Add(effectiveTTL)
 
 	s.ops++
 	if s.ops%256 == 0 {

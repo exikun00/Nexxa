@@ -130,8 +130,8 @@ func TestWebLoginCookieRefreshAndPasswordChangeEnforcement(t *testing.T) {
 			refreshCookie = c
 		}
 	}
-	if refreshCookie == nil || !refreshCookie.HttpOnly || refreshCookie.Path != refreshCookiePath {
-		t.Fatalf("expected HttpOnly refresh cookie at %s, got: %+v", refreshCookiePath, refreshCookie)
+	if refreshCookie == nil || !refreshCookie.HttpOnly || refreshCookie.Path != refreshCookiePath || refreshCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected HttpOnly SameSite=Strict refresh cookie at %s, got: %+v", refreshCookiePath, refreshCookie)
 	}
 
 	// 2. While must_change_password=true, /account/preferences must return 403 PASSWORD_CHANGE_REQUIRED.
@@ -203,10 +203,19 @@ func TestWebLoginCookieRefreshAndPasswordChangeEnforcement(t *testing.T) {
 		t.Errorf("persisted preferences = (%s, %s), want (periwinkle, dark)", profile.ThemeColor, profile.ThemeMode)
 	}
 
-	// 7. Logout revokes session and clears cookie.
+	// 7. Logout revokes session and clears cookie with SameSite=Strict.
 	logoutRec := doJSONReq(t, router, http.MethodPost, "/api/v1/auth/logout", nil, credResp.AccessToken)
 	if logoutRec.Code != http.StatusNoContent {
 		t.Fatalf("logout status = %d, want 204", logoutRec.Code)
+	}
+	var clearedCookie *http.Cookie
+	for _, c := range logoutRec.Result().Cookies() {
+		if c.Name == refreshCookieName {
+			clearedCookie = c
+		}
+	}
+	if clearedCookie == nil || clearedCookie.MaxAge >= 0 || clearedCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected cleared SameSite=Strict refresh cookie on logout, got: %+v", clearedCookie)
 	}
 }
 
@@ -884,4 +893,210 @@ func TestServeUserSSEEmitsStreamEvicted(t *testing.T) {
 	if !strings.Contains(got, "event: stream.evicted") || !strings.Contains(got, `"too_many_connections"`) {
 		t.Fatalf("expected stream.evicted event with too_many_connections, got:\n%s", got)
 	}
+}
+
+func TestRequestReadDeadlineNotBypassedByMultipartContentType(t *testing.T) {
+	// Unit check: only exact POST /api/v1/files/upload receives the upload read deadline.
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", nil)
+	loginReq.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	if d, ok := readDeadlineForRequest(loginReq, 15*time.Second); !ok || d != 15*time.Second {
+		t.Fatalf("login multipart deadline = (%v, %v), want (15s, true)", d, ok)
+	}
+
+	uploadReq := httptest.NewRequest(http.MethodPost, "/api/v1/files/upload", nil)
+	uploadReq.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+	if d, ok := readDeadlineForRequest(uploadReq, 15*time.Second); !ok || d != defaultUploadReadDeadline {
+		t.Fatalf("upload deadline = (%v, %v), want (%v, true)", d, ok, defaultUploadReadDeadline)
+	}
+
+	// Real HTTP Slowloris test: sending Content-Type: multipart/form-data to /api/v1/auth/login
+	// MUST still hit the strict read deadline and return 400 promptly.
+	r := chi.NewRouter()
+	r.Use(RequestLogger(discardLogger()))
+	r.Use(JSONRecoverer(discardLogger()))
+	r.Use(RequestReadDeadline(80 * time.Millisecond))
+	r.Post("/api/v1/auth/login", func(w http.ResponseWriter, req *http.Request) {
+		var dst loginRequest
+		if err := decodeJSON(req, &dst); err != nil {
+			WriteError(w, err)
+			return
+		}
+		WriteJSON(w, http.StatusOK, dst)
+	})
+
+	ts := httptest.NewServer(r)
+	defer ts.Close()
+
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	go func() {
+		_, _ = pw.Write([]byte(`{"username":"admin"`))
+		// Stall intentionally without closing pw.
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/login", pr)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Content-Type", "multipart/form-data; boundary=slowloris")
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	start := time.Now()
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("slow multipart login request failed: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("slow multipart login status = %d, want 400", resp.StatusCode)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("slow multipart login took %v, expected prompt deadline enforcement", elapsed)
+	}
+}
+
+func TestServeUserSSEClosesOnTokenAndSessionExpiration(t *testing.T) {
+	t.Run("closes on JWT expiration", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+		if err != nil {
+			t.Fatalf("database.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if err := db.Migrate(ctx); err != nil {
+			t.Fatalf("db.Migrate: %v", err)
+		}
+
+		hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+		// JWT NumericDate has 1-second resolution; use 2s TTL so initial connect succeeds
+		// reliably across sub-second boundaries and expires promptly in the test.
+		tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 2*time.Second)
+		if err != nil {
+			t.Fatalf("NewTokenManager: %v", err)
+		}
+		authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+		_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+		if err != nil {
+			t.Fatalf("BootstrapAdmin: %v", err)
+		}
+		loginRes, err := authSvc.Login(ctx, service.LoginInput{
+			Username:   "admin",
+			Password:   tempPass,
+			ClientType: domain.ClientTypeMobile,
+		})
+		if err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+
+		router := NewRouter(ServerConfig{
+			Version:         "1.0.0-test",
+			CookieSecure:    "false",
+			Logger:          discardLogger(),
+			DB:              db,
+			AuthService:     authSvc,
+			TokenManager:    tm,
+			SSEPingInterval: 100 * time.Millisecond,
+		})
+		ts := httptest.NewServer(router)
+		defer ts.Close()
+
+		reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+		req.Header.Set("Authorization", "Bearer "+loginRes.AccessToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("SSE connect: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("SSE status = %d, want 200", resp.StatusCode)
+		}
+
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read SSE until close: %v", err)
+		}
+		got := string(body)
+		if !strings.Contains(got, "event: connected") || !strings.Contains(got, "event: auth.expired") {
+			t.Fatalf("expected connected + auth.expired before EOF, got:\n%s", got)
+		}
+	})
+
+	t.Run("closes on DB session expiry without explicit revoke event", func(t *testing.T) {
+		ctx := context.Background()
+		db, err := database.Open(ctx, filepath.Join(t.TempDir(), "nexxa.db"))
+		if err != nil {
+			t.Fatalf("database.Open: %v", err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		if err := db.Migrate(ctx); err != nil {
+			t.Fatalf("db.Migrate: %v", err)
+		}
+
+		hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+		tm, err := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+		if err != nil {
+			t.Fatalf("NewTokenManager: %v", err)
+		}
+		authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+		_, tempPass, err := authSvc.BootstrapAdmin(ctx)
+		if err != nil {
+			t.Fatalf("BootstrapAdmin: %v", err)
+		}
+		loginRes, err := authSvc.Login(ctx, service.LoginInput{
+			Username:   "admin",
+			Password:   tempPass,
+			ClientType: domain.ClientTypeMobile,
+		})
+		if err != nil {
+			t.Fatalf("Login: %v", err)
+		}
+		claims, err := tm.ParseAccessToken(loginRes.AccessToken)
+		if err != nil {
+			t.Fatalf("ParseAccessToken: %v", err)
+		}
+
+		router := NewRouter(ServerConfig{
+			Version:         "1.0.0-test",
+			CookieSecure:    "false",
+			Logger:          discardLogger(),
+			DB:              db,
+			AuthService:     authSvc,
+			TokenManager:    tm,
+			SSEPingInterval: 50 * time.Millisecond,
+		})
+		ts := httptest.NewServer(router)
+		defer ts.Close()
+
+		reqCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+		req.Header.Set("Authorization", "Bearer "+loginRes.AccessToken)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("SSE connect: %v", err)
+		}
+		defer resp.Body.Close()
+
+		reader := bufio.NewReader(resp.Body)
+		if ev, _ := readSSEEvent(t, reader); ev != "connected" {
+			t.Fatalf("expected connected event, got %q", ev)
+		}
+
+		// Expire the session in SQLite directly (simulating natural expires_at passage with no hub push).
+		past := domain.FormatTime(time.Now().UTC().Add(-time.Minute))
+		if _, err := db.Writer().ExecContext(ctx, `UPDATE sessions SET expires_at = ? WHERE id = ?`, past, claims.SessionID); err != nil {
+			t.Fatalf("expire session in DB: %v", err)
+		}
+
+		rest, err := io.ReadAll(reader)
+		if err != nil {
+			t.Fatalf("read SSE after session expiry: %v", err)
+		}
+		if !strings.Contains(string(rest), "event: session.revoked") {
+			t.Fatalf("expected session.revoked on expired DB session before EOF, got:\n%s", string(rest))
+		}
+	})
 }

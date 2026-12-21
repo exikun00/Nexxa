@@ -28,15 +28,20 @@ const (
 	DefaultTrashRetentionDays = 30
 	DefaultCookieSecure       = "auto"
 	DefaultTrustProxy         = false
+	DefaultExposeOpenAPI      = false
 	DefaultLogLevel           = "info"
 )
 
 const (
 	bytesPerMiB = 1024 * 1024
 	bytesPerGiB = 1024 * 1024 * 1024
-	maxGiBValue = float64(math.MaxInt64) / float64(bytesPerGiB)
-	maxMiBValue = float64(math.MaxInt64) / float64(bytesPerMiB)
-	maxInt64MiB = math.MaxInt64 / bytesPerMiB
+	// maxSafeQuotaBytes caps byte quotas at 1 PiB (2^50 bytes), well below both
+	// math.MaxInt64/2 and the 2^53 exact-integer precision boundary of float64,
+	// preventing float64->int64 overflow or negative wraparound.
+	maxSafeQuotaBytes = int64(1) << 50
+	maxGiBValue       = float64(maxSafeQuotaBytes) / float64(bytesPerGiB)
+	maxMiBValue       = float64(maxSafeQuotaBytes) / float64(bytesPerMiB)
+	maxInt64MiB       = maxSafeQuotaBytes / bytesPerMiB
 )
 
 var supportedLocales = map[string]bool{
@@ -66,6 +71,7 @@ type Config struct {
 	CookieSecure       string
 	TrustProxy         bool
 	TrustedProxies     []string
+	ExposeOpenAPI      bool
 	LogLevel           string
 	CORSOrigins        []string
 	ShowVersion        bool
@@ -99,6 +105,7 @@ func LoadWithOutput(args []string, getenv func(string) string, out io.Writer) (C
 		TrashRetentionDays: DefaultTrashRetentionDays,
 		CookieSecure:       DefaultCookieSecure,
 		TrustProxy:         DefaultTrustProxy,
+		ExposeOpenAPI:      DefaultExposeOpenAPI,
 		LogLevel:           DefaultLogLevel,
 	}
 
@@ -173,6 +180,13 @@ func LoadWithOutput(args []string, getenv func(string) string, out io.Writer) (C
 		}
 		cfg.TrustProxy = b
 	}
+	if v := strings.TrimSpace(getenv("NEXXA_EXPOSE_OPENAPI")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid NEXXA_EXPOSE_OPENAPI %q: %w", v, err)
+		}
+		cfg.ExposeOpenAPI = b
+	}
 	if v := strings.TrimSpace(getenv("NEXXA_LOG_LEVEL")); v != "" {
 		cfg.LogLevel = strings.ToLower(v)
 	}
@@ -201,6 +215,7 @@ func LoadWithOutput(args []string, getenv func(string) string, out io.Writer) (C
 	fs.StringVar(&cfg.CookieSecure, "cookie-secure", cfg.CookieSecure, "Cookie Secure flag: auto, true, or false")
 	fs.BoolVar(&cfg.TrustProxy, "trust-proxy", cfg.TrustProxy, "Trust X-Forwarded-* headers from reverse proxy")
 	fs.StringVar(&trustedProxiesRaw, "trusted-proxies", trustedProxiesRaw, "Comma-separated trusted reverse proxy IPs or CIDRs (requires --trust-proxy)")
+	fs.BoolVar(&cfg.ExposeOpenAPI, "expose-openapi", cfg.ExposeOpenAPI, "Expose /api/v1/openapi.yaml without authentication")
 	fs.StringVar(&cfg.LogLevel, "log-level", cfg.LogLevel, "Log level: debug, info, warn, error")
 	fs.StringVar(&corsRaw, "cors-origins", corsRaw, "Comma-separated allowed CORS origins")
 	fs.BoolVar(&cfg.ShowVersion, "version", false, "Print version, author, license, and repository information and exit")
@@ -245,20 +260,20 @@ func (c Config) Validate() error {
 	if c.JWTSecret != "" && len(c.JWTSecret) < 32 {
 		return errors.New("jwt-secret must be at least 32 bytes when explicitly configured")
 	}
-	if c.MaxUploadMB <= 0 || c.MaxUploadMB > maxInt64MiB {
+	if c.MaxUploadMB <= 0 || c.MaxUploadMB > maxInt64MiB || c.MaxUploadBytes() <= 0 {
 		return fmt.Errorf("max-upload-mb must be between 1 and %d, got %d", maxInt64MiB, c.MaxUploadMB)
 	}
-	if c.MaxTextEditMB <= 0 || c.MaxTextEditMB > maxInt64MiB {
+	if c.MaxTextEditMB <= 0 || c.MaxTextEditMB > maxInt64MiB || c.MaxTextEditBytes() <= 0 {
 		return fmt.Errorf("max-text-edit-mb must be between 1 and %d, got %d", maxInt64MiB, c.MaxTextEditMB)
 	}
-	if math.IsNaN(c.MaxStorageGB) || math.IsInf(c.MaxStorageGB, 0) || c.MaxStorageGB < 0 || c.MaxStorageGB > maxGiBValue {
-		return fmt.Errorf("max-storage-gb must be >= 0, got %v", c.MaxStorageGB)
+	if storageBytes, ok := safeFloatToBytes(c.MaxStorageGB, bytesPerGiB, maxGiBValue); !ok || (c.MaxStorageGB > 0 && storageBytes <= 0) {
+		return fmt.Errorf("max-storage-gb must be between 0 and %.0f, got %v", maxGiBValue, c.MaxStorageGB)
 	}
-	if math.IsNaN(c.MaxThumbnailMB) || math.IsInf(c.MaxThumbnailMB, 0) || c.MaxThumbnailMB < 0 || c.MaxThumbnailMB > maxMiBValue {
-		return fmt.Errorf("max-thumbnail-mb must be >= 0, got %v", c.MaxThumbnailMB)
+	if thumbBytes, ok := safeFloatToBytes(c.MaxThumbnailMB, bytesPerMiB, maxMiBValue); !ok || (c.MaxThumbnailMB > 0 && thumbBytes <= 0) {
+		return fmt.Errorf("max-thumbnail-mb must be between 0 and %.0f, got %v", maxMiBValue, c.MaxThumbnailMB)
 	}
-	if math.IsNaN(c.MaxNoteMB) || math.IsInf(c.MaxNoteMB, 0) || c.MaxNoteMB <= 0 || c.MaxNoteMB > maxMiBValue {
-		return fmt.Errorf("max-note-mb must be greater than 0, got %v", c.MaxNoteMB)
+	if noteBytes, ok := safeFloatToBytes(c.MaxNoteMB, bytesPerMiB, maxMiBValue); !ok || c.MaxNoteMB <= 0 || noteBytes <= 0 {
+		return fmt.Errorf("max-note-mb must be greater than 0 and <= %.0f, got %v", maxMiBValue, c.MaxNoteMB)
 	}
 	if !IsSupportedLocale(c.DefaultLocale) {
 		return fmt.Errorf("default-locale %q is not a supported locale", c.DefaultLocale)
@@ -307,38 +322,72 @@ func (c Config) ThumbnailsDir() string {
 	return filepath.Join(c.DataDir, "thumbnails")
 }
 
-// MaxUploadBytes returns MaxUploadMB in bytes.
+// MaxUploadBytes returns MaxUploadMB in bytes, clamped safely to [0, maxSafeQuotaBytes].
 func (c Config) MaxUploadBytes() int64 {
+	if c.MaxUploadMB <= 0 {
+		return 0
+	}
+	if c.MaxUploadMB >= maxInt64MiB {
+		return maxSafeQuotaBytes
+	}
 	return c.MaxUploadMB * bytesPerMiB
 }
 
-// MaxTextEditBytes returns MaxTextEditMB in bytes.
+// MaxTextEditBytes returns MaxTextEditMB in bytes, clamped safely to [0, maxSafeQuotaBytes].
 func (c Config) MaxTextEditBytes() int64 {
+	if c.MaxTextEditMB <= 0 {
+		return 0
+	}
+	if c.MaxTextEditMB >= maxInt64MiB {
+		return maxSafeQuotaBytes
+	}
 	return c.MaxTextEditMB * bytesPerMiB
 }
 
-// MaxStorageBytes returns MaxStorageGB converted to bytes (GiB).
+// MaxStorageBytes returns MaxStorageGB converted to bytes (GiB), never negative or overflowing int64.
 func (c Config) MaxStorageBytes() int64 {
-	if c.MaxStorageGB <= 0 {
-		return 0
-	}
-	return int64(math.Round(c.MaxStorageGB * float64(bytesPerGiB)))
+	return clampFloatToBytes(c.MaxStorageGB, bytesPerGiB, maxGiBValue)
 }
 
-// MaxThumbnailBytes returns MaxThumbnailMB converted to bytes (MiB).
+// MaxThumbnailBytes returns MaxThumbnailMB converted to bytes (MiB), never negative or overflowing int64.
 func (c Config) MaxThumbnailBytes() int64 {
-	if c.MaxThumbnailMB <= 0 {
-		return 0
-	}
-	return int64(math.Round(c.MaxThumbnailMB * float64(bytesPerMiB)))
+	return clampFloatToBytes(c.MaxThumbnailMB, bytesPerMiB, maxMiBValue)
 }
 
-// MaxNoteBytes returns MaxNoteMB converted to bytes (MiB).
+// MaxNoteBytes returns MaxNoteMB converted to bytes (MiB), never negative or overflowing int64.
 func (c Config) MaxNoteBytes() int64 {
-	if c.MaxNoteMB <= 0 {
+	return clampFloatToBytes(c.MaxNoteMB, bytesPerMiB, maxMiBValue)
+}
+
+func safeFloatToBytes(val float64, unit int64, maxVal float64) (int64, bool) {
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < 0 || val > maxVal {
+		return 0, false
+	}
+	if val == 0 {
+		return 0, true
+	}
+	scaled := math.Round(val * float64(unit))
+	if math.IsNaN(scaled) || math.IsInf(scaled, 0) || scaled < 0 || scaled > float64(maxSafeQuotaBytes) {
+		return 0, false
+	}
+	return int64(scaled), true
+}
+
+func clampFloatToBytes(val float64, unit int64, maxVal float64) int64 {
+	if math.IsNaN(val) || val <= 0 {
 		return 0
 	}
-	return int64(math.Round(c.MaxNoteMB * float64(bytesPerMiB)))
+	if math.IsInf(val, 1) || val >= maxVal {
+		return maxSafeQuotaBytes
+	}
+	scaled := math.Round(val * float64(unit))
+	if math.IsNaN(scaled) || scaled <= 0 {
+		return 0
+	}
+	if math.IsInf(scaled, 1) || scaled >= float64(maxSafeQuotaBytes) {
+		return maxSafeQuotaBytes
+	}
+	return int64(scaled)
 }
 
 // SlogLevel converts LogLevel into a slog.Level.

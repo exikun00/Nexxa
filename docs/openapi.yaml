@@ -1348,16 +1348,19 @@ paths:
       description: |
         Si el enlace tiene `max_downloads`, la descarga cuenta atómicamente y deshabilita `Range` (`Accept-Ranges: none`)
         para evitar evasión de cuota; los enlaces sin límite conservan soporte completo de `Range` (`206`).
+        Para enlaces protegidos por contraseña, el token efímero debe enviarse únicamente mediante la cookie `HttpOnly`
+        `nexxa_share_unlock` o la cabecera `X-Share-Unlock-Token` (no por query string).
       security: []
       parameters:
         - name: token
           in: path
           required: true
           schema: { type: string }
-        - name: unlock
-          in: query
+        - name: X-Share-Unlock-Token
+          in: header
+          required: false
           schema: { type: string }
-          description: Token efímero si el enlace requiere contraseña (también aceptado vía header X-Share-Unlock-Token o cookie)
+          description: Token efímero si el enlace requiere contraseña (alternativamente se usa automáticamente la cookie HttpOnly nexxa_share_unlock)
       responses:
         '200':
           description: Archivo o flujo ZIP
@@ -1369,6 +1372,10 @@ paths:
         '401':
           $ref: '#/components/responses/ErrorResponse'
         '410':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          $ref: '#/components/responses/ErrorResponse'
+        '503':
           $ref: '#/components/responses/ErrorResponse'
 
 components:

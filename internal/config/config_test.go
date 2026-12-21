@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"flag"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -61,6 +62,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.TrustProxy != DefaultTrustProxy {
 		t.Errorf("TrustProxy = %v, want %v", cfg.TrustProxy, DefaultTrustProxy)
+	}
+	if cfg.ExposeOpenAPI != DefaultExposeOpenAPI {
+		t.Errorf("ExposeOpenAPI = %v, want %v", cfg.ExposeOpenAPI, DefaultExposeOpenAPI)
 	}
 	if len(cfg.TrustedProxies) != 0 {
 		t.Errorf("TrustedProxies = %v, want empty", cfg.TrustedProxies)
@@ -247,6 +251,14 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "empty data dir", args: []string{"--data-dir", "   "}},
 		{name: "short jwt secret", args: []string{"--jwt-secret", "too-short"}},
 		{name: "invalid trust proxy env", env: map[string]string{"NEXXA_TRUST_PROXY": "notabool"}},
+		{name: "invalid expose openapi env", env: map[string]string{"NEXXA_EXPOSE_OPENAPI": "notabool"}},
+		{name: "overflow max storage gb float64->int64", args: []string{"--max-storage-gb", "8589934592"}},
+		{name: "above safe max storage gb", args: []string{"--max-storage-gb", "1048577"}},
+		{name: "overflow max thumbnail mb float64->int64", args: []string{"--max-thumbnail-mb", "8796093022208"}},
+		{name: "overflow max note mb float64->int64", args: []string{"--max-note-mb", "8796093022208"}},
+		{name: "nan max storage env", env: map[string]string{"NEXXA_MAX_STORAGE_GB": "NaN"}},
+		{name: "inf max thumbnail env", env: map[string]string{"NEXXA_MAX_THUMBNAIL_MB": "+Inf"}},
+		{name: "inf max note env", env: map[string]string{"NEXXA_MAX_NOTE_MB": "Inf"}},
 		{name: "trusted proxies without trust proxy flag", args: []string{"--trusted-proxies", "127.0.0.1/32"}},
 		{name: "trusted proxies without trust proxy env", env: map[string]string{"NEXXA_TRUSTED_PROXIES": "10.0.0.0/8"}},
 		{name: "trusted proxies invalid entry flag", args: []string{"--trust-proxy", "--trusted-proxies", "127.0.0.1/32,not-an-ip"}},
@@ -324,5 +336,117 @@ func TestConfigValidateTrustedProxiesDirect(t *testing.T) {
 	cfg.TrustedProxies = []string{"::ffff:10.0.0.0/104", "::ffff:192.168.1.5", "2001:db8::/32"}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("expected valid IPv4-mapped/IPv6 trusted proxies, got error: %v", err)
+	}
+}
+
+func TestExposeOpenAPIFlagAndEnv(t *testing.T) {
+	cfgEnv, err := Load(nil, func(k string) string {
+		if k == "NEXXA_EXPOSE_OPENAPI" {
+			return "true"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load env NEXXA_EXPOSE_OPENAPI=true error: %v", err)
+	}
+	if !cfgEnv.ExposeOpenAPI {
+		t.Fatalf("ExposeOpenAPI = false, want true from env")
+	}
+
+	cfgCLI, err := Load([]string{"--expose-openapi=false"}, func(k string) string {
+		if k == "NEXXA_EXPOSE_OPENAPI" {
+			return "true"
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatalf("Load CLI override error: %v", err)
+	}
+	if cfgCLI.ExposeOpenAPI {
+		t.Fatalf("ExposeOpenAPI = true, want false from CLI override")
+	}
+}
+
+func TestQuotaInt64OverflowAndExtremeFloatValidation(t *testing.T) {
+	base, err := Load(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatalf("Load defaults: %v", err)
+	}
+
+	// Exact upper safe boundary (1 PiB) must be accepted and produce positive int64 bytes.
+	atLimit := base
+	atLimit.MaxStorageGB = maxGiBValue
+	atLimit.MaxThumbnailMB = maxMiBValue
+	atLimit.MaxNoteMB = maxMiBValue
+	atLimit.MaxUploadMB = maxInt64MiB
+	atLimit.MaxTextEditMB = maxInt64MiB
+	if err := atLimit.Validate(); err != nil {
+		t.Fatalf("Validate at safe upper boundary failed: %v", err)
+	}
+	for name, val := range map[string]int64{
+		"MaxStorageBytes":   atLimit.MaxStorageBytes(),
+		"MaxThumbnailBytes": atLimit.MaxThumbnailBytes(),
+		"MaxNoteBytes":      atLimit.MaxNoteBytes(),
+		"MaxUploadBytes":    atLimit.MaxUploadBytes(),
+		"MaxTextEditBytes":  atLimit.MaxTextEditBytes(),
+	} {
+		if val <= 0 || val > math.MaxInt64/2 {
+			t.Fatalf("%s at upper boundary = %d, want (0, MaxInt64/2]", name, val)
+		}
+	}
+
+	// Extreme / overflowing float64 values must be rejected by Validate() and NEVER wrap negative.
+	commonExtremes := []float64{
+		math.MaxFloat64,
+		math.Inf(1),
+		math.Inf(-1),
+		math.NaN(),
+		-1e-9,
+	}
+	storageExtremes := append(append([]float64{}, commonExtremes...),
+		float64(math.MaxInt64)/float64(bytesPerGiB),
+		maxGiBValue+1,
+	)
+	mibExtremes := append(append([]float64{}, commonExtremes...),
+		float64(math.MaxInt64)/float64(bytesPerMiB),
+		maxMiBValue+1,
+	)
+
+	for _, v := range storageExtremes {
+		cStorage := base
+		cStorage.MaxStorageGB = v
+		if err := cStorage.Validate(); err == nil {
+			t.Errorf("Validate() accepted extreme MaxStorageGB=%v", v)
+		}
+		if got := cStorage.MaxStorageBytes(); got < 0 {
+			t.Errorf("MaxStorageBytes(%v) returned negative %d", v, got)
+		}
+	}
+
+	for _, v := range mibExtremes {
+		cThumb := base
+		cThumb.MaxThumbnailMB = v
+		if err := cThumb.Validate(); err == nil {
+			t.Errorf("Validate() accepted extreme MaxThumbnailMB=%v", v)
+		}
+		if got := cThumb.MaxThumbnailBytes(); got < 0 {
+			t.Errorf("MaxThumbnailBytes(%v) returned negative %d", v, got)
+		}
+
+		cNote := base
+		cNote.MaxNoteMB = v
+		if err := cNote.Validate(); err == nil {
+			t.Errorf("Validate() accepted extreme MaxNoteMB=%v", v)
+		}
+		if got := cNote.MaxNoteBytes(); got < 0 {
+			t.Errorf("MaxNoteBytes(%v) returned negative %d", v, got)
+		}
+	}
+
+	// Tiny positive MaxNoteMB that rounds down to 0 bytes must be rejected.
+	tinyNote := base
+	tinyNote.MaxNoteMB = 1e-20
+	if err := tinyNote.Validate(); err == nil {
+		t.Errorf("Validate() accepted MaxNoteMB=1e-20 that rounds to 0 bytes")
 	}
 }
