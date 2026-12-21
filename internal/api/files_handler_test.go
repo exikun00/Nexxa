@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -371,8 +373,8 @@ func TestThumbnailEndpointsServeCacheDeleteAndTrashAccess(t *testing.T) {
 	if ct := thumbRec.Header().Get("Content-Type"); ct != "image/svg+xml" {
 		t.Errorf("Content-Type = %q, want image/svg+xml", ct)
 	}
-	if csp := thumbRec.Header().Get("Content-Security-Policy"); csp != "sandbox" {
-		t.Errorf("Content-Security-Policy = %q, want sandbox", csp)
+	if csp := thumbRec.Header().Get("Content-Security-Policy"); csp != previewCSPSVG {
+		t.Errorf("Content-Security-Policy = %q, want %q", csp, previewCSPSVG)
 	}
 	etag := thumbRec.Header().Get("ETag")
 	if etag != `"thumb-`+uploaded.ID+`-v1"` {
@@ -464,8 +466,8 @@ func TestPreviewSVGFontZipEntriesAndTrashMetadata(t *testing.T) {
 	if svgPvRec.Code != http.StatusOK {
 		t.Fatalf("svg preview status = %d, want 200", svgPvRec.Code)
 	}
-	if svgPvRec.Header().Get("Content-Security-Policy") != "sandbox; frame-ancestors 'self'" {
-		t.Errorf("svg preview CSP = %q, want %q", svgPvRec.Header().Get("Content-Security-Policy"), "sandbox; frame-ancestors 'self'")
+	if svgPvRec.Header().Get("Content-Security-Policy") != previewCSPSVG {
+		t.Errorf("svg preview CSP = %q, want %q", svgPvRec.Header().Get("Content-Security-Policy"), previewCSPSVG)
 	}
 	if svgPvRec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Errorf("svg preview nosniff = %q, want nosniff", svgPvRec.Header().Get("X-Content-Type-Options"))
@@ -1172,8 +1174,13 @@ func TestFilesPreviewTicketStreamingScopeAndTrashFlow(t *testing.T) {
 	if err := json.Unmarshal(pvTicketRec.Body.Bytes(), &pvResp); err != nil {
 		t.Fatalf("unmarshal previewTicketResp: %v", err)
 	}
-	if pvResp.Ticket == "" || pvResp.ExpiresInSeconds != 60 || !strings.HasPrefix(pvResp.PreviewURL, "/api/v1/files/"+pdf1.ID+"/preview?ticket=") {
-		t.Fatalf("unexpected previewTicketResp: %+v", pvResp)
+	pvClaim, ok := ticketStore.Validate(pvResp.Ticket, pdf1.ID, security.TicketScopePreview)
+	if !ok {
+		t.Fatalf("issued preview ticket did not validate in store")
+	}
+	wantPvExp := int(math.Round(time.Until(pvClaim.ExpiresAt).Seconds()))
+	if pvResp.Ticket == "" || pvResp.ExpiresInSeconds < 1 || math.Abs(float64(pvResp.ExpiresInSeconds-wantPvExp)) > 2 || !strings.HasPrefix(pvResp.PreviewURL, "/api/v1/files/"+pdf1.ID+"/preview?ticket=") {
+		t.Fatalf("unexpected previewTicketResp: %+v (want expires_in_seconds~=%d)", pvResp, wantPvExp)
 	}
 
 	// HEAD + multiple Range requests succeed with the same preview ticket within 60s.
@@ -1239,8 +1246,13 @@ func TestFilesPreviewTicketStreamingScopeAndTrashFlow(t *testing.T) {
 	}
 	var trashPvResp previewTicketResp
 	_ = json.Unmarshal(trashTicketRec.Body.Bytes(), &trashPvResp)
-	if trashPvResp.Ticket == "" || trashPvResp.ExpiresInSeconds != 60 || !strings.HasPrefix(trashPvResp.PreviewURL, "/api/v1/trash/files/"+pdf2.ID+"/preview?ticket=") {
-		t.Fatalf("unexpected trash previewTicketResp: %+v", trashPvResp)
+	trashClaim, ok := ticketStore.Validate(trashPvResp.Ticket, pdf2.ID, security.TicketScopeTrashPreview)
+	if !ok {
+		t.Fatalf("issued trash preview ticket did not validate in store")
+	}
+	wantTrashExp := int(math.Round(time.Until(trashClaim.ExpiresAt).Seconds()))
+	if trashPvResp.Ticket == "" || trashPvResp.ExpiresInSeconds < 1 || math.Abs(float64(trashPvResp.ExpiresInSeconds-wantTrashExp)) > 2 || !strings.HasPrefix(trashPvResp.PreviewURL, "/api/v1/trash/files/"+pdf2.ID+"/preview?ticket=") {
+		t.Fatalf("unexpected trash previewTicketResp: %+v (want expires_in_seconds~=%d)", trashPvResp, wantTrashExp)
 	}
 
 	// HEAD + multiple Range on /trash/files/{id}/preview?ticket=...
@@ -1317,7 +1329,20 @@ func TestPreviewCSPPolicyPDFvsSVGAndImageActiveAndTrash(t *testing.T) {
 	_ = json.Unmarshal(svgUp.Body.Bytes(), &svgFile)
 
 	const wantPDFCSP = "default-src 'none'; object-src 'self'; frame-ancestors 'self'"
+	const wantSVGCSP = "sandbox; default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'self'"
 	const wantSandboxCSP = "sandbox; frame-ancestors 'self'"
+
+	pngUp := doMultipartUpload(t, router, token, "", "pic.png", []byte{
+		0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+		0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+	})
+	if pngUp.Code != http.StatusCreated {
+		t.Fatalf("upload png status = %d, body = %s", pngUp.Code, pngUp.Body.String())
+	}
+	var pngFile domain.File
+	_ = json.Unmarshal(pngUp.Body.Bytes(), &pngFile)
 
 	checkHeaders := func(label, urlPath, wantCSP string) {
 		t.Helper()
@@ -1344,17 +1369,22 @@ func TestPreviewCSPPolicyPDFvsSVGAndImageActiveAndTrash(t *testing.T) {
 
 	// Active previews
 	checkHeaders("active pdf", "/api/v1/files/"+pdfFile.ID+"/preview", wantPDFCSP)
-	checkHeaders("active svg", "/api/v1/files/"+svgFile.ID+"/preview", wantSandboxCSP)
+	checkHeaders("active svg", "/api/v1/files/"+svgFile.ID+"/preview", wantSVGCSP)
+	checkHeaders("active png", "/api/v1/files/"+pngFile.ID+"/preview", wantSandboxCSP)
 
-	// Move both to Trash and verify trashed previews apply the exact same per-MIME CSP
+	// Move to Trash and verify trashed previews apply the exact same per-MIME CSP
 	if del := doJSONReq(t, router, http.MethodDelete, "/api/v1/files/"+pdfFile.ID, nil, token); del.Code != http.StatusNoContent {
 		t.Fatalf("delete pdf status = %d", del.Code)
 	}
 	if del := doJSONReq(t, router, http.MethodDelete, "/api/v1/files/"+svgFile.ID, nil, token); del.Code != http.StatusNoContent {
 		t.Fatalf("delete svg status = %d", del.Code)
 	}
+	if del := doJSONReq(t, router, http.MethodDelete, "/api/v1/files/"+pngFile.ID, nil, token); del.Code != http.StatusNoContent {
+		t.Fatalf("delete png status = %d", del.Code)
+	}
 	checkHeaders("trashed pdf", "/api/v1/trash/files/"+pdfFile.ID+"/preview", wantPDFCSP)
-	checkHeaders("trashed svg", "/api/v1/trash/files/"+svgFile.ID+"/preview", wantSandboxCSP)
+	checkHeaders("trashed svg", "/api/v1/trash/files/"+svgFile.ID+"/preview", wantSVGCSP)
+	checkHeaders("trashed png", "/api/v1/trash/files/"+pngFile.ID+"/preview", wantSandboxCSP)
 }
 
 func TestMultipartUploadLargeFramingOverheadDoesNotFalseReject507(t *testing.T) {
@@ -1433,5 +1463,108 @@ func TestMultipartUploadLargeFramingOverheadDoesNotFalseReject507(t *testing.T) 
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("small upload with large multipart overhead status = %d, want 201 (body=%s)", rec.Code, rec.Body.String())
+	}
+
+	// Now fill the remaining 800 bytes and verify a subsequent upload is rejected with 507 before staging.
+	fillRec := doMultipartUpload(t, router, updated.AccessToken, "", "fill.txt", bytes.Repeat([]byte("b"), 800))
+	if fillRec.Code != http.StatusCreated {
+		t.Fatalf("fill upload status = %d, want 201 (body=%s)", fillRec.Code, fillRec.Body.String())
+	}
+	fullRec := doMultipartUpload(t, router, updated.AccessToken, "", "over.txt", bytes.Repeat([]byte("c"), 50))
+	if fullRec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("upload when quota 100%% full status = %d, want 507 (body=%s)", fullRec.Code, fullRec.Body.String())
+	}
+}
+
+type failingAfterBody struct {
+	prefix []byte
+	offset int
+}
+
+func (f *failingAfterBody) Read(p []byte) (int, error) {
+	if f.offset < len(f.prefix) {
+		n := copy(p, f.prefix[f.offset:])
+		f.offset += n
+		return n, nil
+	}
+	return 0, errors.New("simulated mid-part connection reset")
+}
+
+func (f *failingAfterBody) Close() error { return nil }
+
+func TestPreviewTicketExpiresInComputedFromActualExpiresAt(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	db, err := database.Open(ctx, filepath.Join(tmp, "nexxa.db"))
+	if err != nil {
+		t.Fatalf("database.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatalf("db.Migrate: %v", err)
+	}
+	blobs, _ := storage.NewBlobStore(filepath.Join(tmp, "blobs"))
+	hasher := security.NewPasswordHasher(security.Argon2Params{Time: 1, Memory: 8 * 1024, Threads: 1, SaltLen: 16, KeyLen: 32})
+	tm, _ := security.NewTokenManager("0123456789abcdef0123456789abcdef", 15*time.Minute)
+
+	authSvc := service.NewAuthService(repository.NewUserRepository(db), repository.NewSessionRepository(db), hasher, tm)
+	fileSvc := service.NewFileService(repository.NewFolderRepository(db), repository.NewFileRepository(db), blobs, 10<<20, 1<<20)
+	// Custom 180s TTL store to verify expires_in_seconds derives from expiresAt, not hardcoded 60.
+	customStore := security.NewDownloadTicketStore(180*time.Second, 100)
+
+	_, tempPass, _ := authSvc.BootstrapAdmin(ctx)
+	loginRes, _ := authSvc.Login(ctx, service.LoginInput{Username: "admin", Password: tempPass, ClientType: domain.ClientTypeMobile})
+	claims, _ := tm.ParseAccessToken(loginRes.AccessToken)
+	updated, _ := authSvc.UpdateCredentials(ctx, loginRes.User.ID, claims.SessionID, service.UpdateCredentialsInput{
+		CurrentPassword: tempPass, NewUsername: "angel", NewPassword: "StrongPassword#1",
+	})
+
+	router := NewRouter(ServerConfig{
+		Version:             "1.0.0-test",
+		CookieSecure:        "false",
+		Logger:              discardLogger(),
+		DB:                  db,
+		AuthService:         authSvc,
+		FileService:         fileSvc,
+		TrashService:        service.NewTrashService(repository.NewTrashRepository(db), blobs, 30, 1<<20),
+		TokenManager:        tm,
+		DownloadTicketStore: customStore,
+	})
+
+	up := doMultipartUpload(t, router, updated.AccessToken, "", "doc.pdf", []byte("%PDF-1.7\n%%EOF\n"))
+	if up.Code != http.StatusCreated {
+		t.Fatalf("upload pdf status = %d", up.Code)
+	}
+	var pdf domain.File
+	_ = json.Unmarshal(up.Body.Bytes(), &pdf)
+
+	rec := doJSONReq(t, router, http.MethodPost, "/api/v1/files/"+pdf.ID+"/preview-ticket", nil, updated.AccessToken)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST preview-ticket status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		ExpiresInSeconds int `json:"expires_in_seconds"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.ExpiresInSeconds < 178 || resp.ExpiresInSeconds > 180 {
+		t.Fatalf("preview-ticket expires_in_seconds = %d, want ~180", resp.ExpiresInSeconds)
+	}
+}
+
+func TestMultipartFolderIDReadErrorNotSilentlyIgnored(t *testing.T) {
+	router, token := setupFilesAPITest(t)
+
+	// Craft a multipart stream that begins a folder_id field and then fails mid-read before boundary.
+	boundary := "nexxaTestBoundary123"
+	prefix := "--" + boundary + "\r\nContent-Disposition: form-data; name=\"folder_id\"\r\n\r\npartial-folder"
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/files/upload", &failingAfterBody{prefix: []byte(prefix)})
+	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
+	req.Header.Set("Authorization", "Bearer "+token)
+
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when reading folder_id multipart field fails, got %d (body=%s)", rec.Code, rec.Body.String())
 	}
 }

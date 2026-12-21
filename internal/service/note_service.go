@@ -59,6 +59,7 @@ type UpdateNoteInput struct {
 // NoteService implements business logic for standalone Markdown notes.
 type NoteService struct {
 	notes           *repository.NoteRepository
+	storage         *StorageService
 	hub             *EventHub
 	maxContentBytes int64
 	nowFn           func() time.Time
@@ -70,6 +71,13 @@ func NewNoteService(notes *repository.NoteRepository) *NoteService {
 		notes:           notes,
 		maxContentBytes: maxNoteContentBytes,
 		nowFn:           time.Now,
+	}
+}
+
+// SetStorageService attaches an optional StorageService to enforce global storage quota on notes.
+func (s *NoteService) SetStorageService(storage *StorageService) {
+	if s != nil {
+		s.storage = storage
 	}
 }
 
@@ -117,6 +125,15 @@ func (s *NoteService) Create(ctx context.Context, ownerID string, in CreateNoteI
 	tags, err := normalizeTags(in.Tags)
 	if err != nil {
 		return domain.Note{}, err
+	}
+
+	if s.storage != nil {
+		noteBytes := int64(len(title)) + int64(len(in.Content))
+		release, qerr := s.storage.ReserveInFlight(ctx, noteBytes)
+		if qerr != nil {
+			return domain.Note{}, qerr
+		}
+		defer release()
 	}
 
 	now := s.nowFn().UTC()
@@ -225,6 +242,32 @@ func (s *NoteService) Update(ctx context.Context, ownerID, noteID string, in Upd
 			return domain.Note{}, err
 		}
 		params.Tags = &tags
+	}
+
+	if s.storage != nil && (params.Title != nil || params.Content != nil) {
+		oldTitleBytes, oldContentBytes, berr := s.notes.GetByteSize(ctx, ownerID, noteID)
+		if berr != nil {
+			if errors.Is(berr, sql.ErrNoRows) {
+				return domain.Note{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Nota no encontrada.")
+			}
+			return domain.Note{}, berr
+		}
+		newTitleBytes := oldTitleBytes
+		if params.Title != nil {
+			newTitleBytes = int64(len(*params.Title))
+		}
+		newContentBytes := oldContentBytes
+		if params.Content != nil {
+			newContentBytes = int64(len(*params.Content))
+		}
+		delta := (newTitleBytes + newContentBytes) - (oldTitleBytes + oldContentBytes)
+		if delta > 0 {
+			release, qerr := s.storage.ReserveInFlight(ctx, delta)
+			if qerr != nil {
+				return domain.Note{}, qerr
+			}
+			defer release()
+		}
 	}
 
 	updated, err := s.notes.UpdateWithIndex(ctx, params)

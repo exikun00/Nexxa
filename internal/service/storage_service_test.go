@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/exikun00/Nexxa/internal/domain"
 	"github.com/exikun00/Nexxa/internal/repository"
@@ -148,11 +149,18 @@ func TestStorageServiceQuota100PercentZeroLimitAndResize(t *testing.T) {
 	quotaSvc := NewStorageService(fileRepo, env.blobs, 1000, 1024)
 	env.files.SetStorageService(quotaSvc)
 
-	first := bytes.Repeat([]byte("A"), 600)
+	first := bytes.Repeat([]byte("A"), 300)
 	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "uno.txt", bytes.NewReader(first)); err != nil {
-		t.Fatalf("upload 600B: %v", err)
+		t.Fatalf("upload 300B: %v", err)
 	}
-	// Exceeding remaining (500B > 400B remaining) fails with 507.
+	// Deduplicated copy while staging headroom exists succeeds and consumes 0 additional physical bytes.
+	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "uno-copia.txt", bytes.NewReader(first)); err != nil {
+		t.Fatalf("deduplicated upload with headroom should succeed: %v", err)
+	}
+	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "uno-b.txt", bytes.NewReader(bytes.Repeat([]byte("D"), 300))); err != nil {
+		t.Fatalf("upload 300B second blob: %v", err)
+	}
+	// Exceeding remaining (500B > 400B remaining) fails with 507 and aborts staging early.
 	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "demasiado.txt", bytes.NewReader(bytes.Repeat([]byte("B"), 500))); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusInsufficientStorage {
 		t.Fatalf("expected 507 when exceeding quota, got: %v", err)
 	}
@@ -160,13 +168,12 @@ func TestStorageServiceQuota100PercentZeroLimitAndResize(t *testing.T) {
 	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "dos.txt", bytes.NewReader(bytes.Repeat([]byte("C"), 400))); err != nil {
 		t.Fatalf("upload exact 100%% (400B) should succeed: %v", err)
 	}
-	// Deduplicated copy of first (600B, 0 extra bytes) while at 100% succeeds!
-	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "uno-copia.txt", bytes.NewReader(first)); err != nil {
-		t.Fatalf("deduplicated upload at 100%% should succeed: %v", err)
-	}
-	// Even 1 new byte above 100% fails with 507.
+	// Once quota is at 100% (remaining == 0), staging is rejected immediately with 507 before writing any .tmp-* file.
 	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "extra.txt", bytes.NewReader([]byte("x"))); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusInsufficientStorage {
-		t.Fatalf("expected 507 for 1 byte above 100%%, got: %v", err)
+		t.Fatalf("expected 507 when quota is 100%% full, got: %v", err)
+	}
+	if quotaSvc.InFlightBytes() != 0 {
+		t.Fatalf("expected InFlightBytes() == 0 after uploads complete/abort, got %d", quotaSvc.InFlightBytes())
 	}
 
 	// 3. Lowering limit below used_bytes (500 < 1000) triggers over_quota warning on startup and blocks uploads.
@@ -275,5 +282,75 @@ func TestStorageServiceGetStatsLogsIntegrityErrorOnMissingPhysicalBlob(t *testin
 		!strings.Contains(logged, doc.BlobID) ||
 		!strings.Contains(logged, "desaparecido.txt") {
 		t.Fatalf("expected slog.Error with missing_physical_blob_in_quota_scan, blob_id and name; got: %s", logged)
+	}
+
+	// CheckOnStartup must also emit an ERROR-level storage integrity alert when MissingBlobs > 0.
+	var startupLog bytes.Buffer
+	startupLogger := slog.New(slog.NewTextHandler(&startupLog, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	startupStats, err := storageSvc.CheckOnStartup(ctx, startupLogger)
+	if err != nil {
+		t.Fatalf("CheckOnStartup: %v", err)
+	}
+	if startupStats.Files.MissingBlobs != 1 {
+		t.Fatalf("CheckOnStartup MissingBlobs = %d, want 1", startupStats.Files.MissingBlobs)
+	}
+	if !strings.Contains(startupLog.String(), "level=ERROR") ||
+		!strings.Contains(startupLog.String(), "storage integrity alert: missing blobs detected on disk") {
+		t.Fatalf("expected CheckOnStartup ERROR log for missing blobs, got: %s", startupLog.String())
+	}
+}
+
+type countingReader struct {
+	remaining int
+	readBytes int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	if c.remaining <= 0 {
+		return 0, os.ErrClosed
+	}
+	n := len(p)
+	if n > c.remaining {
+		n = c.remaining
+	}
+	for i := 0; i < n; i++ {
+		p[i] = 'Z'
+	}
+	c.remaining -= n
+	c.readBytes += n
+	return n, nil
+}
+
+func TestUploadStagingAbortsEarlyOnQuotaExhaustionAndSemaphoreLimitsConcurrency(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	fileRepo := repository.NewFileRepository(env.db)
+	storageSvc := NewStorageService(fileRepo, env.blobs, 2048, 1024)
+	env.files.SetStorageService(storageSvc)
+
+	// 1. Streaming a 1 MiB payload against a 2 KiB quota aborts early without reading 1 MiB to disk.
+	cr := &countingReader{remaining: 1 << 20}
+	var appErr *domain.AppError
+	if _, err := env.files.UploadFile(ctx, env.ownerID, nil, "gigante.txt", cr); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusInsufficientStorage {
+		t.Fatalf("expected 507 STORAGE_QUOTA_EXCEEDED, got: %v", err)
+	}
+	if cr.readBytes > 64*1024 {
+		t.Fatalf("expected staging to abort early well below 1 MiB, but read %d bytes", cr.readBytes)
+	}
+	if storageSvc.InFlightBytes() != 0 {
+		t.Fatalf("expected InFlightBytes() == 0 after aborted upload, got %d", storageSvc.InFlightBytes())
+	}
+
+	// 2. Upload concurrency semaphore returns 503 SERVICE_UNAVAILABLE when all slots are busy.
+	env.files.SetMaxConcurrentUploads(1, 30*time.Millisecond)
+	release, err := env.files.AcquireUploadSlot(ctx)
+	if err != nil {
+		t.Fatalf("AcquireUploadSlot #1: %v", err)
+	}
+	defer release()
+
+	if _, err := env.files.AcquireUploadSlot(ctx); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusServiceUnavailable || appErr.Code != domain.ErrCodeServiceUnavailable {
+		t.Fatalf("expected 503 SERVICE_UNAVAILABLE when upload semaphore saturated, got: %v", err)
 	}
 }

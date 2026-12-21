@@ -69,9 +69,9 @@ func (r *FileRepository) CreateWithIndex(ctx context.Context, f domain.File, ind
 
 	_, err = tx.ExecContext(
 		ctx,
-		`INSERT INTO files (id, owner_id, folder_id, name, name_normalized, blob_id, mime_type, size_bytes, sha256, is_plain_text, version, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		f.ID, f.OwnerID, nullableString(f.FolderID), f.Name, f.NameNormalized,
+		`INSERT INTO files (id, owner_id, folder_id, name, name_normalized, name_lower, blob_id, mime_type, size_bytes, sha256, is_plain_text, version, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.ID, f.OwnerID, nullableString(f.FolderID), f.Name, f.NameNormalized, strings.ToLower(f.Name),
 		f.BlobID, f.MimeType, f.SizeBytes, f.SHA256, plain, ver,
 		domain.FormatTime(f.CreatedAt), domain.FormatTime(f.UpdatedAt),
 	)
@@ -186,16 +186,16 @@ func (r *FileRepository) List(ctx context.Context, ownerID string, filter FileLi
 		return nil, 0, fmt.Errorf("count files: %w", err)
 	}
 
-	orderBy := "LOWER(f.name) ASC"
+	orderBy := "COALESCE(NULLIF(f.name_lower, ''), LOWER(f.name)) ASC"
 	switch filter.Sort {
 	case "name_desc":
-		orderBy = "LOWER(f.name) DESC"
+		orderBy = "COALESCE(NULLIF(f.name_lower, ''), LOWER(f.name)) DESC"
 	case "updated_desc":
-		orderBy = "f.updated_at DESC, LOWER(f.name) ASC"
+		orderBy = "f.updated_at DESC, COALESCE(NULLIF(f.name_lower, ''), LOWER(f.name)) ASC"
 	case "created_desc":
-		orderBy = "f.created_at DESC, LOWER(f.name) ASC"
+		orderBy = "f.created_at DESC, COALESCE(NULLIF(f.name_lower, ''), LOWER(f.name)) ASC"
 	case "size_desc":
-		orderBy = "f.size_bytes DESC, LOWER(f.name) ASC"
+		orderBy = "f.size_bytes DESC, COALESCE(NULLIF(f.name_lower, ''), LOWER(f.name)) ASC"
 	}
 
 	query := `SELECT f.id, f.owner_id, f.folder_id, f.name, f.name_normalized, f.blob_id, f.mime_type, f.size_bytes, f.sha256,
@@ -229,6 +229,20 @@ func (r *FileRepository) List(ctx context.Context, ownerID string, filter FileLi
 	return items, total, rows.Err()
 }
 
+// ErrFileReclassificationStale indicates that the file's blob_id or version changed concurrently
+// between pre-transaction blob inspection and the Writer transaction commit.
+var ErrFileReclassificationStale = errors.New("file reclassification stale due to concurrent modification")
+
+// PrecomputedFileClassification holds MIME/plain-text/FTS5 results computed outside any SQLite Writer
+// transaction (so large blob UTF-8 scans never block concurrent SQLite writers).
+type PrecomputedFileClassification struct {
+	ExpectedBlobID  string
+	ExpectedVersion int
+	MimeType        string
+	IsPlainText     bool
+	IndexBody       string
+}
+
 // FileMetadataUpdateParams configures an atomic partial file rename/move inside a Writer transaction.
 type FileMetadataUpdateParams struct {
 	ID         string
@@ -237,10 +251,8 @@ type FileMetadataUpdateParams struct {
 	FolderID   *string
 	MoveToRoot bool
 	UpdatedAt  time.Time
-	// ReclassifyOnExtChange is called inside the Writer transaction when Name changes the file extension.
-	// It receives the live file row (with current BlobID and SizeBytes) and the new validated name,
-	// returning the recomputed MIME type, plain-text flag, and FTS5 index body.
-	ReclassifyOnExtChange func(cur domain.File, newName string) (mimeType string, isPlainText bool, indexBody string, err error)
+	// Precomputed carries blob classification performed outside the Writer tx when Name changes extension.
+	Precomputed *PrecomputedFileClassification
 }
 
 // FileMetadataUpdateResult returns the updated file along with pre-update state for event/thumbnail decisions.
@@ -252,7 +264,8 @@ type FileMetadataUpdateResult struct {
 
 // UpdateMetadataWithIndex reads the live file row inside the Writer transaction, merges only the
 // fields explicitly provided in params, validates any non-nil destination folder_id is active,
-// recalculates MIME/plain-text/FTS5 when the extension changes, and persists atomically.
+// verifies any precomputed extension reclassification against the live blob_id/version (zero disk I/O
+// inside the Writer tx), and persists atomically.
 func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, params FileMetadataUpdateParams) (FileMetadataUpdateResult, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
@@ -291,14 +304,16 @@ func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, params Fil
 		next.NameNormalized = textnorm.Normalize(*params.Name)
 	}
 
-	if extChanged && params.ReclassifyOnExtChange != nil {
-		mimeType, isPlain, body, err := params.ReclassifyOnExtChange(cur, next.Name)
-		if err != nil {
-			return FileMetadataUpdateResult{}, err
+	if extChanged {
+		if params.Precomputed == nil ||
+			params.Precomputed.ExpectedBlobID != cur.BlobID ||
+			params.Precomputed.ExpectedVersion != cur.Version {
+			return FileMetadataUpdateResult{}, ErrFileReclassificationStale
 		}
-		next.MimeType = mimeType
-		next.IsPlainText = isPlain
-		next.IsPreviewable = storage.IsPreviewableMIME(mimeType)
+		next.MimeType = params.Precomputed.MimeType
+		next.IsPlainText = params.Precomputed.IsPlainText
+		next.IsPreviewable = storage.IsPreviewableMIME(params.Precomputed.MimeType)
+		body := params.Precomputed.IndexBody
 		replaceBody = &body
 	}
 
@@ -330,10 +345,10 @@ func (r *FileRepository) UpdateMetadataWithIndex(ctx context.Context, params Fil
 	res, err := tx.ExecContext(
 		ctx,
 		`UPDATE files
-		 SET name = ?, name_normalized = ?, folder_id = ?, mime_type = ?, is_plain_text = ?,
+		 SET name = ?, name_normalized = ?, name_lower = ?, folder_id = ?, mime_type = ?, is_plain_text = ?,
 		     version = version + 1, updated_at = ?
 		 WHERE id = ? AND owner_id = ? AND deleted_at IS NULL`,
-		next.Name, next.NameNormalized, nullableString(next.FolderID), next.MimeType, plain,
+		next.Name, next.NameNormalized, strings.ToLower(next.Name), nullableString(next.FolderID), next.MimeType, plain,
 		domain.FormatTime(next.UpdatedAt),
 		next.ID, next.OwnerID,
 	)

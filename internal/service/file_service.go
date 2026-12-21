@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -53,19 +54,27 @@ type ThumbnailScheduler interface {
 	Enqueue(file domain.File)
 }
 
+const (
+	// DefaultMaxConcurrentUploads bounds simultaneous streaming uploads writing temp files to disk.
+	DefaultMaxConcurrentUploads = 8
+	defaultUploadSlotTimeout    = 2 * time.Second
+)
+
 // FileService implements business logic for virtual folders, binary/plain-text files,
 // strict plain-text editing, copy/move, and blob streaming.
 type FileService struct {
-	folders          *repository.FolderRepository
-	files            *repository.FileRepository
-	blobs            *storage.BlobStore
-	storage          *StorageService
-	shares           *repository.ShareRepository
-	thumbs           ThumbnailScheduler
-	hub              *EventHub
-	maxUploadBytes   int64
-	maxTextEditBytes int64
-	nowFn            func() time.Time
+	folders           *repository.FolderRepository
+	files             *repository.FileRepository
+	blobs             *storage.BlobStore
+	storage           *StorageService
+	shares            *repository.ShareRepository
+	thumbs            ThumbnailScheduler
+	hub               *EventHub
+	maxUploadBytes    int64
+	maxTextEditBytes  int64
+	uploadSem         chan struct{}
+	uploadSlotTimeout time.Duration
+	nowFn             func() time.Time
 }
 
 // NewFileService creates a FileService.
@@ -77,12 +86,67 @@ func NewFileService(
 	maxTextEditBytes int64,
 ) *FileService {
 	return &FileService{
-		folders:          folders,
-		files:            files,
-		blobs:            blobs,
-		maxUploadBytes:   maxUploadBytes,
-		maxTextEditBytes: maxTextEditBytes,
-		nowFn:            time.Now,
+		folders:           folders,
+		files:             files,
+		blobs:             blobs,
+		maxUploadBytes:    maxUploadBytes,
+		maxTextEditBytes:  maxTextEditBytes,
+		uploadSem:         make(chan struct{}, DefaultMaxConcurrentUploads),
+		uploadSlotTimeout: defaultUploadSlotTimeout,
+		nowFn:             time.Now,
+	}
+}
+
+// SetMaxConcurrentUploads configures the upload concurrency semaphore and wait timeout.
+func (s *FileService) SetMaxConcurrentUploads(maxConcurrent int, waitTimeout time.Duration) {
+	if s == nil {
+		return
+	}
+	if maxConcurrent > 0 {
+		s.uploadSem = make(chan struct{}, maxConcurrent)
+	}
+	if waitTimeout > 0 {
+		s.uploadSlotTimeout = waitTimeout
+	}
+}
+
+// AcquireUploadSlot acquires a bounded concurrency slot for streaming an upload to disk.
+// Returns 503 SERVICE_UNAVAILABLE if all upload slots remain busy past the short timeout.
+func (s *FileService) AcquireUploadSlot(ctx context.Context) (func(), error) {
+	if s == nil || s.uploadSem == nil {
+		return func() {}, nil
+	}
+	timeout := s.uploadSlotTimeout
+	if timeout <= 0 {
+		timeout = defaultUploadSlotTimeout
+	}
+
+	// Fast non-blocking acquire first.
+	select {
+	case s.uploadSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-s.uploadSem })
+		}, nil
+	default:
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case s.uploadSem <- struct{}{}:
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-s.uploadSem })
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-timer.C:
+		return nil, domain.NewError(
+			http.StatusServiceUnavailable,
+			domain.ErrCodeServiceUnavailable,
+			"El servidor está procesando demasiadas subidas simultáneas. Inténtalo de nuevo en unos segundos.",
+		)
 	}
 }
 
@@ -131,7 +195,49 @@ func (s *FileService) PreCheckUpload(ctx context.Context, estimatedPayloadBytes 
 
 // StageUpload streams r into a temporary staged file while hashing and sniffing a sample.
 func (s *FileService) StageUpload(r io.Reader) (*storage.StagedBlob, error) {
-	return s.blobs.StageStream(r, s.maxUploadBytes)
+	return s.StageUploadContext(context.Background(), r)
+}
+
+// StageUploadContext streams r into a temporary staged file bounded by min(maxUploadBytes, remainingQuota)
+// while tracking in-flight staging bytes in StorageService so concurrent uploads cannot exhaust disk quota.
+func (s *FileService) StageUploadContext(ctx context.Context, r io.Reader) (*storage.StagedBlob, error) {
+	limit := s.maxUploadBytes
+	cappedByQuota := false
+
+	var (
+		reserveChunk func(delta int64) error
+		releaseAll   func()
+	)
+	if s.storage != nil {
+		remaining, chunkFn, relFn, err := s.storage.StartStreamingReservation(ctx)
+		if err != nil {
+			return nil, err
+		}
+		reserveChunk = chunkFn
+		releaseAll = relFn
+		if remaining >= 0 && (limit <= 0 || remaining < limit) {
+			limit = remaining
+			cappedByQuota = true
+		}
+	}
+
+	staged, err := s.blobs.StageStreamBounded(r, limit, reserveChunk)
+	if err != nil {
+		if releaseAll != nil {
+			releaseAll()
+		}
+		if cappedByQuota {
+			var appErr *domain.AppError
+			if errors.As(err, &appErr) && appErr.Code == domain.ErrCodePayloadTooLarge {
+				return nil, storageQuotaExceededError()
+			}
+		}
+		return nil, err
+	}
+	if releaseAll != nil {
+		staged.SetOnRelease(releaseAll)
+	}
+	return staged, nil
 }
 
 // MaxUploadBytes returns the configured maximum upload size in bytes.
@@ -394,8 +500,26 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 		})
 	}
 
-	// Build cloned file metadata without loading all plain-text bodies into RAM at once;
-	// CreateSubtreeAtomic streams each plain-text body on demand via readPlainText.
+	// Pre-read unique plain-text blobs for FTS5 indexing OUTSIDE both blobs.Lock() and the SQLite Writer tx.
+	blobTextCache := make(map[string]string)
+	for _, sf := range srcFiles {
+		if _, cached := blobTextCache[sf.BlobID]; cached {
+			continue
+		}
+		if !s.blobs.Exists(sf.BlobID) {
+			return domain.Folder{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Contenido de archivo no encontrado.")
+		}
+		if sf.IsPlainText && sf.SizeBytes <= s.maxTextEditBytes {
+			data, rerr := s.blobs.ReadAll(sf.BlobID, s.maxTextEditBytes)
+			if rerr != nil {
+				return domain.Folder{}, rerr
+			}
+			blobTextCache[sf.BlobID] = string(data)
+		} else {
+			blobTextCache[sf.BlobID] = ""
+		}
+	}
+
 	clonedFiles := make([]repository.SubtreeFileClone, 0, len(srcFiles))
 	for _, sf := range srcFiles {
 		var targetFID *string
@@ -421,18 +545,8 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 				CreatedAt:      now,
 				UpdatedAt:      now,
 			},
+			IndexBody: blobTextCache[sf.BlobID],
 		})
-	}
-
-	readPlainText := func(fi domain.File) (string, error) {
-		if !fi.IsPlainText || fi.SizeBytes > s.maxTextEditBytes {
-			return "", nil
-		}
-		data, rerr := s.blobs.ReadAll(fi.BlobID, s.maxTextEditBytes)
-		if rerr != nil {
-			return "", rerr
-		}
-		return string(data), nil
 	}
 
 	s.blobs.Lock()
@@ -452,7 +566,7 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 		clonedFolders[0].Name = rootName
 		clonedFolders[0].NameNormalized = textnorm.Normalize(rootName)
 
-		createErr = s.folders.CreateSubtreeAtomic(ctx, clonedFolders, clonedFiles, folderID, readPlainText)
+		createErr = s.folders.CreateSubtreeAtomic(ctx, clonedFolders, clonedFiles, folderID)
 		if createErr == nil {
 			break
 		}
@@ -524,7 +638,13 @@ func (s *FileService) UploadFile(ctx context.Context, ownerID string, folderID *
 		}
 	}
 
-	staged, err := s.StageUpload(r)
+	releaseSlot, err := s.AcquireUploadSlot(ctx)
+	if err != nil {
+		return domain.File{}, err
+	}
+	defer releaseSlot()
+
+	staged, err := s.StageUploadContext(ctx, r)
 	if err != nil {
 		return domain.File{}, err
 	}
@@ -536,6 +656,9 @@ func (s *FileService) UploadFile(ctx context.Context, ownerID string, folderID *
 // CommitStagedUpload validates destination/name/plain-text safety outside the blob lock, then
 // atomically verifies storage quota, commits into CAS, and inserts metadata into SQLite/FTS5.
 func (s *FileService) CommitStagedUpload(ctx context.Context, ownerID string, folderID *string, rawName string, staged *storage.StagedBlob) (domain.File, error) {
+	if staged != nil {
+		defer staged.ReleaseReservation()
+	}
 	name, err := storage.ValidateItemName(rawName)
 	if err != nil {
 		return domain.File{}, err
@@ -739,7 +862,8 @@ func (s *FileService) ListFiles(ctx context.Context, ownerID string, filter repo
 
 // UpdateFile renames and/or moves a file atomically inside a Writer transaction.
 // When the filename extension changes, recalculates mime_type, is_plain_text, is_previewable,
-// updates the FTS5 index, and schedules thumbnail regeneration.
+// and FTS5 content OUTSIDE any SQLite Writer transaction (avoiding SQLITE_BUSY during large
+// blob UTF-8 validation), then verifies blob_id/version atomically on commit.
 func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in UpdateFileInput) (domain.File, error) {
 	var cleanName *string
 	if in.Name != nil {
@@ -750,56 +874,52 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 		cleanName = &clean
 	}
 
-	res, err := s.files.UpdateMetadataWithIndex(ctx, repository.FileMetadataUpdateParams{
-		ID:         fileID,
-		OwnerID:    ownerID,
-		Name:       cleanName,
-		FolderID:   in.FolderID,
-		MoveToRoot: in.MoveToRoot,
-		UpdatedAt:  s.nowFn().UTC(),
-		ReclassifyOnExtChange: func(cur domain.File, newName string) (string, bool, string, error) {
-			bf, oerr := s.blobs.Open(cur.BlobID)
-			if oerr != nil {
-				return "", false, "", oerr
+	var (
+		res repository.FileMetadataUpdateResult
+		err error
+	)
+	const maxReclassifyRetries = 3
+	for attempt := 0; attempt < maxReclassifyRetries; attempt++ {
+		var precomputed *repository.PrecomputedFileClassification
+		if cleanName != nil {
+			cur, gerr := s.files.GetByID(ctx, ownerID, fileID)
+			if gerr != nil {
+				if errors.Is(gerr, sql.ErrNoRows) {
+					return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Archivo no encontrado.")
+				}
+				return domain.File{}, gerr
 			}
-			sample := make([]byte, 8*1024)
-			sampleLen, readErr := io.ReadFull(bf, sample)
-			closeErr := bf.Close()
-			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
-				return "", false, "", readErr
-			}
-			if closeErr != nil {
-				return "", false, "", closeErr
-			}
-			sample = sample[:sampleLen]
-			isComplete := cur.SizeBytes <= int64(sampleLen)
-			mimeType, isPlain := storage.DetectMIMEAndPlainText(newName, sample, isComplete)
-
-			body := ""
-			if isPlain {
-				if cur.SizeBytes <= s.maxTextEditBytes {
-					fullData, rerr := s.blobs.ReadAll(cur.BlobID, s.maxTextEditBytes)
-					if rerr != nil {
-						return "", false, "", rerr
-					}
-					if verr := storage.ValidatePlainTextPayload(newName, fullData); verr != nil {
-						isPlain = false
-					} else {
-						body = string(fullData)
-					}
-				} else {
-					validUTF8, verr := s.blobs.IsValidUTF8Stream(cur.BlobID)
-					if verr != nil {
-						return "", false, "", verr
-					}
-					if !validUTF8 {
-						isPlain = false
-					}
+			oldExt := strings.ToLower(filepath.Ext(cur.Name))
+			newExt := strings.ToLower(filepath.Ext(*cleanName))
+			if oldExt != newExt {
+				precomputed, err = s.reclassifyFileOutsideTx(cur, *cleanName)
+				if err != nil {
+					return domain.File{}, err
 				}
 			}
-			return mimeType, isPlain, body, nil
-		},
-	})
+		}
+
+		res, err = s.files.UpdateMetadataWithIndex(ctx, repository.FileMetadataUpdateParams{
+			ID:          fileID,
+			OwnerID:     ownerID,
+			Name:        cleanName,
+			FolderID:    in.FolderID,
+			MoveToRoot:  in.MoveToRoot,
+			UpdatedAt:   s.nowFn().UTC(),
+			Precomputed: precomputed,
+		})
+		if errors.Is(err, repository.ErrFileReclassificationStale) {
+			if attempt == maxReclassifyRetries-1 {
+				return domain.File{}, domain.NewError(
+					http.StatusConflict,
+					domain.ErrCodeConflictModified,
+					"El archivo fue modificado concurrentemente al cambiar su extensión. Inténtalo de nuevo.",
+				)
+			}
+			continue
+		}
+		break
+	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return domain.File{}, domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Archivo no encontrado.")
@@ -826,6 +946,55 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 		}
 	}
 	return updated, nil
+}
+
+func (s *FileService) reclassifyFileOutsideTx(cur domain.File, newName string) (*repository.PrecomputedFileClassification, error) {
+	bf, oerr := s.blobs.Open(cur.BlobID)
+	if oerr != nil {
+		return nil, oerr
+	}
+	sample := make([]byte, 8*1024)
+	sampleLen, readErr := io.ReadFull(bf, sample)
+	closeErr := bf.Close()
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		return nil, readErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	sample = sample[:sampleLen]
+	isComplete := cur.SizeBytes <= int64(sampleLen)
+	mimeType, isPlain := storage.DetectMIMEAndPlainText(newName, sample, isComplete)
+
+	body := ""
+	if isPlain {
+		if cur.SizeBytes <= s.maxTextEditBytes {
+			fullData, rerr := s.blobs.ReadAll(cur.BlobID, s.maxTextEditBytes)
+			if rerr != nil {
+				return nil, rerr
+			}
+			if verr := storage.ValidatePlainTextPayload(newName, fullData); verr != nil {
+				isPlain = false
+			} else {
+				body = string(fullData)
+			}
+		} else {
+			validUTF8, verr := s.blobs.IsValidUTF8Stream(cur.BlobID)
+			if verr != nil {
+				return nil, verr
+			}
+			if !validUTF8 {
+				isPlain = false
+			}
+		}
+	}
+	return &repository.PrecomputedFileClassification{
+		ExpectedBlobID:  cur.BlobID,
+		ExpectedVersion: cur.Version,
+		MimeType:        mimeType,
+		IsPlainText:     isPlain,
+		IndexBody:       body,
+	}, nil
 }
 
 // CopyFile creates a deduplicated copy of a file with atomic collision auto-renaming.

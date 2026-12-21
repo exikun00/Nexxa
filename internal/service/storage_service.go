@@ -14,10 +14,11 @@ import (
 	"github.com/exikun00/Nexxa/internal/storage"
 )
 
-// FileQuotaStats describes physical storage consumption for uploaded files (active + trash).
+// FileQuotaStats describes physical storage consumption for uploaded files and notes (active + trash).
 type FileQuotaStats struct {
 	MaxBytes        int64   `json:"max_bytes"`
 	UsedBytes       int64   `json:"used_bytes"`
+	NotesBytes      int64   `json:"notes_bytes,omitempty"`
 	RemainingBytes  int64   `json:"remaining_bytes"`
 	UsagePercent    float64 `json:"usage_percent"`
 	OverQuota       bool    `json:"over_quota"`
@@ -55,14 +56,16 @@ type ThumbnailStatsProvider interface {
 	Stats() ThumbnailQuotaStats
 }
 
-// StorageService calculates physical blob usage, category breakdowns, and enforces upload quotas.
+// StorageService calculates physical blob + note usage, category breakdowns, and enforces quotas.
 type StorageService struct {
 	files             *repository.FileRepository
 	blobs             *storage.BlobStore
 	maxStorageBytes   int64
 	maxThumbnailBytes int64
 	mu                sync.RWMutex
+	notes             *repository.NoteRepository
 	thumbProvider     ThumbnailStatsProvider
+	inFlightBytes     int64
 }
 
 // NewStorageService creates a StorageService enforcing maxStorageBytes for uploaded blobs.
@@ -94,6 +97,28 @@ func (s *StorageService) SetThumbnailStatsProvider(provider ThumbnailStatsProvid
 	s.mu.Lock()
 	s.thumbProvider = provider
 	s.mu.Unlock()
+}
+
+// SetNoteRepository attaches an optional NoteRepository so Markdown notes (active + trash)
+// are accounted for in UsedBytes, Categories.TextBytes, and quota checks.
+func (s *StorageService) SetNoteRepository(notes *repository.NoteRepository) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.notes = notes
+	s.mu.Unlock()
+}
+
+// InFlightBytes returns the total number of bytes currently reserved for in-progress staging/writes.
+func (s *StorageService) InFlightBytes() int64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.RLock()
+	v := s.inFlightBytes
+	s.mu.RUnlock()
+	return v
 }
 
 // MaxStorageBytes returns the configured storage cap for uploaded blobs in bytes.
@@ -145,6 +170,24 @@ func (s *StorageService) GetStats(ctx context.Context) (StorageStats, error) {
 		}
 	}
 
+	s.mu.RLock()
+	notesRepo := s.notes
+	provider := s.thumbProvider
+	s.mu.RUnlock()
+
+	var notesBytes int64
+	if notesRepo != nil {
+		nb, err := notesRepo.TotalBytes(ctx)
+		if err != nil {
+			return StorageStats{}, err
+		}
+		if nb > 0 {
+			notesBytes = nb
+			usedBytes += nb
+			categories.TextBytes += nb
+		}
+	}
+
 	remaining := s.maxStorageBytes - usedBytes
 	if remaining < 0 {
 		remaining = 0
@@ -162,16 +205,13 @@ func (s *StorageService) GetStats(ctx context.Context) (StorageStats, error) {
 	fileStats := FileQuotaStats{
 		MaxBytes:        s.maxStorageBytes,
 		UsedBytes:       usedBytes,
+		NotesBytes:      notesBytes,
 		RemainingBytes:  remaining,
 		UsagePercent:    usagePercent,
 		OverQuota:       usedBytes > s.maxStorageBytes,
 		UploadsDisabled: s.maxStorageBytes == 0,
 		MissingBlobs:    missingBlobs,
 	}
-
-	s.mu.RLock()
-	provider := s.thumbProvider
-	s.mu.RUnlock()
 
 	var thumbStats ThumbnailQuotaStats
 	if provider != nil {
@@ -205,6 +245,14 @@ func (s *StorageService) CheckOnStartup(ctx context.Context, logger *slog.Logger
 		return StorageStats{}, err
 	}
 
+	if stats.Files.MissingBlobs > 0 {
+		logger.Error("storage integrity alert: missing blobs detected on disk",
+			"missing_blobs", stats.Files.MissingBlobs,
+			"used_bytes", stats.Files.UsedBytes,
+			"max_bytes", stats.Files.MaxBytes,
+		)
+	}
+
 	if stats.Files.OverQuota {
 		logger.Warn("storage quota exceeded on startup",
 			"used_bytes", stats.Files.UsedBytes,
@@ -226,9 +274,136 @@ func (s *StorageService) CheckOnStartup(ctx context.Context, logger *slog.Logger
 	return stats, nil
 }
 
+// CheckQuota verifies that adding additionalBytes does not exceed MaxStorageBytes,
+// accounting for committed files, notes, and in-flight staging bytes.
+func (s *StorageService) CheckQuota(ctx context.Context, additionalBytes int64) error {
+	if s == nil {
+		return nil
+	}
+	if s.maxStorageBytes == 0 {
+		return storageUploadsDisabledError()
+	}
+
+	stats, err := s.GetStats(ctx)
+	if err != nil {
+		return err
+	}
+	if stats.Files.OverQuota {
+		return storageQuotaExceededError()
+	}
+	if additionalBytes < 0 {
+		additionalBytes = 0
+	}
+	inFlight := s.InFlightBytes()
+	if stats.Files.UsedBytes+inFlight+additionalBytes > s.maxStorageBytes {
+		return storageQuotaExceededError()
+	}
+	return nil
+}
+
+// ReserveInFlight atomically reserves bytes against the remaining storage quota
+// (usedBytes + inFlightBytes + bytes <= maxStorageBytes) and returns an idempotent release function.
+func (s *StorageService) ReserveInFlight(ctx context.Context, bytes int64) (func(), error) {
+	if s == nil {
+		return func() {}, nil
+	}
+	if s.maxStorageBytes == 0 {
+		return nil, storageUploadsDisabledError()
+	}
+
+	stats, err := s.GetStats(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if stats.Files.OverQuota {
+		return nil, storageQuotaExceededError()
+	}
+	if bytes <= 0 {
+		return func() {}, nil
+	}
+
+	s.mu.Lock()
+	if stats.Files.UsedBytes+s.inFlightBytes+bytes > s.maxStorageBytes {
+		s.mu.Unlock()
+		return nil, storageQuotaExceededError()
+	}
+	s.inFlightBytes += bytes
+	s.mu.Unlock()
+
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.inFlightBytes -= bytes
+			if s.inFlightBytes < 0 {
+				s.inFlightBytes = 0
+			}
+			s.mu.Unlock()
+		})
+	}, nil
+}
+
+// StartStreamingReservation inspects current committed + in-flight usage before staging an upload
+// stream to disk. Returns immediately with 507 if uploads are disabled, over quota, or remaining <= 0.
+// The returned reserveChunk hook atomically reserves each incoming chunk before it is written to disk,
+// and releaseAll frees all bytes reserved by this upload stream (idempotent).
+func (s *StorageService) StartStreamingReservation(ctx context.Context) (remaining int64, reserveChunk func(delta int64) error, releaseAll func(), err error) {
+	if s == nil {
+		return -1, nil, func() {}, nil
+	}
+	if s.maxStorageBytes == 0 {
+		return 0, nil, nil, storageUploadsDisabledError()
+	}
+
+	stats, err := s.GetStats(ctx)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	if stats.Files.OverQuota {
+		return 0, nil, nil, storageQuotaExceededError()
+	}
+
+	s.mu.Lock()
+	avail := s.maxStorageBytes - stats.Files.UsedBytes - s.inFlightBytes
+	s.mu.Unlock()
+	if avail <= 0 {
+		return 0, nil, nil, storageQuotaExceededError()
+	}
+
+	var (
+		reserved int64
+		once     sync.Once
+	)
+	reserveChunk = func(delta int64) error {
+		if delta <= 0 {
+			return nil
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if stats.Files.UsedBytes+s.inFlightBytes+delta > s.maxStorageBytes {
+			return storageQuotaExceededError()
+		}
+		s.inFlightBytes += delta
+		reserved += delta
+		return nil
+	}
+	releaseAll = func() {
+		once.Do(func() {
+			s.mu.Lock()
+			s.inFlightBytes -= reserved
+			if s.inFlightBytes < 0 {
+				s.inFlightBytes = 0
+			}
+			reserved = 0
+			s.mu.Unlock()
+		})
+	}
+	return avail, reserveChunk, releaseAll, nil
+}
+
 // PreCheckUpload performs a fast quota check before streaming an upload to disk.
-// Rejects immediately when uploads are disabled (max == 0), storage is already over quota,
-// or estimatedPayloadBytes mathematically cannot fit even with deduplication.
+// Rejects immediately when uploads are disabled (max == 0), storage is already full/over quota,
+// or estimatedPayloadBytes exceeds the remaining available quota (including in-flight uploads).
 func (s *StorageService) PreCheckUpload(ctx context.Context, estimatedPayloadBytes int64) error {
 	if s == nil {
 		return nil
@@ -245,9 +420,11 @@ func (s *StorageService) PreCheckUpload(ctx context.Context, estimatedPayloadByt
 		return storageQuotaExceededError()
 	}
 
-	if estimatedPayloadBytes > 0 &&
-		estimatedPayloadBytes > stats.Files.UsedBytes &&
-		stats.Files.UsedBytes+estimatedPayloadBytes > s.maxStorageBytes {
+	avail := s.maxStorageBytes - stats.Files.UsedBytes - s.InFlightBytes()
+	if avail <= 0 {
+		return storageQuotaExceededError()
+	}
+	if estimatedPayloadBytes > 0 && estimatedPayloadBytes > avail {
 		return storageQuotaExceededError()
 	}
 	return nil

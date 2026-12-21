@@ -43,17 +43,45 @@ func (s *BlobStore) Unlock() {
 // StagedBlob represents an uploaded/hashed temporary file ready to be committed into CAS
 // or discarded if an existing blob with the same SHA-256 is reused.
 type StagedBlob struct {
-	store     *BlobStore
-	tempPath  string
-	SizeBytes int64
-	SHA256    string
-	Sample    []byte
-	done      bool
+	store       *BlobStore
+	tempPath    string
+	SizeBytes   int64
+	SHA256      string
+	Sample      []byte
+	done        bool
+	releaseOnce sync.Once
+	onRelease   func()
 }
 
-// Discard removes the staged temp file if it has not yet been committed or discarded.
+// SetOnRelease registers a cleanup callback (such as releasing in-flight quota bytes)
+// that executes at most once when ReleaseReservation or Discard is called.
+func (b *StagedBlob) SetOnRelease(fn func()) {
+	if b == nil {
+		return
+	}
+	b.onRelease = fn
+}
+
+// ReleaseReservation invokes the registered onRelease callback at most once.
+func (b *StagedBlob) ReleaseReservation() {
+	if b == nil {
+		return
+	}
+	b.releaseOnce.Do(func() {
+		if b.onRelease != nil {
+			b.onRelease()
+		}
+	})
+}
+
+// Discard removes the staged temp file if it has not yet been committed or discarded
+// and releases any associated reservation.
 func (b *StagedBlob) Discard() {
-	if b == nil || b.done {
+	if b == nil {
+		return
+	}
+	defer b.ReleaseReservation()
+	if b.done {
 		return
 	}
 	b.done = true
@@ -178,6 +206,14 @@ func (b *StagedBlob) CommitCAS() (blobID string, deduplicated bool, err error) {
 // StageStream streams r to a temporary file while computing SHA-256, size, and an 8 KiB sample.
 // Rejects payloads exceeding maxBytes with 413 PAYLOAD_TOO_LARGE.
 func (s *BlobStore) StageStream(r io.Reader, maxBytes int64) (*StagedBlob, error) {
+	return s.StageStreamBounded(r, maxBytes, nil)
+}
+
+// StageStreamBounded streams r to a temporary file while computing SHA-256, size, and an 8 KiB sample.
+// When onWrite is non-nil, it is invoked before/during writing each chunk with the chunk byte count;
+// returning an error from onWrite aborts staging immediately and removes the temporary file.
+// Rejects payloads exceeding maxBytes with 413 PAYLOAD_TOO_LARGE.
+func (s *BlobStore) StageStreamBounded(r io.Reader, maxBytes int64, onWrite func(delta int64) error) (*StagedBlob, error) {
 	if maxBytes <= 0 {
 		return nil, errors.New("maxBytes must be positive")
 	}
@@ -197,11 +233,20 @@ func (s *BlobStore) StageStream(r io.Reader, maxBytes int64) (*StagedBlob, error
 
 	hasher := sha256.New()
 	sampleBuf := &limitedBuffer{max: sampleMaxBytes}
-	mw := io.MultiWriter(tmpFile, hasher, sampleBuf)
+	writers := []io.Writer{tmpFile, hasher, sampleBuf}
+	if onWrite != nil {
+		// Check chunk budget BEFORE writing bytes to disk.
+		writers = []io.Writer{chunkGuardWriter{onWrite: onWrite}, tmpFile, hasher, sampleBuf}
+	}
+	mw := io.MultiWriter(writers...)
 
 	limitedReader := io.LimitReader(r, maxBytes+1)
 	written, err := io.Copy(mw, limitedReader)
 	if err != nil {
+		var appErr *domain.AppError
+		if errors.As(err, &appErr) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("stream staged blob write: %w", err)
 	}
 	if written > maxBytes {
@@ -227,6 +272,20 @@ func (s *BlobStore) StageStream(r io.Reader, maxBytes int64) (*StagedBlob, error
 		SHA256:    hex.EncodeToString(hasher.Sum(nil)),
 		Sample:    sampleBuf.Bytes(),
 	}, nil
+}
+
+type chunkGuardWriter struct {
+	onWrite func(delta int64) error
+}
+
+func (g chunkGuardWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if err := g.onWrite(int64(len(p))); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // StageBytes stages an in-memory byte slice for CAS deduplication.

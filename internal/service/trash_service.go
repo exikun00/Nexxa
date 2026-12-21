@@ -70,7 +70,11 @@ func NewTrashService(
 func (s *TrashService) List(ctx context.Context, ownerID string) ([]repository.TrashItem, error) {
 	days := s.retentionDays
 	if s.users != nil {
-		if userDays, err := s.users.GetTrashRetentionDays(ctx, ownerID, s.retentionDays); err == nil && userDays >= 1 {
+		userDays, err := s.users.GetTrashRetentionDays(ctx, ownerID, s.retentionDays)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil && userDays >= 1 {
 			days = userDays
 		}
 	}

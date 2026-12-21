@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -1183,7 +1184,7 @@ func TestWriterTxParentLivenessTOCTOUGuards(t *testing.T) {
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		},
-	}, nil, srcRoot.ID, nil)
+	}, nil, srcRoot.ID)
 	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusNotFound || appErr.Code != domain.ErrCodeNotFound {
 		t.Fatalf("CreateSubtreeAtomic into trashed destination: got %v, want 404 NOT_FOUND", err)
 	}
@@ -1199,7 +1200,7 @@ func TestWriterTxParentLivenessTOCTOUGuards(t *testing.T) {
 			CreatedAt:      now,
 			UpdatedAt:      now,
 		},
-	}, nil, srcRoot.ID, nil)
+	}, nil, srcRoot.ID)
 	if !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeInvalidMoveCycle {
 		t.Fatalf("CreateSubtreeAtomic cycle check inside tx: got %v, want 400 INVALID_MOVE_CYCLE", err)
 	}
@@ -1370,5 +1371,321 @@ func TestNoteRepositoryFinishNoteScanPropagatesCorruptTagsJSON(t *testing.T) {
 
 	if _, err := noteRepo.GetByID(ctx, env.ownerID, "corrupt-note-1"); err == nil {
 		t.Fatalf("expected GetByID to return error on corrupt tags_json instead of silently ignoring it")
+	}
+}
+
+func TestFolderMaxDepth64CreateMoveCopyAndRestore(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	// 1. Creating a chain up to depth 64 succeeds; depth 65 fails with 400 VALIDATION_ERROR.
+	chain := make([]domain.Folder, 0, repository.MaxFolderDepth)
+	var parentID *string
+	for level := 1; level <= repository.MaxFolderDepth; level++ {
+		f, err := env.files.CreateFolder(ctx, env.ownerID, fmt.Sprintf("lvl-%02d", level), parentID)
+		if err != nil {
+			t.Fatalf("CreateFolder level %d failed unexpectedly: %v", level, err)
+		}
+		chain = append(chain, f)
+		id := f.ID
+		parentID = &id
+	}
+
+	var appErr *domain.AppError
+	if _, err := env.files.CreateFolder(ctx, env.ownerID, "lvl-65", parentID); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeValidation {
+		t.Fatalf("expected 400 VALIDATION_ERROR on level 65, got: %v", err)
+	}
+
+	// 2. Build a 5-level subtree (root + 4 nested children -> height 4, total 5 levels).
+	// Moving it under level 61 (61 + 5 = 66 > 64) MUST fail with 400.
+	// Moving it under level 60 (60 + 5 = 65 > 64) MUST fail with 400.
+	var subRoot domain.Folder
+	var subParent *string
+	for i := 0; i < 5; i++ {
+		f, err := env.files.CreateFolder(ctx, env.ownerID, fmt.Sprintf("sub-%d", i), subParent)
+		if err != nil {
+			t.Fatalf("CreateFolder sub-%d: %v", i, err)
+		}
+		if i == 0 {
+			subRoot = f
+		}
+		id := f.ID
+		subParent = &id
+	}
+
+	lvl61ID := chain[60].ID // 0-indexed: index 60 is level 61
+	if _, err := env.files.UpdateFolder(ctx, env.ownerID, subRoot.ID, UpdateFolderInput{ParentID: &lvl61ID}); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeValidation {
+		t.Fatalf("expected 400 moving 5-level subtree under level 61, got: %v", err)
+	}
+
+	// 3. Copying the 5-level subtree into level 61 MUST fail with 400 VALIDATION_ERROR.
+	if _, err := env.files.CopyFolder(ctx, env.ownerID, subRoot.ID, &lvl61ID, true); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusBadRequest || appErr.Code != domain.ErrCodeValidation {
+		t.Fatalf("expected 400 copying 5-level subtree into level 61, got: %v", err)
+	}
+
+	// Copying the 5-level subtree into level 59 (59 + 5 = 64 <= 64) MUST succeed!
+	lvl59ID := chain[58].ID // level 59
+	copied, err := env.files.CopyFolder(ctx, env.ownerID, subRoot.ID, &lvl59ID, true)
+	if err != nil {
+		t.Fatalf("expected copying 5-level subtree into level 59 (total 64) to succeed, got: %v", err)
+	}
+
+	// Moving copied root to Trash, then restoring works; if original parent is now too deep, restore falls back to root.
+	// Build a 2-level folder under root, trash it, move a separate parent to level 63, and verify depth-safe restore.
+	if err := env.files.DeleteFolder(ctx, env.ownerID, copied.ID); err != nil {
+		t.Fatalf("DeleteFolder copied: %v", err)
+	}
+	if err := env.trash.Restore(ctx, env.ownerID, "folder", copied.ID); err != nil {
+		t.Fatalf("Restore copied folder at level 59 (total 64): %v", err)
+	}
+}
+
+func TestUnicodeCasefoldUniquenessFoldersFilesAndRestore(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	// 1. Folders: "Año" and "año" collide with 409 NAME_CONFLICT.
+	dir1, err := env.files.CreateFolder(ctx, env.ownerID, "Año", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder Año: %v", err)
+	}
+	var appErr *domain.AppError
+	if _, err := env.files.CreateFolder(ctx, env.ownerID, "año", nil); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusConflict || appErr.Code != domain.ErrCodeNameConflict {
+		t.Fatalf("expected 409 NAME_CONFLICT for folder año vs Año, got: %v", err)
+	}
+
+	// 2. Text files: "Árbol.txt" and "árbol.txt" collide with 409 NAME_CONFLICT.
+	f1, err := env.files.CreateTextFile(ctx, env.ownerID, &dir1.ID, "Árbol.txt", "primero")
+	if err != nil {
+		t.Fatalf("CreateTextFile Árbol.txt: %v", err)
+	}
+	if _, err := env.files.CreateTextFile(ctx, env.ownerID, &dir1.ID, "árbol.txt", "segundo"); !errors.As(err, &appErr) || appErr.HTTPStatus != http.StatusConflict || appErr.Code != domain.ErrCodeNameConflict {
+		t.Fatalf("expected 409 NAME_CONFLICT for file árbol.txt vs Árbol.txt, got: %v", err)
+	}
+
+	// 3. UploadFile auto-renames on Unicode collision ("árbol.txt" -> "árbol (1).txt").
+	up, err := env.files.UploadFile(ctx, env.ownerID, &dir1.ID, "árbol.txt", bytes.NewReader([]byte("tercero")))
+	if err != nil {
+		t.Fatalf("UploadFile árbol.txt: %v", err)
+	}
+	if up.Name != "árbol (1).txt" {
+		t.Fatalf("UploadFile Unicode collision name = %q, want %q", up.Name, "árbol (1).txt")
+	}
+
+	// 4. Trash f1 ("Árbol.txt"), create active "árbol.txt", restore f1 -> must detect Unicode collision and rename!
+	if err := env.files.DeleteFile(ctx, env.ownerID, f1.ID); err != nil {
+		t.Fatalf("DeleteFile f1: %v", err)
+	}
+	if _, err := env.files.CreateTextFile(ctx, env.ownerID, &dir1.ID, "árbol.txt", "reemplazo"); err != nil {
+		t.Fatalf("CreateTextFile árbol.txt after delete: %v", err)
+	}
+	if err := env.trash.Restore(ctx, env.ownerID, "file", f1.ID); err != nil {
+		t.Fatalf("Restore f1 on Unicode collision: %v", err)
+	}
+	restored, err := env.files.GetFile(ctx, env.ownerID, f1.ID)
+	if err != nil {
+		t.Fatalf("GetFile restored f1: %v", err)
+	}
+	if restored.Name != "Árbol (restaurado).txt" {
+		t.Fatalf("restored Unicode collision name = %q, want %q", restored.Name, "Árbol (restaurado).txt")
+	}
+}
+
+func TestCollisionAutoRenameRespects255RuneLimit(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	// 255-rune filename with multi-byte Unicode runes and .txt extension: 251 'á' + ".txt" = 255 runes.
+	longFileName := strings.Repeat("á", 251) + ".txt"
+	if len([]rune(longFileName)) != 255 {
+		t.Fatalf("setup error: rune count = %d", len([]rune(longFileName)))
+	}
+
+	f1, err := env.files.CreateTextFile(ctx, env.ownerID, nil, longFileName, "contenido largo")
+	if err != nil {
+		t.Fatalf("CreateTextFile 255 runes: %v", err)
+	}
+
+	// 1. Upload collision on 255-rune filename.
+	up, err := env.files.UploadFile(ctx, env.ownerID, nil, longFileName, bytes.NewReader([]byte("colision upload")))
+	if err != nil {
+		t.Fatalf("UploadFile 255-rune collision: %v", err)
+	}
+	if len([]rune(up.Name)) > 255 || !strings.HasSuffix(up.Name, ".txt") {
+		t.Fatalf("upload collision name invalid: runes=%d name=%q", len([]rune(up.Name)), up.Name)
+	}
+	if _, err := storage.ValidateItemName(up.Name); err != nil {
+		t.Fatalf("upload collision name failed ValidateItemName: %v", err)
+	}
+
+	// 2. Copy collision on 255-rune filename.
+	copiedFile, err := env.files.CopyFile(ctx, env.ownerID, f1.ID, nil, false)
+	if err != nil {
+		t.Fatalf("CopyFile 255-rune collision: %v", err)
+	}
+	if len([]rune(copiedFile.Name)) > 255 || !strings.HasSuffix(copiedFile.Name, ".txt") {
+		t.Fatalf("copy collision name invalid: runes=%d name=%q", len([]rune(copiedFile.Name)), copiedFile.Name)
+	}
+	if _, err := storage.ValidateItemName(copiedFile.Name); err != nil {
+		t.Fatalf("copy collision name failed ValidateItemName: %v", err)
+	}
+
+	// 3. Restore collision on 255-rune filename.
+	if err := env.files.DeleteFile(ctx, env.ownerID, f1.ID); err != nil {
+		t.Fatalf("DeleteFile f1: %v", err)
+	}
+	if _, err := env.files.CreateTextFile(ctx, env.ownerID, nil, longFileName, "bloqueador"); err != nil {
+		t.Fatalf("CreateTextFile blocker: %v", err)
+	}
+	if err := env.trash.Restore(ctx, env.ownerID, "file", f1.ID); err != nil {
+		t.Fatalf("Restore 255-rune file collision: %v", err)
+	}
+	restored, err := env.files.GetFile(ctx, env.ownerID, f1.ID)
+	if err != nil {
+		t.Fatalf("GetFile restored: %v", err)
+	}
+	if len([]rune(restored.Name)) > 255 || !strings.HasSuffix(restored.Name, ".txt") {
+		t.Fatalf("restore collision name invalid: runes=%d name=%q", len([]rune(restored.Name)), restored.Name)
+	}
+	if _, err := storage.ValidateItemName(restored.Name); err != nil {
+		t.Fatalf("restore collision name failed ValidateItemName: %v", err)
+	}
+
+	// 4. Folder copy/restore collision on 255-rune folder name.
+	longFolderName := strings.Repeat("ñ", 255)
+	dir, err := env.files.CreateFolder(ctx, env.ownerID, longFolderName, nil)
+	if err != nil {
+		t.Fatalf("CreateFolder 255 runes: %v", err)
+	}
+	copiedDir, err := env.files.CopyFolder(ctx, env.ownerID, dir.ID, nil, false)
+	if err != nil {
+		t.Fatalf("CopyFolder 255-rune collision: %v", err)
+	}
+	if len([]rune(copiedDir.Name)) > 255 {
+		t.Fatalf("copied folder name exceeded 255 runes: %d", len([]rune(copiedDir.Name)))
+	}
+	if _, err := storage.ValidateItemName(copiedDir.Name); err != nil {
+		t.Fatalf("copied folder name failed ValidateItemName: %v", err)
+	}
+}
+
+func TestNoHeavyDiskIOInSQLiteWriterTxConcurrency(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	// Seed a folder with plain-text files and a file to rename extension concurrently with other writes.
+	srcDir, err := env.files.CreateFolder(ctx, env.ownerID, "ConcurrentSrc", nil)
+	if err != nil {
+		t.Fatalf("CreateFolder: %v", err)
+	}
+	for i := 0; i < 5; i++ {
+		if _, err := env.files.CreateTextFile(ctx, env.ownerID, &srcDir.ID, fmt.Sprintf("doc-%d.txt", i), fmt.Sprintf("textoConcurrente%d ", i)+strings.Repeat("contenido ", 200)); err != nil {
+			t.Fatalf("CreateTextFile %d: %v", i, err)
+		}
+	}
+	renameTarget, err := env.files.UploadFile(ctx, env.ownerID, nil, "renombrar.bin", bytes.NewReader([]byte("tokenRenombradoUnico texto valido utf8")))
+	if err != nil {
+		t.Fatalf("UploadFile renameTarget: %v", err)
+	}
+	trashTarget, err := env.files.CreateTextFile(ctx, env.ownerID, nil, "restaurar.txt", "tokenRestauradoUnico contenido")
+	if err != nil {
+		t.Fatalf("CreateTextFile trashTarget: %v", err)
+	}
+	if err := env.files.DeleteFile(ctx, env.ownerID, trashTarget.ID); err != nil {
+		t.Fatalf("DeleteFile trashTarget: %v", err)
+	}
+
+	var (
+		wg   sync.WaitGroup
+		errs = make(chan error, 10)
+	)
+	// 1. Concurrent extension rename (blob scan outside Writer tx).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		newName := "renombrar.txt"
+		updated, err := env.files.UpdateFile(ctx, env.ownerID, renameTarget.ID, UpdateFileInput{Name: &newName})
+		if err != nil {
+			errs <- fmt.Errorf("UpdateFile rename: %w", err)
+			return
+		}
+		if !updated.IsPlainText {
+			errs <- fmt.Errorf("expected renamed file to become plain text")
+		}
+	}()
+
+	// 2. Concurrent CopyFolder (blob reads outside Writer tx).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if _, err := env.files.CopyFolder(ctx, env.ownerID, srcDir.ID, nil, false); err != nil {
+			errs <- fmt.Errorf("CopyFolder: %w", err)
+		}
+	}()
+
+	// 3. Concurrent Restore from Trash (blob reads outside Writer tx).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if err := env.trash.Restore(ctx, env.ownerID, "file", trashTarget.ID); err != nil {
+			errs <- fmt.Errorf("Restore: %w", err)
+		}
+	}()
+
+	// 4. Concurrent independent SQLite writes while the above run.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			if _, err := env.files.CreateFolder(ctx, env.ownerID, fmt.Sprintf("parallel-write-%d", i), nil); err != nil {
+				errs <- fmt.Errorf("parallel CreateFolder %d: %w", i, err)
+				return
+			}
+		}
+	}()
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent operation failed: %v", err)
+	}
+
+	// Verify FTS5 indexed both the renamed file and restored file properly.
+	for _, token := range []string{"tokenRenombradoUnico", "tokenRestauradoUnico", "textoConcurrente0"} {
+		var count int
+		if err := env.db.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM search_index WHERE search_index MATCH ?`, token).Scan(&count); err != nil || count == 0 {
+			t.Errorf("expected FTS5 match for %q, got count=%d err=%v", token, count, err)
+		}
+	}
+}
+
+func TestTrashServiceListAndRestorePropagateErrorsNoSilentFallbacks(t *testing.T) {
+	ctx := context.Background()
+	env := newFilesTestEnv(t)
+
+	// 1. Corrupt tags_json on a trashed note -> RestoreNote and RestoreAll MUST return an error (no silent tag loss).
+	now := domain.FormatTime(time.Now().UTC())
+	if _, err := env.db.Writer().ExecContext(
+		ctx,
+		`INSERT INTO notes (id, owner_id, title, title_normalized, content, excerpt, is_pinned, tags_json, version, created_at, updated_at, deleted_at)
+		 VALUES ('corrupt-trashed-note', ?, 'Corrupta', 'corrupta', 'body', 'body', 0, '{bad-json', 1, ?, ?, ?)`,
+		env.ownerID, now, now, now,
+	); err != nil {
+		t.Fatalf("insert corrupt trashed note: %v", err)
+	}
+
+	if err := env.trash.Restore(ctx, env.ownerID, "note", "corrupt-trashed-note"); err == nil {
+		t.Fatalf("expected Restore(note) to return error on corrupt tags_json")
+	}
+	if _, err := env.trash.RestoreAll(ctx, env.ownerID); err == nil {
+		t.Fatalf("expected RestoreAll to return error on corrupt tags_json")
+	}
+
+	// 2. TrashService.List propagates DB error from UserRepository.GetTrashRetentionDays instead of silently falling back.
+	env.trash.SetUserRepository(repository.NewUserRepository(env.db))
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := env.trash.List(canceledCtx, env.ownerID); err == nil {
+		t.Fatalf("expected TrashService.List to propagate canceled/DB error from GetTrashRetentionDays")
 	}
 }

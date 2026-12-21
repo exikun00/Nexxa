@@ -261,6 +261,8 @@ func (r *ShareRepository) RevokeAllByOwner(ctx context.Context, ownerID string, 
 // RevokeByFolderSubtree permanently deletes all share links owned by ownerID pointing to
 // rootFolderID, any descendant folder in its subtree, or any file belonging to that subtree,
 // and returns the deleted public tokens.
+// Invariant: active folder depth is capped at MaxFolderDepth (64), so depth < 128 covers 100%
+// of valid trees (with a 2x margin for any legacy data) without silent truncation.
 func (r *ShareRepository) RevokeByFolderSubtree(ctx context.Context, ownerID, rootFolderID string) ([]string, error) {
 	tx, err := r.db.Writer().BeginTx(ctx, nil)
 	if err != nil {
