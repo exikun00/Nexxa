@@ -6,10 +6,11 @@ import { useI18n } from '../../i18n';
 import { NxaLogo } from '../../components/ui/NxaLogo';
 import { Input } from '../../components/ui/Input';
 import { Button } from '../../components/ui/Button';
+import { Spinner } from '../../components/ui/Badge';
 import { PROJECT_META } from '../../config/projectMeta';
 
 export function LoginPage() {
-  const { user, login } = useAuth();
+  const { user, isLoading, login } = useAuth();
   const { t } = useI18n();
   const navigate = useNavigate();
 
@@ -17,6 +18,17 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  if (isLoading) {
+    return (
+      <div
+        className="min-h-screen flex items-center justify-center"
+        style={{ backgroundColor: 'var(--bg-canvas)' }}
+      >
+        <Spinner size="lg" />
+      </div>
+    );
+  }
 
   if (user) {
     return <Navigate to={user.must_change_password ? '/first-setup' : '/files'} replace />;

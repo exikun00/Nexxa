@@ -1,13 +1,34 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { act, render, screen, waitFor, fireEvent, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
+import { createMemoryRouter, Link, Outlet, RouterProvider } from 'react-router-dom';
 import { TextFileEditor } from '../TextFileEditor';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { I18nProvider, LOCALE_STORAGE_KEY } from '../../../i18n';
 import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
 import { apiClient, ApiError } from '../../../api/apiClient';
 import * as filesApi from '../../files/filesApi';
+
+// Harmonize jsdom's AbortSignal with Node/undici's Request used internally by React Router v7 Data Router.
+const NativeRequest = globalThis.Request;
+if (typeof NativeRequest === 'function' && typeof AbortController === 'function') {
+  try {
+    new NativeRequest('http://localhost/', { signal: new AbortController().signal });
+  } catch {
+    class JsdomCompatibleRequest extends NativeRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        if (init?.signal) {
+          const { signal, ...rest } = init;
+          super(input, rest);
+          Object.defineProperty(this, 'signal', { value: signal, configurable: true });
+          return;
+        }
+        super(input, init);
+      }
+    }
+    globalThis.Request = JsdomCompatibleRequest as typeof Request;
+  }
+}
 
 function createMockRealtime() {
   const listeners = new Map<string, Set<RealtimeEventHandler>>();
@@ -41,18 +62,26 @@ function createMockRealtime() {
 }
 
 function renderEditor(fileId = 'f1', initialLocale?: string) {
-  return render(
-    <MemoryRouter initialEntries={['/files', `/files/edit/${fileId}`]} initialIndex={1}>
+  const router = createMemoryRouter(
+    [
+      { path: '/files/edit/:fileId', element: <TextFileEditor /> },
+      { path: '/files', element: <div>Files Root</div> },
+    ],
+    {
+      initialEntries: ['/files', `/files/edit/${fileId}`],
+      initialIndex: 1,
+    }
+  );
+  return {
+    router,
+    ...render(
       <I18nProvider initialLocale={initialLocale}>
         <ToastProvider>
-          <Routes>
-            <Route path="/files/edit/:fileId" element={<TextFileEditor />} />
-            <Route path="/files" element={<div>Files Root</div>} />
-          </Routes>
+          <RouterProvider router={router} />
         </ToastProvider>
       </I18nProvider>
-    </MemoryRouter>
-  );
+    ),
+  };
 }
 
 describe('TextFileEditor', () => {
@@ -212,18 +241,29 @@ describe('TextFileEditor', () => {
     });
 
     const user = userEvent.setup();
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <>
+              <nav>
+                <Link to="/notes">Ir a Notas</Link>
+              </nav>
+              <Outlet />
+            </>
+          ),
+          children: [
+            { path: '/files/edit/:fileId', element: <TextFileEditor /> },
+            { path: '/notes', element: <div>Notes Destination</div> },
+          ],
+        },
+      ],
+      { initialEntries: ['/files/edit/f1'] }
+    );
     render(
-      <MemoryRouter initialEntries={['/files/edit/f1']}>
-        <ToastProvider>
-          <nav>
-            <Link to="/notes">Ir a Notas</Link>
-          </nav>
-          <Routes>
-            <Route path="/files/edit/:fileId" element={<TextFileEditor />} />
-            <Route path="/notes" element={<div>Notes Destination</div>} />
-          </Routes>
-        </ToastProvider>
-      </MemoryRouter>
+      <ToastProvider>
+        <RouterProvider router={router} />
+      </ToastProvider>
     );
 
     const editor = await screen.findByLabelText(/editor de contenido de texto plano/i);
@@ -260,16 +300,18 @@ describe('TextFileEditor', () => {
     const putSpy = vi.spyOn(apiClient, 'put').mockResolvedValue({});
 
     const user = userEvent.setup();
+    const router = createMemoryRouter(
+      [
+        { path: '/files/edit/:fileId', element: <TextFileEditor /> },
+        { path: '/files', element: <div>Files Root</div> },
+      ],
+      { initialEntries: ['/files/edit/f-open'] }
+    );
     render(
       <RealtimeContext.Provider value={rt.value}>
-        <MemoryRouter initialEntries={['/files/edit/f-open']}>
-          <ToastProvider>
-            <Routes>
-              <Route path="/files/edit/:fileId" element={<TextFileEditor />} />
-              <Route path="/files" element={<div>Files Root</div>} />
-            </Routes>
-          </ToastProvider>
-        </MemoryRouter>
+        <ToastProvider>
+          <RouterProvider router={router} />
+        </ToastProvider>
       </RealtimeContext.Provider>
     );
 
@@ -303,7 +345,7 @@ describe('TextFileEditor', () => {
     expect(screen.getByTestId('editor-deleted-remotely-alert')).toBeInTheDocument();
   });
 
-  it('guards browser popstate (Back/Forward) when dirty: preserves edits on cancel and leaves on confirm', async () => {
+  it('guards browser history Back/Forward navigation via useBlocker when dirty: preserves edits on cancel and leaves on confirm', async () => {
     vi.spyOn(apiClient, 'get').mockResolvedValue({
       id: 'f-pop',
       name: 'borrador-popstate.txt',
@@ -313,48 +355,34 @@ describe('TextFileEditor', () => {
       updated_at: '2026-12-08T10:00:00.000Z',
     });
 
-    const pushStateSpy = vi.spyOn(window.history, 'pushState');
     const user = userEvent.setup();
-    renderEditor('f-pop');
+    const { router } = renderEditor('f-pop');
 
     const editor = await screen.findByLabelText(/editor de contenido de texto plano/i);
 
-    // Clean state: popstate does NOT open leave confirmation dialog
-    act(() => {
-      window.dispatchEvent(new PopStateEvent('popstate'));
-    });
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(pushStateSpy).not.toHaveBeenCalled();
-
-    // Dirty state: popstate intercepts navigation, restores URL via pushState, and opens confirmation modal
+    // Dirty state: browser Back (POP navigation) is blocked by useBlocker and opens confirmation modal
     await user.type(editor, ' + cambios');
-    const bubbleListener = vi.fn();
-    window.addEventListener('popstate', bubbleListener);
-    try {
-      act(() => {
-        window.dispatchEvent(new PopStateEvent('popstate'));
-      });
-    } finally {
-      window.removeEventListener('popstate', bubbleListener);
-    }
-
-    expect(bubbleListener).not.toHaveBeenCalled();
-    expect(pushStateSpy).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      await router.navigate(-1);
+    });
 
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).getByText(/tienes cambios sin guardar/i)).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/files/edit/f-pop');
 
-    // Canceling keeps user on editor with unsaved changes intact
+    // Canceling calls blocker.reset() and keeps user on editor with unsaved changes intact
     await user.click(within(dialog).getByRole('button', { name: /seguir editando/i }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(editor).toHaveValue('Contenido inicial + cambios');
+    expect(router.state.location.pathname).toBe('/files/edit/f-pop');
 
-    // Triggering popstate again and confirming discards and navigates back to /files
-    act(() => {
-      window.dispatchEvent(new PopStateEvent('popstate'));
+    // Triggering Back again and confirming calls blocker.proceed() and navigates back to /files
+    await act(async () => {
+      await router.navigate(-1);
     });
     const dialog2 = await screen.findByRole('dialog');
     await user.click(within(dialog2).getByRole('button', { name: /descartar cambios y salir/i }));
     expect(await screen.findByText('Files Root')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/files');
   });
 });

@@ -1,5 +1,5 @@
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { UNSAFE_NavigationContext, useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useBlocker, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, Save, Download, AlertTriangle, Hash } from 'lucide-react';
 import { apiClient, ApiError } from '../../api/apiClient';
 import { useToast } from '../../components/ui/Toast';
@@ -18,7 +18,6 @@ const MAX_GUTTER_LINES = 5000;
 export function TextFileEditor() {
   const { fileId } = useParams<{ fileId: string }>();
   const navigate = useNavigate();
-  const navigationContext = useContext(UNSAFE_NavigationContext);
   const { notify } = useToast();
   const realtime = useOptionalRealtime();
   const { t } = useI18n();
@@ -41,7 +40,6 @@ export function TextFileEditor() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [deletedRemotely, setDeletedRemotely] = useState(false);
-  const [leaveConfirmOpen, setLeaveConfirmOpen] = useState(false);
 
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -49,13 +47,6 @@ export function TextFileEditor() {
   const isDirtyRef = useRef(false);
   const deletedRemotelyRef = useRef(false);
   const versionRef = useRef<number | undefined>(undefined);
-  const pendingNavigationRef = useRef<(() => void) | null>(null);
-  const bypassNavigationGuardRef = useRef(false);
-  const allowNextPopstateRef = useRef(false);
-  const editorUrlRef = useRef<string>(typeof window !== 'undefined' ? window.location.href : '');
-  const editorHistoryStateRef = useRef<unknown>(
-    typeof window !== 'undefined' ? window.history.state : null
-  );
 
   const isDirty = content !== originalContent;
   isDirtyRef.current = isDirty;
@@ -208,131 +199,54 @@ export function TextFileEditor() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleSave, isDirty]);
 
-  // Guard internal router navigation (BrowserRouter & MemoryRouter compatible) when dirty
+  // Guard all in-app and browser history navigation via Data Router useBlocker when dirty
+  const shouldBlockNavigation = useCallback(
+    ({
+      currentLocation,
+      nextLocation,
+    }: {
+      currentLocation: { pathname: string; search: string; hash: string };
+      nextLocation: { pathname: string; search: string; hash: string };
+    }) =>
+      isDirtyRef.current &&
+      (currentLocation.pathname !== nextLocation.pathname ||
+        currentLocation.search !== nextLocation.search ||
+        currentLocation.hash !== nextLocation.hash),
+    []
+  );
+
+  const blocker = useBlocker(shouldBlockNavigation);
+
   useEffect(() => {
-    const navigator = navigationContext?.navigator;
-    if (!navigator) return;
-
-    const origPush = navigator.push;
-    const origReplace = navigator.replace;
-    const origGo = navigator.go;
-
-    const guardNavigation =
-      <T extends unknown[]>(origFn: (...args: T) => void, allowsPopstate = false) =>
-      (...args: T) => {
-        if (bypassNavigationGuardRef.current || !isDirtyRef.current) {
-          origFn.apply(navigator, args);
-          return;
-        }
-        pendingNavigationRef.current = () => {
-          if (allowsPopstate) {
-            allowNextPopstateRef.current = true;
-          }
-          bypassNavigationGuardRef.current = true;
-          try {
-            origFn.apply(navigator, args);
-          } finally {
-            bypassNavigationGuardRef.current = false;
-          }
-        };
-        setLeaveConfirmOpen(true);
-      };
-
-    navigator.push = guardNavigation(origPush);
-    navigator.replace = guardNavigation(origReplace);
-    navigator.go = guardNavigation(origGo, true);
-
-    return () => {
-      navigator.push = origPush;
-      navigator.replace = origReplace;
-      navigator.go = origGo;
-    };
-  }, [navigationContext]);
-
-  // Guard browser Back/Forward (popstate) when dirty (BrowserRouter & MemoryRouter compatible)
-  useEffect(() => {
-    editorUrlRef.current = window.location.href;
-    editorHistoryStateRef.current = window.history.state;
-
-    const onPopState = (e: PopStateEvent) => {
-      if (allowNextPopstateRef.current) {
-        allowNextPopstateRef.current = false;
-        return;
-      }
-      if (bypassNavigationGuardRef.current || !isDirtyRef.current) {
-        return;
-      }
-
-      e.stopImmediatePropagation();
-      try {
-        window.history.pushState(editorHistoryStateRef.current, '', editorUrlRef.current);
-      } catch {
-        // Ignore history.pushState errors in restricted environments
-      }
-
-      pendingNavigationRef.current = () => {
-        allowNextPopstateRef.current = true;
-        bypassNavigationGuardRef.current = true;
-        try {
-          navigate(-1);
-        } finally {
-          bypassNavigationGuardRef.current = false;
-        }
-      };
-      setLeaveConfirmOpen(true);
-    };
-
-    window.addEventListener('popstate', onPopState, true);
-    return () => window.removeEventListener('popstate', onPopState, true);
-  }, [fileId, navigate]);
+    if (blocker.state === 'blocked' && !isDirty) {
+      blocker.proceed();
+    }
+  }, [blocker, isDirty]);
 
   // Warn before closing tab with unsaved changes
   useEffect(() => {
     if (!isDirty) return;
     const handler = (e: BeforeUnloadEvent) => {
       e.preventDefault();
+      e.returnValue = '';
     };
     window.addEventListener('beforeunload', handler);
     return () => window.removeEventListener('beforeunload', handler);
   }, [isDirty]);
 
   const handleBack = () => {
-    if (isDirty) {
-      pendingNavigationRef.current = () => {
-        allowNextPopstateRef.current = true;
-        bypassNavigationGuardRef.current = true;
-        try {
-          navigate(-1);
-        } finally {
-          bypassNavigationGuardRef.current = false;
-        }
-      };
-      setLeaveConfirmOpen(true);
-      return;
-    }
     navigate(-1);
   };
 
   const handleCancelLeave = () => {
-    allowNextPopstateRef.current = false;
-    pendingNavigationRef.current = null;
-    setLeaveConfirmOpen(false);
+    if (blocker.state === 'blocked') {
+      blocker.reset();
+    }
   };
 
   const handleConfirmLeave = () => {
-    const proceed = pendingNavigationRef.current;
-    pendingNavigationRef.current = null;
-    setLeaveConfirmOpen(false);
-    if (proceed) {
-      proceed();
-      return;
-    }
-    allowNextPopstateRef.current = true;
-    bypassNavigationGuardRef.current = true;
-    try {
-      navigate(-1);
-    } finally {
-      bypassNavigationGuardRef.current = false;
+    if (blocker.state === 'blocked') {
+      blocker.proceed();
     }
   };
 
@@ -544,7 +458,7 @@ export function TextFileEditor() {
       </div>
 
       <Modal
-        open={leaveConfirmOpen}
+        open={blocker.state === 'blocked'}
         onClose={handleCancelLeave}
         title={t('editor.leaveTitle')}
         description={t('editor.leaveDesc')}

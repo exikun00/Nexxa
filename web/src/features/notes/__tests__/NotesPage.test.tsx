@@ -1,12 +1,33 @@
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
+import { createMemoryRouter, Link, Outlet, RouterProvider } from 'react-router-dom';
 import { LARGE_NOTE_THRESHOLD, NOTES_PAGE_SIZE, NotesPage } from '../NotesPage';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { I18nProvider, LOCALE_STORAGE_KEY } from '../../../i18n';
 import { RealtimeContext, type RealtimeEventHandler } from '../../../hooks/useRealtime';
 import { apiClient, ApiError } from '../../../api/apiClient';
+
+// Harmonize jsdom's AbortSignal with Node/undici's Request used internally by React Router v7 Data Router.
+const NativeRequest = globalThis.Request;
+if (typeof NativeRequest === 'function' && typeof AbortController === 'function') {
+  try {
+    new NativeRequest('http://localhost/', { signal: new AbortController().signal });
+  } catch {
+    class JsdomCompatibleRequest extends NativeRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        if (init?.signal) {
+          const { signal, ...rest } = init;
+          super(input, rest);
+          Object.defineProperty(this, 'signal', { value: signal, configurable: true });
+          return;
+        }
+        super(input, init);
+      }
+    }
+    globalThis.Request = JsdomCompatibleRequest as typeof Request;
+  }
+}
 
 function createMockRealtime() {
   const listeners = new Map<string, Set<RealtimeEventHandler>>();
@@ -40,21 +61,27 @@ function createMockRealtime() {
 }
 
 function renderNotes(initialPath = '/notes/n1', realtimeValue?: ReturnType<typeof createMockRealtime>['value']) {
+  const router = createMemoryRouter(
+    [
+      { path: '/notes', element: <NotesPage /> },
+      { path: '/notes/:noteId', element: <NotesPage /> },
+      { path: '/files', element: <div>Files Destination</div> },
+    ],
+    { initialEntries: [initialPath] }
+  );
   const tree = (
-    <MemoryRouter initialEntries={[initialPath]}>
-      <ToastProvider>
-        <Routes>
-          <Route path="/notes" element={<NotesPage />} />
-          <Route path="/notes/:noteId" element={<NotesPage />} />
-        </Routes>
-      </ToastProvider>
-    </MemoryRouter>
+    <ToastProvider>
+      <RouterProvider router={router} />
+    </ToastProvider>
   );
 
   if (realtimeValue) {
-    return render(<RealtimeContext.Provider value={realtimeValue}>{tree}</RealtimeContext.Provider>);
+    return {
+      router,
+      ...render(<RealtimeContext.Provider value={realtimeValue}>{tree}</RealtimeContext.Provider>),
+    };
   }
-  return render(tree);
+  return { router, ...render(tree) };
 }
 
 describe('NotesPage', () => {
@@ -442,16 +469,16 @@ describe('NotesPage', () => {
       return { items: [], total: 0, limit: 100, offset: 0 };
     });
 
+    const router = createMemoryRouter(
+      [{ path: '/notes/:noteId', element: <NotesPage /> }],
+      { initialEntries: ['/notes/n1'] }
+    );
     render(
-      <MemoryRouter initialEntries={['/notes/n1']}>
-        <I18nProvider initialLocale="en_US">
-          <ToastProvider>
-            <Routes>
-              <Route path="/notes/:noteId" element={<NotesPage />} />
-            </Routes>
-          </ToastProvider>
-        </I18nProvider>
-      </MemoryRouter>
+      <I18nProvider initialLocale="en_US">
+        <ToastProvider>
+          <RouterProvider router={router} />
+        </ToastProvider>
+      </I18nProvider>
     );
 
     expect(await screen.findByRole('heading', { name: 'Notes' })).toBeInTheDocument();
@@ -601,19 +628,30 @@ describe('NotesPage', () => {
       });
 
     const user = userEvent.setup();
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <>
+              <nav>
+                <Link to="/files">Ir a Archivos</Link>
+              </nav>
+              <Outlet />
+            </>
+          ),
+          children: [
+            { path: '/notes', element: <NotesPage /> },
+            { path: '/notes/:noteId', element: <NotesPage /> },
+            { path: '/files', element: <div>Files Destination</div> },
+          ],
+        },
+      ],
+      { initialEntries: ['/notes/n1'] }
+    );
     render(
-      <MemoryRouter initialEntries={['/notes/n1']}>
-        <ToastProvider>
-          <nav>
-            <Link to="/files">Ir a Archivos</Link>
-          </nav>
-          <Routes>
-            <Route path="/notes" element={<NotesPage />} />
-            <Route path="/notes/:noteId" element={<NotesPage />} />
-            <Route path="/files" element={<div>Files Destination</div>} />
-          </Routes>
-        </ToastProvider>
-      </MemoryRouter>
+      <ToastProvider>
+        <RouterProvider router={router} />
+      </ToastProvider>
     );
 
     const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
@@ -863,10 +901,10 @@ describe('NotesPage', () => {
     expect(screen.getByText(/cambios sin guardar/i)).toBeInTheDocument();
   });
 
-  it('flushes dirty changes with keepalive on popstate and unmount without duplicate PATCH or post-unmount errors', async () => {
+  it('flushes small dirty changes (<= 60 KiB) with keepalive on pagehide and unmount without duplicate PATCH', async () => {
     const noteDetail = {
       id: 'n1',
-      title: 'Nota popstate',
+      title: 'Nota pagehide',
       content: 'Inicial',
       is_pinned: false,
       tags: [],
@@ -883,7 +921,7 @@ describe('NotesPage', () => {
 
     const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({
       ...noteDetail,
-      content: 'Inicial + popstate',
+      content: 'Inicial + pagehide',
       version: 2,
       updated_at: '2026-12-08T10:05:00.000Z',
     });
@@ -892,11 +930,11 @@ describe('NotesPage', () => {
     const { unmount } = renderNotes('/notes/n1');
 
     const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
-    await user.type(textarea, ' + popstate');
+    await user.type(textarea, ' + pagehide');
 
-    // Fire browser Back/Forward popstate BEFORE debounce expires, then immediately unmount
+    // Fire pagehide BEFORE debounce expires, then immediately unmount
     act(() => {
-      window.dispatchEvent(new PopStateEvent('popstate'));
+      window.dispatchEvent(new Event('pagehide'));
     });
     unmount();
 
@@ -906,18 +944,19 @@ describe('NotesPage', () => {
     expect(patchSpy).toHaveBeenCalledWith(
       '/notes/n1',
       expect.objectContaining({
-        content: 'Inicial + popstate',
+        content: 'Inicial + pagehide',
         expected_version: 1,
       }),
       { keepalive: true }
     );
   });
 
-  it('flushes dirty changes with keepalive on direct unmount without popstate', async () => {
+  it('does not use keepalive on pagehide/unmount when dirty note exceeds 60 KiB', async () => {
+    const largeContent = 'X'.repeat(80 * 1024);
     const noteDetail = {
-      id: 'n1',
-      title: 'Nota unmount',
-      content: 'Inicio',
+      id: 'n-big-exit',
+      title: 'Nota grande exit',
+      content: largeContent,
       is_pinned: false,
       tags: [],
       version: 1,
@@ -927,34 +966,172 @@ describe('NotesPage', () => {
 
     vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
       if (path === '/notes/tags') return { items: [] };
-      if (path === '/notes/n1') return noteDetail;
-      return { items: [{ ...noteDetail, excerpt: 'Inicio' }], total: 1, limit: 50, offset: 0 };
+      if (path === '/notes/n-big-exit') return noteDetail;
+      return { items: [{ ...noteDetail, excerpt: 'XXX' }], total: 1, limit: 50, offset: 0 };
     });
 
     const patchSpy = vi.spyOn(apiClient, 'patch').mockResolvedValue({
       ...noteDetail,
-      content: 'Inicio + unmount',
+      content: `${largeContent}Z`,
       version: 2,
       updated_at: '2026-12-08T10:05:00.000Z',
     });
 
-    const user = userEvent.setup();
-    const { unmount } = renderNotes('/notes/n1');
-
+    const { unmount } = renderNotes('/notes/n-big-exit');
     const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
-    await user.type(textarea, ' + unmount');
+    fireEvent.change(textarea, { target: { value: `${largeContent}Z` } });
+
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
     unmount();
 
     await waitFor(() => {
       expect(patchSpy).toHaveBeenCalledTimes(1);
     });
+    // Must NOT pass { keepalive: true } because payload exceeds 60 KiB
     expect(patchSpy).toHaveBeenCalledWith(
-      '/notes/n1',
+      '/notes/n-big-exit',
       expect.objectContaining({
-        content: 'Inicio + unmount',
+        content: `${largeContent}Z`,
         expected_version: 1,
-      }),
-      { keepalive: true }
+      })
     );
+    expect(patchSpy.mock.calls[0]?.[2]).toBeUndefined();
+  });
+
+  it('saves dirty notes > 100 KiB via normal fetch (no keepalive) on useBlocker navigation, blocks until confirmed, and resets on failure preserving content', async () => {
+    const content120KiB = 'N'.repeat(120 * 1024);
+    const edited120KiB = `${content120KiB}\nFinal paragraph`;
+    const noteDetail = {
+      id: 'n-120k',
+      title: 'Nota de 120 KiB',
+      content: content120KiB,
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n-120k') return noteDetail;
+      return { items: [{ ...noteDetail, excerpt: 'NNN' }], total: 1, limit: 50, offset: 0 };
+    });
+
+    let resolveSecondPatch!: (value: unknown) => void;
+    const secondPatchPromise = new Promise((resolve) => {
+      resolveSecondPatch = resolve;
+    });
+
+    const patchSpy = vi
+      .spyOn(apiClient, 'patch')
+      .mockRejectedValueOnce(new ApiError(507, 'STORAGE_QUOTA_EXCEEDED', 'Cuota de almacenamiento llena.'))
+      .mockImplementationOnce(() => secondPatchPromise);
+
+    const user = userEvent.setup();
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <>
+              <nav>
+                <Link to="/files">Ir a Archivos</Link>
+              </nav>
+              <Outlet />
+            </>
+          ),
+          children: [
+            { path: '/files', element: <div>Files Destination</div> },
+            { path: '/notes/:noteId', element: <NotesPage /> },
+          ],
+        },
+      ],
+      { initialEntries: ['/files', '/notes/n-120k'], initialIndex: 1 }
+    );
+
+    render(
+      <ToastProvider>
+        <RouterProvider router={router} />
+      </ToastProvider>
+    );
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    fireEvent.change(textarea, { target: { value: edited120KiB } });
+
+    // 1. Attempt to navigate away via browser Back (-1) when PATCH fails -> blocker resets, stays on note, shows error toast, preserves 120 KiB content
+    await act(async () => {
+      await router.navigate(-1);
+    });
+
+    expect(await screen.findByText('Cuota de almacenamiento llena.')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/notes/n-120k');
+    expect(textarea).toHaveValue(edited120KiB);
+    expect(patchSpy).toHaveBeenCalledTimes(1);
+    expect(patchSpy.mock.calls[0]?.[2]).toBeUndefined();
+
+    // 2. Attempt to navigate via Link -> blocker waits for normal PATCH (no keepalive), does NOT navigate before save resolves
+    await user.click(screen.getByRole('link', { name: /ir a archivos/i }));
+
+    await waitFor(() => {
+      expect(patchSpy).toHaveBeenCalledTimes(2);
+    });
+    expect(patchSpy).toHaveBeenLastCalledWith(
+      '/notes/n-120k',
+      expect.objectContaining({
+        content: edited120KiB,
+        expected_version: 1,
+      })
+    );
+    expect(patchSpy.mock.calls[1]?.[2]).toBeUndefined();
+    expect(router.state.location.pathname).toBe('/notes/n-120k');
+    expect(screen.queryByText('Files Destination')).not.toBeInTheDocument();
+
+    // 3. Once PATCH confirms save, blocker.proceed() completes navigation cleanly
+    await act(async () => {
+      resolveSecondPatch({
+        ...noteDetail,
+        content: edited120KiB,
+        version: 2,
+        updated_at: '2026-12-08T10:05:00.000Z',
+      });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText('Files Destination')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/files');
+    expect(patchSpy).toHaveBeenCalledTimes(2);
+  }, 15_000);
+
+  it('renders external Markdown links with target="_blank" and rel="noopener noreferrer" while keeping hash anchors in-page', async () => {
+    const noteDetail = {
+      id: 'n-links',
+      title: 'Nota con enlaces',
+      content: 'Visita [Ejemplo](https://example.com) o salta a [Sección](#seccion).',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n-links') return noteDetail;
+      return { items: [{ ...noteDetail, excerpt: 'Visita Ejemplo' }], total: 1, limit: 50, offset: 0 };
+    });
+
+    renderNotes('/notes/n-links');
+
+    const preview = await screen.findByTestId('markdown-preview');
+    const externalLink = within(preview).getByRole('link', { name: 'Ejemplo' });
+    expect(externalLink).toHaveAttribute('href', 'https://example.com');
+    expect(externalLink).toHaveAttribute('target', '_blank');
+    expect(externalLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const hashLink = within(preview).getByRole('link', { name: 'Sección' });
+    expect(hashLink).toHaveAttribute('href', '#seccion');
+    expect(hashLink).not.toHaveAttribute('target');
   });
 });

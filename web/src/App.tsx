@@ -1,5 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import {
+  createBrowserRouter,
+  createMemoryRouter,
+  Navigate,
+  RouterProvider,
+  type RouteObject,
+} from 'react-router-dom';
 import { ThemeProvider } from './hooks/useTheme';
 import { AuthProvider, useAuth, usePreferences } from './hooks/useAuth';
 import { UploadProvider } from './hooks/useUploads';
@@ -51,35 +57,36 @@ function FilesRouteWithShare() {
   );
 }
 
-export function AppRoutes() {
-  return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route path="/first-setup" element={<FirstSetupPage />} />
-      <Route path="/s/:token" element={<PublicSharePage />} />
+export const appRoutes: RouteObject[] = [
+  { path: '/login', element: <LoginPage /> },
+  { path: '/first-setup', element: <FirstSetupPage /> },
+  { path: '/s/:token', element: <PublicSharePage /> },
+  {
+    element: (
+      <ProtectedRoute>
+        <AppLayout />
+      </ProtectedRoute>
+    ),
+    children: [
+      { path: '/', element: <Navigate to="/files" replace /> },
+      { path: '/files', element: <FilesRouteWithShare /> },
+      { path: '/files/folder/:folderId', element: <FilesRouteWithShare /> },
+      { path: '/files/edit/:fileId', element: <TextFileEditor /> },
+      { path: '/notes', element: <NotesPage /> },
+      { path: '/notes/:noteId', element: <NotesPage /> },
+      { path: '/search', element: <SearchPage /> },
+      { path: '/shares', element: <SharesPage /> },
+      { path: '/trash', element: <TrashPage /> },
+      { path: '/settings', element: <SettingsPage /> },
+    ],
+  },
+  { path: '*', element: <Navigate to="/files" replace /> },
+];
 
-      <Route
-        element={
-          <ProtectedRoute>
-            <AppLayout />
-          </ProtectedRoute>
-        }
-      >
-        <Route path="/" element={<Navigate to="/files" replace />} />
-        <Route path="/files" element={<FilesRouteWithShare />} />
-        <Route path="/files/folder/:folderId" element={<FilesRouteWithShare />} />
-        <Route path="/files/edit/:fileId" element={<TextFileEditor />} />
-        <Route path="/notes" element={<NotesPage />} />
-        <Route path="/notes/:noteId" element={<NotesPage />} />
-        <Route path="/search" element={<SearchPage />} />
-        <Route path="/shares" element={<SharesPage />} />
-        <Route path="/trash" element={<TrashPage />} />
-        <Route path="/settings" element={<SettingsPage />} />
-      </Route>
-
-      <Route path="*" element={<Navigate to="/files" replace />} />
-    </Routes>
-  );
+export function createAppRouter(initialEntries?: string[]) {
+  return initialEntries
+    ? createMemoryRouter(appRoutes, { initialEntries })
+    : createBrowserRouter(appRoutes);
 }
 
 const NATIVE_CONTEXT_MENU_SELECTOR =
@@ -136,11 +143,10 @@ export function AppProviders({ children }: { children: React.ReactNode }) {
 }
 
 export function App() {
+  const [router] = useState(() => createAppRouter());
   return (
-    <BrowserRouter>
-      <AppProviders>
-        <AppRoutes />
-      </AppProviders>
-    </BrowserRouter>
+    <AppProviders>
+      <RouterProvider router={router} />
+    </AppProviders>
   );
 }

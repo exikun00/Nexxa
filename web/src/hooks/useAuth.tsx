@@ -281,6 +281,10 @@ export function useAuth(): AuthContextValue {
   return ctx;
 }
 
+export function useOptionalAuth(): AuthContextValue | null {
+  return useContext(AuthContext);
+}
+
 export interface EffectiveUserPreferences extends Required<DateFormatPreferences> {
   trash_retention_days: number;
   defaults: UserPreferenceDefaults;

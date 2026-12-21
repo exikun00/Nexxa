@@ -1,25 +1,49 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { MemoryRouter } from 'react-router-dom';
-import { AppRoutes } from '../../../App';
+import { RouterProvider } from 'react-router-dom';
+import { createAppRouter } from '../../../App';
 import { ThemeProvider } from '../../../hooks/useTheme';
 import { ToastProvider } from '../../../components/ui/Toast';
 import { AuthProvider } from '../../../hooks/useAuth';
 import { apiClient, ApiError, AUTH_SYNC_CHANNEL_NAME } from '../../../api/apiClient';
+import type { AuthTokenResponse } from '../../../types/api';
+
+// Harmonize jsdom's AbortSignal with Node/undici's Request used internally by React Router v7 Data Router.
+const NativeRequest = globalThis.Request;
+if (typeof NativeRequest === 'function' && typeof AbortController === 'function') {
+  try {
+    new NativeRequest('http://localhost/', { signal: new AbortController().signal });
+  } catch {
+    class JsdomCompatibleRequest extends NativeRequest {
+      constructor(input: RequestInfo | URL, init?: RequestInit) {
+        if (init?.signal) {
+          const { signal, ...rest } = init;
+          super(input, rest);
+          Object.defineProperty(this, 'signal', { value: signal, configurable: true });
+          return;
+        }
+        super(input, init);
+      }
+    }
+    globalThis.Request = JsdomCompatibleRequest as typeof Request;
+  }
+}
 
 function renderAt(initialPath: string) {
-  return render(
-    <MemoryRouter initialEntries={[initialPath]}>
+  const router = createAppRouter([initialPath]);
+  return {
+    router,
+    ...render(
       <ThemeProvider>
         <ToastProvider>
           <AuthProvider>
-            <AppRoutes />
+            <RouterProvider router={router} />
           </AuthProvider>
         </ToastProvider>
       </ThemeProvider>
-    </MemoryRouter>
-  );
+    ),
+  };
 }
 
 describe('Authentication & First-Boot Flows', () => {
@@ -41,7 +65,7 @@ describe('Authentication & First-Boot Flows', () => {
 
     renderAt('/login');
 
-    await user.type(screen.getByLabelText(/^usuario$/i), 'admin');
+    await user.type(await screen.findByLabelText(/^usuario$/i), 'admin');
     await user.type(screen.getByLabelText(/^contraseña$/i), 'wrongpass');
     await user.click(screen.getByRole('button', { name: /entrar/i }));
 
@@ -86,7 +110,7 @@ describe('Authentication & First-Boot Flows', () => {
     const user = userEvent.setup();
     renderAt('/login');
 
-    await user.type(screen.getByLabelText(/^usuario$/i), 'admin');
+    await user.type(await screen.findByLabelText(/^usuario$/i), 'admin');
     await user.type(screen.getByLabelText(/^contraseña$/i), 'TempPass12345678');
     await user.click(screen.getByRole('button', { name: /entrar/i }));
 
@@ -240,5 +264,84 @@ describe('Authentication & First-Boot Flows', () => {
     } finally {
       siblingChannel.close();
     }
+  });
+
+  it('shows a loading spinner on /login while useAuth().isLoading is true and avoids flashing the form before redirect', async () => {
+    let resolveRefresh!: (val: AuthTokenResponse | null) => void;
+    vi.spyOn(apiClient, 'refreshSession').mockImplementation(
+      () =>
+        new Promise<AuthTokenResponse | null>((resolve) => {
+          resolveRefresh = resolve;
+        })
+    );
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      folder: null,
+      breadcrumbs: [],
+      folders: [],
+      files: [],
+    });
+
+    renderAt('/login');
+
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^usuario$/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveRefresh({
+        access_token: 'valid-jwt',
+        expires_in_seconds: 900,
+        user: {
+          id: 'u1',
+          username: 'angel',
+          must_change_password: false,
+          theme_color: 'periwinkle',
+          theme_mode: 'light',
+          created_at: '2026-12-08T00:00:00Z',
+          updated_at: '2026-12-08T00:00:00Z',
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/mi espacio/i)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/^usuario$/i)).not.toBeInTheDocument();
+  });
+
+  it('shows a loading spinner on /first-setup while useAuth().isLoading is true instead of prematurely redirecting to /login', async () => {
+    let resolveRefresh!: (val: AuthTokenResponse | null) => void;
+    vi.spyOn(apiClient, 'refreshSession').mockImplementation(
+      () =>
+        new Promise<AuthTokenResponse | null>((resolve) => {
+          resolveRefresh = resolve;
+        })
+    );
+
+    const { router } = renderAt('/first-setup');
+
+    expect(screen.getByRole('status')).toBeInTheDocument();
+    expect(router.state.location.pathname).toBe('/first-setup');
+    expect(screen.queryByText(/iniciar sesión en nexxa/i)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText(/contraseña temporal actual/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveRefresh({
+        access_token: 'temp-jwt',
+        expires_in_seconds: 900,
+        user: {
+          id: 'u1',
+          username: 'initial-admin',
+          must_change_password: true,
+          theme_color: 'periwinkle',
+          theme_mode: 'light',
+          created_at: '2026-12-08T00:00:00Z',
+          updated_at: '2026-12-08T00:00:00Z',
+        },
+      });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/personaliza tu cuenta/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/nuevo nombre de usuario/i)).toHaveValue('initial-admin');
+    expect(router.state.location.pathname).toBe('/first-setup');
   });
 });
