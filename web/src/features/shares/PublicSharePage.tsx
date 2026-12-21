@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useParams } from 'react-router-dom';
 import { Lock, Download, FolderArchive, AlertCircle } from 'lucide-react';
 import { apiClient, ApiError } from '../../api/apiClient';
@@ -27,12 +27,28 @@ const DARK_SIDEBAR_HEX: Record<ThemeColor, string> = {
   periwinkle: '#151821',
 };
 
+const POST_DOWNLOAD_REFRESH_DELAY_MS = 300;
+
 function isValidThemeColor(value: unknown): value is ThemeColor {
   return typeof value === 'string' && THEME_OPTIONS.some((opt) => opt.id === value);
 }
 
 function isValidThemeMode(value: unknown): value is ThemeMode {
   return value === 'light' || value === 'dark';
+}
+
+function mergePublicShareInfo(prev: PublicShareInfo | null, fresh: PublicShareInfo): PublicShareInfo {
+  if (!prev || !fresh.requires_password || prev.name == null) {
+    return fresh;
+  }
+  return {
+    ...fresh,
+    name: fresh.name ?? prev.name,
+    mime_type: fresh.mime_type ?? prev.mime_type,
+    size_bytes: fresh.size_bytes ?? prev.size_bytes,
+    file_count: fresh.file_count ?? prev.file_count,
+    remaining_downloads: fresh.remaining_downloads ?? prev.remaining_downloads,
+  };
 }
 
 export function PublicSharePage() {
@@ -44,17 +60,43 @@ export function PublicSharePage() {
   const [password, setPassword] = useState('');
   const [loading, setLoading] = useState(true);
   const [unlocking, setUnlocking] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [fatalError, setFatalError] = useState<string | null>(null);
   const [unlockError, setUnlockError] = useState<string | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
 
   const [liveThemeColor, setLiveThemeColor] = useState<ThemeColor | undefined>(undefined);
   const [liveThemeMode, setLiveThemeMode] = useState<ThemeMode | undefined>(undefined);
 
+  const mountedRef = useRef(true);
+  const unlockExpiresAtRef = useRef<number | null>(null);
+  const postDownloadTimerRef = useRef<number | null>(null);
+  const revokedRef = useRef(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (postDownloadTimerRef.current !== null) {
+        window.clearTimeout(postDownloadTimerRef.current);
+        postDownloadTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (!token) return;
     let active = true;
+    revokedRef.current = false;
+    unlockExpiresAtRef.current = null;
+    if (postDownloadTimerRef.current !== null) {
+      window.clearTimeout(postDownloadTimerRef.current);
+      postDownloadTimerRef.current = null;
+    }
     setLoading(true);
     setFatalError(null);
+    setUnlockError(null);
+    setDownloadError(null);
     setUnlocked(false);
 
     apiClient
@@ -138,6 +180,11 @@ export function PublicSharePage() {
     };
 
     const onShareRevoked = () => {
+      revokedRef.current = true;
+      if (postDownloadTimerRef.current !== null) {
+        window.clearTimeout(postDownloadTimerRef.current);
+        postDownloadTimerRef.current = null;
+      }
       setShare(null);
       setFatalError(t('shares.publicRevokedLiveError'));
       es.close();
@@ -164,14 +211,27 @@ export function PublicSharePage() {
         { password },
         { skipAuthRefresh: true }
       );
+      unlockExpiresAtRef.current =
+        typeof res.expires_in_seconds === 'number' && res.expires_in_seconds > 0
+          ? Date.now() + res.expires_in_seconds * 1000
+          : null;
       setUnlocked(true);
+      setDownloadError(null);
       setShare(res.share);
       if (isValidThemeColor(res.share.theme_color)) setLiveThemeColor(res.share.theme_color);
       if (isValidThemeMode(res.share.theme_mode)) setLiveThemeMode(res.share.theme_mode);
       setPassword('');
     } catch (err) {
       if (err instanceof ApiError) {
-        setUnlockError(err.message);
+        if (err.status === 410) {
+          setShare(null);
+          setFatalError(t('shares.publicExpiredError'));
+        } else if (err.status === 404) {
+          setShare(null);
+          setFatalError(t('shares.publicUnavailableError'));
+        } else {
+          setUnlockError(err.message);
+        }
       } else {
         setUnlockError(t('shares.publicUnlockError'));
       }
@@ -182,8 +242,120 @@ export function PublicSharePage() {
 
   const isUnlocked = share != null && (!share.requires_password || unlocked);
 
-  const handleDownload = () => {
-    if (!token) return;
+  const schedulePostDownloadRefresh = (shareToken: string) => {
+    if (postDownloadTimerRef.current !== null) {
+      window.clearTimeout(postDownloadTimerRef.current);
+    }
+    postDownloadTimerRef.current = window.setTimeout(() => {
+      postDownloadTimerRef.current = null;
+      if (!mountedRef.current || revokedRef.current) return;
+      void apiClient
+        .get<PublicShareInfo>(`/public/shares/${shareToken}`, { skipAuthRefresh: true })
+        .then((fresh) => {
+          if (!mountedRef.current || revokedRef.current) return;
+          if (isValidThemeColor(fresh.theme_color)) setLiveThemeColor(fresh.theme_color);
+          if (isValidThemeMode(fresh.theme_mode)) setLiveThemeMode(fresh.theme_mode);
+          if (
+            (fresh.expires_at && new Date(fresh.expires_at).getTime() <= Date.now()) ||
+            (fresh.remaining_downloads != null && fresh.remaining_downloads <= 0)
+          ) {
+            setShare(null);
+            setFatalError(t('shares.publicExpiredError'));
+            return;
+          }
+          setShare((prev) => mergePublicShareInfo(prev, fresh));
+        })
+        .catch((err) => {
+          if (!mountedRef.current || revokedRef.current) return;
+          if (err instanceof ApiError && err.status === 410) {
+            setShare(null);
+            setFatalError(t('shares.publicExpiredError'));
+          } else if (err instanceof ApiError && err.status === 404) {
+            setShare(null);
+            setFatalError(t('shares.publicUnavailableError'));
+          } else if (err instanceof ApiError && err.status === 401) {
+            unlockExpiresAtRef.current = null;
+            setUnlocked(false);
+            setUnlockError(err.message || t('shares.publicUnlockExpiredError'));
+          }
+        });
+    }, POST_DOWNLOAD_REFRESH_DELAY_MS);
+  };
+
+  const handleDownload = async () => {
+    if (!token || !share || downloading) return;
+    setDownloadError(null);
+
+    // If the password unlock window expired locally, return cleanly to the password form
+    // before navigating to the download endpoint (prevents raw 401 JSON navigation).
+    if (
+      share.requires_password &&
+      unlockExpiresAtRef.current !== null &&
+      Date.now() >= unlockExpiresAtRef.current
+    ) {
+      unlockExpiresAtRef.current = null;
+      setUnlocked(false);
+      setUnlockError(t('shares.publicUnlockExpiredError'));
+      return;
+    }
+
+    setDownloading(true);
+    try {
+      const fresh = await apiClient.get<PublicShareInfo>(`/public/shares/${token}`, {
+        skipAuthRefresh: true,
+      });
+      if (!mountedRef.current || revokedRef.current) return;
+
+      if (isValidThemeColor(fresh.theme_color)) setLiveThemeColor(fresh.theme_color);
+      if (isValidThemeMode(fresh.theme_mode)) setLiveThemeMode(fresh.theme_mode);
+
+      if (fresh.requires_password && !unlocked) {
+        setShare(fresh);
+        setUnlocked(false);
+        setUnlockError(t('shares.publicPasswordRequiredNowError'));
+        return;
+      }
+
+      if (
+        (fresh.expires_at && new Date(fresh.expires_at).getTime() <= Date.now()) ||
+        (fresh.remaining_downloads != null && fresh.remaining_downloads <= 0)
+      ) {
+        setShare(null);
+        setFatalError(t('shares.publicExpiredError'));
+        return;
+      }
+
+      setShare((prev) => mergePublicShareInfo(prev, fresh));
+    } catch (err) {
+      if (!mountedRef.current || revokedRef.current) return;
+      if (err instanceof ApiError) {
+        if (err.status === 401) {
+          unlockExpiresAtRef.current = null;
+          setUnlocked(false);
+          setUnlockError(err.message || t('shares.publicUnlockExpiredError'));
+          return;
+        }
+        if (err.status === 410) {
+          setShare(null);
+          setFatalError(t('shares.publicExpiredError'));
+          return;
+        }
+        if (err.status === 404) {
+          setShare(null);
+          setFatalError(t('shares.publicUnavailableError'));
+          return;
+        }
+        setDownloadError(err.message);
+      } else {
+        setDownloadError(t('shares.publicDownloadError'));
+      }
+      return;
+    } finally {
+      if (mountedRef.current) {
+        setDownloading(false);
+      }
+    }
+
     // Relies on the HttpOnly cookie `nexxa_share_unlock` issued by POST /public/shares/{token}/unlock
     // so the unlock JWT is never leaked in URLs, logs, or browser history.
     const downloadUrl = `/api/v1/public/shares/${encodeURIComponent(token)}/download`;
@@ -195,6 +367,18 @@ export function PublicSharePage() {
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
+
+    // Password-protected shares omit remaining_downloads on GET /public/shares/{token},
+    // so decrement locally when known while still refreshing from server to catch 410/404.
+    if (share.requires_password && share.remaining_downloads != null) {
+      setShare((prev) =>
+        prev && prev.remaining_downloads != null
+          ? { ...prev, remaining_downloads: Math.max(0, prev.remaining_downloads - 1) }
+          : prev
+      );
+    }
+
+    schedulePostDownloadRefresh(token);
   };
 
   return (
@@ -318,7 +502,21 @@ export function PublicSharePage() {
               )}
             </div>
 
-            <Button size="lg" className="w-full" onClick={handleDownload}>
+            {downloadError && (
+              <div
+                role="alert"
+                className="w-full px-3.5 py-2.5 text-xs font-medium text-left"
+                style={{
+                  backgroundColor: 'var(--status-danger-bg)',
+                  color: 'var(--status-danger-fg)',
+                  borderRadius: 'var(--radius-control)',
+                }}
+              >
+                {downloadError}
+              </div>
+            )}
+
+            <Button size="lg" className="w-full" loading={downloading} onClick={() => void handleDownload()}>
               <Download className="h-4 w-4" strokeWidth={1.75} />
               {share.target_type === 'folder'
                 ? t('shares.publicDownloadFolder')

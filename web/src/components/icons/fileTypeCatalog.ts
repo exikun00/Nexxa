@@ -431,10 +431,10 @@ const RAW_CATALOG: CompactSpec[] = [
 
   // Video & Subtitles
   ['mp4', 'video', 'video', 'Video MP4', 'video'],
-  ['m4v', 'video', 'video', 'Video M4V', 'video'],
+  ['m4v', 'video', 'video', 'Video M4V', null],
   ['webm', 'video', 'video', 'Video WebM', 'video'],
   ['ogv', 'video', 'video', 'Video Ogg', 'video'],
-  ['mov', 'video', 'video', 'Video QuickTime MOV', 'video'],
+  ['mov', 'video', 'video', 'Video QuickTime MOV', null],
   ['qt', 'video', 'video', 'Video QuickTime', null],
   ['mkv', 'video', 'video', 'Video Matroska MKV', null],
   ['avi', 'video', 'video', 'Video AVI', null],
@@ -1289,8 +1289,6 @@ const SAFE_NATIVE_VIDEO_MIMES = new Set([
   'video/mp4',
   'video/webm',
   'video/ogg',
-  'video/quicktime',
-  'video/x-m4v',
 ]);
 
 const SAFE_NATIVE_AUDIO_MIMES = new Set([
@@ -1300,6 +1298,7 @@ const SAFE_NATIVE_AUDIO_MIMES = new Set([
   'audio/wave',
   'audio/x-wav',
   'audio/ogg',
+  'audio/webm',
   'audio/mp4',
   'audio/x-m4a',
   'audio/aac',

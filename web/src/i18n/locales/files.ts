@@ -202,6 +202,11 @@ export const filesEs = {
   'preview.restoreSize': 'Restaurar tamaño',
   'preview.download': 'Descargar',
   'preview.loadError': 'No se pudo cargar la previsualización.',
+  'preview.mediaLoadError':
+    'No se pudo reproducir el contenido. Puedes reintentar con un nuevo enlace temporal.',
+  'preview.ticketExpiringNotice':
+    'El enlace temporal de vista previa está por expirar o ha caducado.',
+  'preview.renewPreview': 'Recargar vista previa',
   'preview.zipReadError': 'No se pudo leer el contenido del archivo ZIP.',
   'preview.fontUnsupported': 'Tu navegador no admite vista previa directa de fuentes tipográficas.',
   'preview.fontLoadError': 'No se pudo cargar la fuente tipográfica.',
@@ -446,6 +451,11 @@ export const filesEn: Record<FilesTranslationKey, string> = {
   'preview.restoreSize': 'Restore size',
   'preview.download': 'Download',
   'preview.loadError': 'Could not load preview.',
+  'preview.mediaLoadError':
+    'Could not play this media. You can retry with a fresh temporary link.',
+  'preview.ticketExpiringNotice':
+    'The temporary preview link is about to expire or has expired.',
+  'preview.renewPreview': 'Reload preview',
   'preview.zipReadError': 'Could not read ZIP archive contents.',
   'preview.fontUnsupported': 'Your browser does not support direct font preview.',
   'preview.fontLoadError': 'Could not load font file.',

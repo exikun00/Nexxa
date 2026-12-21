@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  dateTimeInputToIso,
   formatDateOnly,
   formatDateTime,
   formatGmtOffset,
   formatStorageSize,
   getGmtOffsetOptions,
   GMT_OFFSET_OPTIONS,
+  isoToDateTimeInput,
   LOCALE_OPTIONS,
   normalizeLocale,
   SUPPORTED_LOCALES,
@@ -109,5 +111,53 @@ describe('formatDate utilities', () => {
     expect(formatStorageSize(0)).toBe('0 B');
     expect(formatStorageSize(1024 * 1024 * 512)).toBe('512 MB');
     expect(formatStorageSize(1024 * 1024 * 1024 * 15)).toBe('15.00 GB');
+  });
+
+  it('converts ISO timestamps to datetime-local inputs and back using explicit timezone offsets', () => {
+    // GMT-04:00 (-240): 18:30Z <-> 14:30 local
+    expect(isoToDateTimeInput('2027-06-15T18:30:00.000Z', -240)).toBe('2027-06-15T14:30');
+    expect(dateTimeInputToIso('2027-06-15T14:30', -240)).toBe('2027-06-15T18:30:00.000Z');
+
+    // UTC (0)
+    expect(isoToDateTimeInput('2027-06-15T18:30:00.000Z', 0)).toBe('2027-06-15T18:30');
+    expect(dateTimeInputToIso('2027-06-15T18:30', 0)).toBe('2027-06-15T18:30:00.000Z');
+
+    // GMT+02:00 (+120): day rollover forward
+    expect(isoToDateTimeInput('2027-12-31T23:15:00.000Z', 120)).toBe('2028-01-01T01:15');
+    expect(dateTimeInputToIso('2028-01-01T01:15', 120)).toBe('2027-12-31T23:15:00.000Z');
+
+    // Half-hour positive offset GMT+05:30 (+330)
+    expect(isoToDateTimeInput('2027-06-15T20:00:00.000Z', 330)).toBe('2027-06-16T01:30');
+    expect(dateTimeInputToIso('2027-06-16T01:30', 330)).toBe('2027-06-15T20:00:00.000Z');
+
+    // Half-hour negative offset GMT-03:30 (-210)
+    expect(isoToDateTimeInput('2027-03-01T01:00:00.000Z', -210)).toBe('2027-02-28T21:30');
+    expect(dateTimeInputToIso('2027-02-28T21:30', -210)).toBe('2027-03-01T01:00:00.000Z');
+
+    // Optional seconds supported
+    expect(dateTimeInputToIso('2027-06-15T14:30:45', -240)).toBe('2027-06-15T18:30:45.000Z');
+
+    // Default offset fallback (-240) when omitted
+    expect(isoToDateTimeInput('2027-06-15T18:30:00.000Z')).toBe('2027-06-15T14:30');
+    expect(dateTimeInputToIso('2027-06-15T14:30')).toBe('2027-06-15T18:30:00.000Z');
+
+    // Clamps out-of-range offsets safely (-720..+840)
+    expect(isoToDateTimeInput('2027-06-15T12:00:00.000Z', -9999)).toBe('2027-06-15T00:00');
+    expect(isoToDateTimeInput('2027-06-15T12:00:00.000Z', 9999)).toBe('2027-06-16T02:00');
+  });
+
+  it('rejects malformed or impossible calendar dates in isoToDateTimeInput and dateTimeInputToIso', () => {
+    expect(isoToDateTimeInput(null, 0)).toBe('');
+    expect(isoToDateTimeInput(undefined, 0)).toBe('');
+    expect(isoToDateTimeInput('', 0)).toBe('');
+    expect(isoToDateTimeInput('not-a-date', 0)).toBe('');
+
+    expect(dateTimeInputToIso('', 0)).toBeNull();
+    expect(dateTimeInputToIso('not-a-date', 0)).toBeNull();
+    expect(dateTimeInputToIso('2027-02-30T10:00', 0)).toBeNull();
+    expect(dateTimeInputToIso('2027-13-01T00:00', 0)).toBeNull();
+    expect(dateTimeInputToIso('2027-06-15T25:00', 0)).toBeNull();
+    expect(dateTimeInputToIso('2027-06-15T12:60', 0)).toBeNull();
+    expect(dateTimeInputToIso('2027-06-15', 0)).toBeNull();
   });
 });

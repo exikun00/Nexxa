@@ -447,4 +447,68 @@ describe('SettingsPage', () => {
 
     expect(await screen.findByText('No se pudo consultar la tabla de sesiones.')).toBeInTheDocument();
   });
+
+  it('shows a visible alert banner in Storage section when missing_blobs > 0 and hides it when missing_blobs === 0', async () => {
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') {
+        return {
+          ...mockStorageStats,
+          files: {
+            ...mockStorageStats.files,
+            over_quota: false,
+            missing_blobs: 3,
+          },
+        };
+      }
+      return { items: [] };
+    });
+
+    const { unmount } = renderSettings();
+
+    const missingBanner = await screen.findByTestId('missing-blobs-banner');
+    expect(missingBanner).toHaveAttribute('role', 'alert');
+    expect(missingBanner).toHaveTextContent(/3 archivos/i);
+    expect(missingBanner).toHaveTextContent(/blob.*falta.*disco/i);
+    unmount();
+
+    // Singular count (1 missing blob)
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') {
+        return {
+          ...mockStorageStats,
+          files: {
+            ...mockStorageStats.files,
+            over_quota: false,
+            missing_blobs: 1,
+          },
+        };
+      }
+      return { items: [] };
+    });
+
+    const renderedSingular = renderSettings();
+    const singularBanner = await screen.findByTestId('missing-blobs-banner');
+    expect(singularBanner).toHaveAttribute('role', 'alert');
+    expect(singularBanner).toHaveTextContent(/1 archivo/i);
+    renderedSingular.unmount();
+
+    // Zero missing blobs -> banner MUST NOT render
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/storage/stats') {
+        return {
+          ...mockStorageStats,
+          files: {
+            ...mockStorageStats.files,
+            over_quota: false,
+            missing_blobs: 0,
+          },
+        };
+      }
+      return { items: [] };
+    });
+
+    renderSettings();
+    await screen.findByText('Imágenes');
+    expect(screen.queryByTestId('missing-blobs-banner')).not.toBeInTheDocument();
+  });
 });

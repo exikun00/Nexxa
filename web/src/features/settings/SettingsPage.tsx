@@ -329,6 +329,11 @@ export function SettingsPage() {
     ? Math.min(100, Math.max(0, storageStats.files.usage_percent))
     : 0;
 
+  const missingBlobsCount = Math.max(
+    0,
+    storageStats?.files.missing_blobs ?? storageStats?.missing_blobs ?? 0
+  );
+
   const thumbUsagePercent =
     storageStats && storageStats.thumbnails.max_bytes > 0
       ? Math.min(100, Math.round((storageStats.thumbnails.used_bytes / storageStats.thumbnails.max_bytes) * 100))
@@ -482,6 +487,27 @@ export function SettingsPage() {
                 </Button>
               </div>
             )}
+            {/* Missing blobs integrity alert */}
+            {missingBlobsCount > 0 && (
+              <div
+                role="alert"
+                data-testid="missing-blobs-banner"
+                className="p-3.5 flex items-center gap-2.5 text-xs font-medium"
+                style={{
+                  backgroundColor: 'var(--status-danger-bg)',
+                  color: 'var(--status-danger-fg)',
+                  borderRadius: 'var(--radius-control)',
+                }}
+              >
+                <AlertTriangle className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                <span>
+                  {missingBlobsCount === 1
+                    ? t('settings.missingBlobsWarningSingular')
+                    : t('settings.missingBlobsWarningPlural', { count: missingBlobsCount })}
+                </span>
+              </div>
+            )}
+
             {/* Over-quota warning ONLY (no remediation advice) */}
             {storageStats.files.over_quota && (
               <div
