@@ -3,7 +3,7 @@
 # Note: In CI/CD, pin base images by immutable digest (@sha256:<digest>) for
 # fully reproducible builds (e.g. `docker buildx imagetools inspect <image>`).
 # ============================================================================
-FROM node:22-alpine3.21 AS web-builder
+FROM node:22-alpine3.24 AS web-builder
 WORKDIR /src/web
 
 COPY web/package.json web/package-lock.json ./
@@ -15,7 +15,7 @@ RUN npm run build
 # ============================================================================
 # Stage 2: Build Single Pure-Go Binary with Embedded SPA (CGO_ENABLED=0)
 # ============================================================================
-FROM golang:1.26-alpine3.21 AS go-builder
+FROM golang:1.26-alpine3.24 AS go-builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -34,7 +34,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
 # ============================================================================
 # Stage 3: Minimal Non-Root Runtime Image
 # ============================================================================
-FROM alpine:3.21
+FROM alpine:3.24
 LABEL org.opencontainers.image.title="Nexxa" \
       org.opencontainers.image.description="Servidor personal autoalojado para archivos y notas en Markdown" \
       org.opencontainers.image.authors="exikun00 <frankcedano64@gmail.com>" \
