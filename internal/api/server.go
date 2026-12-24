@@ -68,7 +68,7 @@ type HealthResponse struct {
 // and optional embedded SPA static asset serving.
 func NewRouter(cfg ServerConfig) chi.Router {
 	if cfg.Version == "" {
-		cfg.Version = "v1.0.0"
+		cfg.Version = "v1.0.1"
 	}
 	if cfg.StartTime.IsZero() {
 		cfg.StartTime = time.Now()

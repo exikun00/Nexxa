@@ -1,6 +1,6 @@
 .PHONY: build-web build test test-go test-web test-brand test-e2e icons docker-build dev-backend dev-web clean
 
-VERSION ?= v1.0.0
+VERSION ?= v1.0.1
 BINARY  := bin/nexxa
 
 icons:

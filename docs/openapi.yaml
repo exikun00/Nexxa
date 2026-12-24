@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Nexxa API
-  version: 1.0.0
+  version: 1.0.1
   contact:
     name: exikun00
     email: frankcedano64@gmail.com
@@ -50,7 +50,7 @@ paths:
                 required: [status, version, uptime_seconds]
                 properties:
                   status: { type: string, example: ok }
-                  version: { type: string, example: 1.0.0 }
+                  version: { type: string, example: 1.0.1 }
                   uptime_seconds: { type: integer, example: 1204 }
                   max_upload_bytes: { type: integer, example: 536870912 }
 

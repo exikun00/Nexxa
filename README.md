@@ -1,6 +1,6 @@
 # Nexxa (`nXa`)
 
-![Version](https://img.shields.io/badge/version-v1.0.0-2E7D32?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.0.1-2E7D32?style=flat-square)
 ![Go](https://img.shields.io/badge/Go-1.26%2B-2E7D32?style=flat-square&logo=go&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/React%20%2B%20TypeScript-Vite%20%2B%20Tailwind-2E7D32?style=flat-square&logo=typescript&logoColor=white)
 ![SQLite](https://img.shields.io/badge/Database-SQLite%20%2B%20FTS5-2E7D32?style=flat-square&logo=sqlite&logoColor=white)
@@ -155,8 +155,8 @@ Cada release publica imágenes multi-arquitectura (`linux/amd64` y `linux/arm64`
 
 | Variante | Tags disponibles | Incluye |
 | :--- | :--- | :--- |
-| **Estándar (ligera)** | `latest`, `v1.0.0`, `1.0.0`, `1.0`, `1` | Binario Nexxa + generador puro en Go (miniaturas de imágenes, SVG y texto). |
-| **Media (completa)** | `latest-media`, `v1.0.0-media`, `1.0.0-media`, `1.0-media`, `1-media` | Todo lo anterior + `ffmpeg` y `pdftoppm` (`poppler-utils`) para miniaturas de video y PDF. |
+| **Estándar (ligera)** | `latest`, `v1.0.1`, `1.0.1`, `1.0`, `1` | Binario Nexxa + generador puro en Go (miniaturas de imágenes, SVG y texto). |
+| **Media (completa)** | `latest-media`, `v1.0.1-media`, `1.0.1-media`, `1.0-media`, `1-media` | Todo lo anterior + `ffmpeg` y `pdftoppm` (`poppler-utils`) para miniaturas de video y PDF. |
 
 #### Despliegue rápido con `docker run`
 
@@ -240,17 +240,17 @@ Tus archivos y base de datos persisten en la carpeta local `./nexxa-data` (monta
 
 ```bash
 # Imagen mínima por defecto (sin ffmpeg ni pdftoppm)
-docker build -t nexxa:v1.0.0 .
+docker build -t nexxa:v1.0.1 .
 
 # Opcional: incluir ffmpeg y pdftoppm (poppler-utils) para miniaturas de video y PDF
-docker build --build-arg INSTALL_MEDIA_TOOLS=true -t nexxa:v1.0.0 .
+docker build --build-arg INSTALL_MEDIA_TOOLS=true -t nexxa:v1.0.1 .
 
 docker run -d \
   --name nexxa \
   -p 8080:8080 \
   -v "$(pwd)/nexxa-data:/data" \
   -e NEXXA_MAX_UPLOAD_MB=1024 \
-  nexxa:v1.0.0
+  nexxa:v1.0.1
 ```
 
 ### Miniaturas de video y PDF en Docker (`INSTALL_MEDIA_TOOLS`)
@@ -259,7 +259,7 @@ Por defecto, la imagen Docker se mantiene ligera (`INSTALL_MEDIA_TOOLS=false`) u
 
 - **Con `docker build`:**
   ```bash
-  docker build --build-arg INSTALL_MEDIA_TOOLS=true -t nexxa:v1.0.0 .
+  docker build --build-arg INSTALL_MEDIA_TOOLS=true -t nexxa:v1.0.1 .
   ```
 - **Con Docker Compose:** descomenta el bloque `args:` en [docker-compose.yml](docker-compose.yml) y recompila:
   ```yaml
