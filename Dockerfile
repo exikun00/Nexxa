@@ -1,9 +1,9 @@
 # ============================================================================
-# Stage 1: Build React + Vite + Tailwind SPA
+# Stage 1: Build React + Vite + Tailwind SPA (runs natively on BUILDPLATFORM)
 # Note: In CI/CD, pin base images by immutable digest (@sha256:<digest>) for
 # fully reproducible builds (e.g. `docker buildx imagetools inspect <image>`).
 # ============================================================================
-FROM node:22-alpine3.24 AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine3.24 AS web-builder
 WORKDIR /src/web
 
 COPY web/package.json web/package-lock.json ./
@@ -13,9 +13,10 @@ COPY web/ ./
 RUN npm run build
 
 # ============================================================================
-# Stage 2: Build Single Pure-Go Binary with Embedded SPA (CGO_ENABLED=0)
+# Stage 2: Cross-compile Single Pure-Go Binary with Embedded SPA (CGO_ENABLED=0)
+# Runs natively on BUILDPLATFORM to avoid slow/hanging QEMU emulation.
 # ============================================================================
-FROM golang:1.26-alpine3.24 AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine3.24 AS go-builder
 WORKDIR /src
 
 COPY go.mod go.sum ./
@@ -27,7 +28,10 @@ COPY docs/ ./docs/
 COPY --from=web-builder /src/web/dist ./internal/embedfs/dist
 
 ARG VERSION=v1.0.1
-RUN CGO_ENABLED=0 GOOS=linux go build \
+ARG TARGETOS=linux
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \
+    -trimpath \
     -ldflags="-s -w -X main.version=${VERSION}" \
     -o /out/nexxa ./cmd/nexxa
 
