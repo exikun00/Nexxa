@@ -361,7 +361,11 @@ export function RealtimeProvider({
             }
 
             if (eventName === 'preferences.updated') {
-              onPreferencesUpdatedRef.current(payload as PreferencesRealtimePayload);
+              const originClientId =
+                typeof payload.origin_client_id === 'string' ? payload.origin_client_id : '';
+              if (!originClientId || originClientId !== apiClient.getClientId()) {
+                onPreferencesUpdatedRef.current(payload as PreferencesRealtimePayload);
+              }
             }
 
             emitEvent(eventName, payload);

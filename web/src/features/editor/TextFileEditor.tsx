@@ -44,14 +44,22 @@ export function TextFileEditor() {
   const gutterRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const contentRef = useRef('');
+  const originalContentRef = useRef('');
   const isDirtyRef = useRef(false);
+  const isSavingRef = useRef(false);
   const deletedRemotelyRef = useRef(false);
   const versionRef = useRef<number | undefined>(undefined);
+  const pendingRemoteVersionRef = useRef<number | null>(null);
 
   const isDirty = content !== originalContent;
+  contentRef.current = content;
+  originalContentRef.current = originalContent;
   isDirtyRef.current = isDirty;
   deletedRemotelyRef.current = deletedRemotely;
-  versionRef.current = fileMeta?.version;
+  if (!isSavingRef.current) {
+    versionRef.current = fileMeta?.version;
+  }
 
   const loadContent = useCallback(async () => {
     if (!fileId) return;
@@ -70,6 +78,11 @@ export function TextFileEditor() {
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;
+      versionRef.current = data.version;
+      contentRef.current = data.content;
+      originalContentRef.current = data.content;
+      isDirtyRef.current = false;
+      pendingRemoteVersionRef.current = null;
       setFileMeta({
         id: data.id,
         name: data.name,
@@ -125,6 +138,10 @@ export function TextFileEditor() {
       const payload = event.data as FileRealtimePayload;
       if (payload.file_id !== fileId) return;
 
+      if (payload.origin_client_id && payload.origin_client_id === apiClient.getClientId()) {
+        return;
+      }
+
       if (event.type === 'file.deleted' || event.type === 'file.purged') {
         setDeletedRemotely(true);
         notify(t('editor.deletedRemotely'), 'warning');
@@ -138,6 +155,16 @@ export function TextFileEditor() {
       ) {
         return;
       }
+
+      if (isSavingRef.current) {
+        const incomingVersion =
+          typeof payload.version === 'number' ? payload.version : Number.MAX_SAFE_INTEGER;
+        if (pendingRemoteVersionRef.current === null || incomingVersion > pendingRemoteVersionRef.current) {
+          pendingRemoteVersionRef.current = incomingVersion;
+        }
+        return;
+      }
+
       if (isDirtyRef.current) {
         setConflictError(t('editor.conflictRemoteWhileEditing'));
       } else {
@@ -148,15 +175,18 @@ export function TextFileEditor() {
 
   const handleSave = useCallback(
     async (forceOverwrite = false) => {
-      if (!fileId || !fileMeta || saveState === 'saving') return;
+      if (!fileId || !fileMeta || isSavingRef.current || saveState === 'saving') return;
       if (deletedRemotelyRef.current) {
         notify(t('editor.deletedRemotely'), 'warning');
         return;
       }
+      const contentToSave = contentRef.current;
+      isSavingRef.current = true;
+      pendingRemoteVersionRef.current = null;
       setSaveState('saving');
       setConflictError(null);
       try {
-        const body: Record<string, unknown> = { content };
+        const body: Record<string, unknown> = { content: contentToSave };
         if (!forceOverwrite) {
           if (typeof fileMeta.version === 'number') {
             body.expected_version = fileMeta.version;
@@ -164,6 +194,11 @@ export function TextFileEditor() {
           body.expected_updated_at = fileMeta.updated_at;
         }
         const updated = await apiClient.put<FileItem>(`/files/${fileId}/content`, body);
+        versionRef.current = updated.version;
+        originalContentRef.current = contentToSave;
+        const stillDirty = contentRef.current !== contentToSave;
+        isDirtyRef.current = stillDirty;
+
         setFileMeta({
           id: updated.id,
           name: updated.name,
@@ -171,19 +206,35 @@ export function TextFileEditor() {
           updated_at: updated.updated_at,
           version: updated.version,
         });
-        setOriginalContent(content);
-        setSaveState('saved');
+        setOriginalContent(contentToSave);
+        setSaveState(stillDirty ? 'dirty' : 'saved');
         notify(t('editor.savedToast'), 'success');
+
+        const pendingRemoteVer = pendingRemoteVersionRef.current;
+        pendingRemoteVersionRef.current = null;
+        if (
+          pendingRemoteVer !== null &&
+          (typeof updated.version !== 'number' || pendingRemoteVer > updated.version)
+        ) {
+          if (stillDirty) {
+            setConflictError(t('editor.conflictRemoteWhileEditing'));
+          } else {
+            void loadContent();
+          }
+        }
       } catch (err) {
-        setSaveState('dirty');
+        pendingRemoteVersionRef.current = null;
+        setSaveState(contentRef.current !== originalContentRef.current ? 'dirty' : 'clean');
         if (err instanceof ApiError && (err.status === 409 || err.code === 'CONFLICT_MODIFIED')) {
           setConflictError(err.message || t('editor.conflictRemoteEdit'));
         } else {
           notify(err instanceof ApiError ? err.message : t('editor.saveError'), 'danger');
         }
+      } finally {
+        isSavingRef.current = false;
       }
     },
-    [fileId, fileMeta, content, saveState, notify, t]
+    [fileId, fileMeta, saveState, loadContent, notify, t]
   );
 
   // Ctrl/Cmd + S shortcut (skips redundant PUT when document has no unsaved edits or was deleted remotely)
@@ -445,8 +496,14 @@ export function TextFileEditor() {
             }
           }}
           onChange={(e) => {
-            setContent(e.target.value);
-            setSaveState(e.target.value === originalContent ? 'clean' : 'dirty');
+            const nextVal = e.target.value;
+            contentRef.current = nextVal;
+            const dirty = nextVal !== originalContentRef.current;
+            isDirtyRef.current = dirty;
+            setContent(nextVal);
+            if (!isSavingRef.current) {
+              setSaveState(dirty ? 'dirty' : 'clean');
+            }
           }}
           spellCheck={false}
           className="flex-1 w-full h-full p-4 font-mono text-sm leading-6 outline-none resize-none border-0 overflow-y-auto"

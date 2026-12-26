@@ -104,6 +104,10 @@ export class ApiClient {
     return this.accessToken;
   }
 
+  getClientId(): string {
+    return this.senderId;
+  }
+
   getLastUnauthorizedReason(): string | undefined {
     return this.lastUnauthorizedReason;
   }
@@ -298,6 +302,9 @@ export class ApiClient {
     const execute = async (): Promise<Response> => {
       const headers = new Headers(customHeaders);
       headers.set('Accept', 'application/json');
+      if (!headers.has('X-Client-ID')) {
+        headers.set('X-Client-ID', this.senderId);
+      }
       if (this.accessToken && !headers.has('Authorization')) {
         headers.set('Authorization', `Bearer ${this.accessToken}`);
       }

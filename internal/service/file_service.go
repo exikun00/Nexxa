@@ -323,11 +323,11 @@ func (s *FileService) CreateFolder(ctx context.Context, ownerID, rawName string,
 		return domain.Folder{}, err
 	}
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "folder.created", map[string]any{
+		s.hub.PublishUser(ownerID, "folder.created", attachOriginClientID(ctx, map[string]any{
 			"folder_id":         folder.ID,
 			"parent_id":         folder.ParentID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return folder, nil
 }
@@ -420,11 +420,11 @@ func (s *FileService) UpdateFolder(ctx context.Context, ownerID, folderID string
 		return domain.Folder{}, err
 	}
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "folder.updated", map[string]any{
+		s.hub.PublishUser(ownerID, "folder.updated", attachOriginClientID(ctx, map[string]any{
 			"folder_id":         updated.ID,
 			"parent_id":         updated.ParentID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return updated, nil
 }
@@ -586,11 +586,11 @@ func (s *FileService) CopyFolder(ctx context.Context, ownerID, folderID string, 
 	}
 	createdRoot := clonedFolders[0]
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "folder.created", map[string]any{
+		s.hub.PublishUser(ownerID, "folder.created", attachOriginClientID(ctx, map[string]any{
 			"folder_id":         createdRoot.ID,
 			"parent_id":         createdRoot.ParentID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return createdRoot, nil
 }
@@ -612,10 +612,10 @@ func (s *FileService) DeleteFolder(ctx context.Context, ownerID, folderID string
 		if len(revokedTokens) > 0 {
 			s.hub.PublishShareRevoked(revokedTokens...)
 		}
-		s.hub.PublishUser(ownerID, "folder.deleted", map[string]any{
+		s.hub.PublishUser(ownerID, "folder.deleted", attachOriginClientID(ctx, map[string]any{
 			"folder_id":         folderID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return nil
 }
@@ -750,13 +750,13 @@ func (s *FileService) CommitStagedUpload(ctx context.Context, ownerID string, fo
 
 	s.enqueueThumbnail(file)
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "file.created", map[string]any{
+		s.hub.PublishUser(ownerID, "file.created", attachOriginClientID(ctx, map[string]any{
 			"file_id":           file.ID,
 			"folder_id":         file.FolderID,
 			"version":           file.Version,
 			"item":              file,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 		s.hub.PublishUser(ownerID, "storage.updated", map[string]any{})
 	}
 	return file, nil
@@ -831,13 +831,13 @@ func (s *FileService) CreateTextFile(ctx context.Context, ownerID string, folder
 	}
 	s.enqueueThumbnail(file)
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "file.created", map[string]any{
+		s.hub.PublishUser(ownerID, "file.created", attachOriginClientID(ctx, map[string]any{
 			"file_id":           file.ID,
 			"folder_id":         file.FolderID,
 			"version":           file.Version,
 			"item":              file,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 		s.hub.PublishUser(ownerID, "storage.updated", map[string]any{})
 	}
 	return file, nil
@@ -932,13 +932,13 @@ func (s *FileService) UpdateFile(ctx context.Context, ownerID, fileID string, in
 		s.enqueueThumbnail(updated)
 	}
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "file.updated", map[string]any{
+		s.hub.PublishUser(ownerID, "file.updated", attachOriginClientID(ctx, map[string]any{
 			"file_id":           updated.ID,
 			"folder_id":         updated.FolderID,
 			"version":           updated.Version,
 			"item":              updated,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 		oldCategory := classifyStorageCategory(res.Previous.Name, res.Previous.MimeType, res.Previous.IsPlainText)
 		newCategory := classifyStorageCategory(updated.Name, updated.MimeType, updated.IsPlainText)
 		if res.ExtChanged && (newCategory != oldCategory || res.Previous.HasThumbnail) {
@@ -1078,13 +1078,13 @@ func (s *FileService) CopyFile(ctx context.Context, ownerID, fileID string, targ
 
 	s.enqueueThumbnail(clone)
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "file.created", map[string]any{
+		s.hub.PublishUser(ownerID, "file.created", attachOriginClientID(ctx, map[string]any{
 			"file_id":           clone.ID,
 			"folder_id":         clone.FolderID,
 			"version":           clone.Version,
 			"item":              clone,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return clone, nil
 }
@@ -1224,13 +1224,13 @@ func (s *FileService) UpdateTextContentVersioned(
 
 	s.enqueueThumbnail(updated)
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "file.updated", map[string]any{
+		s.hub.PublishUser(ownerID, "file.updated", attachOriginClientID(ctx, map[string]any{
 			"file_id":           updated.ID,
 			"folder_id":         updated.FolderID,
 			"version":           updated.Version,
 			"item":              updated,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 		s.hub.PublishUser(ownerID, "storage.updated", map[string]any{})
 	}
 	return updated, nil
@@ -1412,10 +1412,10 @@ func (s *FileService) DeleteFile(ctx context.Context, ownerID, fileID string) er
 		if len(revokedTokens) > 0 {
 			s.hub.PublishShareRevoked(revokedTokens...)
 		}
-		s.hub.PublishUser(ownerID, "file.deleted", map[string]any{
+		s.hub.PublishUser(ownerID, "file.deleted", attachOriginClientID(ctx, map[string]any{
 			"file_id":           fileID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return nil
 }

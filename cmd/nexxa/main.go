@@ -24,7 +24,7 @@ import (
 	"github.com/exikun00/Nexxa/internal/thumbnails"
 )
 
-var version = "v1.0.1"
+var version = "v1.0.2"
 
 const (
 	projectAuthor  = "exikun00 <frankcedano64@gmail.com>"

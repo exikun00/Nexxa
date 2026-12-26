@@ -793,14 +793,14 @@ func (s *AuthService) UpdatePreferences(ctx context.Context, userID string, in U
 
 	hydrated := s.hydrateUserPreferences(updated)
 	if s.hub != nil {
-		s.hub.PublishUser(user.ID, "preferences.updated", map[string]any{
+		s.hub.PublishUser(user.ID, "preferences.updated", attachOriginClientID(ctx, map[string]any{
 			"theme_color":          hydrated.ThemeColor,
 			"theme_mode":           hydrated.ThemeMode,
 			"locale":               hydrated.Locale,
 			"time_format":          hydrated.TimeFormat,
 			"timezone_offset_min":  hydrated.TimezoneOffsetMin,
 			"trash_retention_days": hydrated.TrashRetentionDays,
-		})
+		}))
 		if color != user.ThemeColor || mode != user.ThemeMode {
 			s.hub.PublishOwnerThemeUpdated(user.ID, hydrated.ThemeColor, hydrated.ThemeMode)
 		}

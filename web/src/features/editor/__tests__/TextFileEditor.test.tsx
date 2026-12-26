@@ -385,4 +385,135 @@ describe('TextFileEditor', () => {
     expect(await screen.findByText('Files Root')).toBeInTheDocument();
     expect(router.state.location.pathname).toBe('/files');
   });
+
+  it('does not trigger a false conflict when own SSE file.updated arrives before PUT /content resolves', async () => {
+    const rt = createMockRealtime();
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      id: 'f-race',
+      name: 'config.txt',
+      mime_type: 'text/plain',
+      content: 'v1',
+      version: 1,
+      updated_at: '2026-12-08T10:00:00.000Z',
+    });
+
+    let resolvePut!: (value: unknown) => void;
+    const putSpy = vi.spyOn(apiClient, 'put').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePut = resolve;
+        })
+    );
+
+    const user = userEvent.setup();
+    const router = createMemoryRouter(
+      [
+        { path: '/files/edit/:fileId', element: <TextFileEditor /> },
+        { path: '/files', element: <div>Files Root</div> },
+      ],
+      { initialEntries: ['/files/edit/f-race'] }
+    );
+    render(
+      <RealtimeContext.Provider value={rt.value}>
+        <ToastProvider>
+          <RouterProvider router={router} />
+        </ToastProvider>
+      </RealtimeContext.Provider>
+    );
+
+    const editor = await screen.findByLabelText(/editor de contenido de texto plano/i);
+    await user.type(editor, ' edit');
+    await user.click(screen.getByRole('button', { name: /^guardar$/i }));
+
+    expect(putSpy).toHaveBeenCalledTimes(1);
+
+    // Server broadcasts our own file.updated (v2) over SSE BEFORE PUT HTTP response resolves
+    act(() => {
+      rt.emit('file.updated', { file_id: 'f-race', version: 2 });
+    });
+
+    // Must NOT show false conflict banner
+    expect(screen.queryByText(/modificado en otro dispositivo/i)).not.toBeInTheDocument();
+
+    // User also types another character before PUT resolves
+    await user.type(editor, '!');
+
+    await act(async () => {
+      resolvePut({
+        id: 'f-race',
+        name: 'config.txt',
+        mime_type: 'text/plain',
+        version: 2,
+        updated_at: '2026-12-08T10:01:00.000Z',
+      });
+      await Promise.resolve();
+    });
+
+    // Still no conflict banner, and badge accurately reflects unsaved "!" instead of falsely saying "Guardado"
+    expect(screen.queryByText(/modificado en otro dispositivo/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/cambios sin guardar/i)).toBeInTheDocument();
+  });
+
+  it('detects a genuine remote file.updated (version > resolved PUT version) arriving while PUT is in flight', async () => {
+    const rt = createMockRealtime();
+    vi.spyOn(apiClient, 'get').mockResolvedValue({
+      id: 'f-real-conflict',
+      name: 'shared.txt',
+      mime_type: 'text/plain',
+      content: 'v1',
+      version: 1,
+      updated_at: '2026-12-08T10:00:00.000Z',
+    });
+
+    let resolvePut!: (value: unknown) => void;
+    vi.spyOn(apiClient, 'put').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolvePut = resolve;
+        })
+    );
+
+    const user = userEvent.setup();
+    const router = createMemoryRouter(
+      [
+        { path: '/files/edit/:fileId', element: <TextFileEditor /> },
+        { path: '/files', element: <div>Files Root</div> },
+      ],
+      { initialEntries: ['/files/edit/f-real-conflict'] }
+    );
+    render(
+      <RealtimeContext.Provider value={rt.value}>
+        <ToastProvider>
+          <RouterProvider router={router} />
+        </ToastProvider>
+      </RealtimeContext.Provider>
+    );
+
+    const editor = await screen.findByLabelText(/editor de contenido de texto plano/i);
+    await user.type(editor, ' local1');
+    await user.click(screen.getByRole('button', { name: /^guardar$/i }));
+
+    // User keeps typing locally and another device commits v3 before our v2 PUT response arrives
+    await user.type(editor, ' local2');
+    act(() => {
+      rt.emit('file.updated', {
+        file_id: 'f-real-conflict',
+        version: 3,
+        origin_client_id: 'other-client',
+      });
+    });
+
+    await act(async () => {
+      resolvePut({
+        id: 'f-real-conflict',
+        name: 'shared.txt',
+        mime_type: 'text/plain',
+        version: 2,
+        updated_at: '2026-12-08T10:01:00.000Z',
+      });
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/modificado en otro dispositivo mientras lo editabas/i)).toBeInTheDocument();
+  });
 });

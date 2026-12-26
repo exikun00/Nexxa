@@ -464,4 +464,69 @@ describe('useRealtime', () => {
     });
     expect(onResync).toHaveBeenCalledTimes(2);
   });
+
+  it('ignores self-originated preferences.updated SSE echoes matching apiClient.getClientId() while applying remote ones', async () => {
+    const encoder = new TextEncoder();
+    let streamController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    vi.spyOn(window, 'fetch').mockImplementation(async (input) => {
+      const url = typeof input === 'string' ? input : input instanceof Request ? input.url : String(input);
+      if (url.includes('/api/v1/events')) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamController = controller;
+            controller.enqueue(encoder.encode('event: connected\ndata: {"status":"active"}\n\n'));
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    });
+
+    const onPrefs = vi.fn<(p: PreferencesRealtimePayload) => void>();
+    render(
+      <RealtimeProvider
+        userId="u1"
+        tokenVersion={0}
+        onSessionRevoked={vi.fn()}
+        onPreferencesUpdated={onPrefs}
+      >
+        <div />
+      </RealtimeProvider>
+    );
+
+    await waitFor(() => {
+      expect(streamController).not.toBeNull();
+    });
+
+    // Self-originated preferences.updated must NOT call onPreferencesUpdated (prevents reverting rapid optimistic clicks)
+    streamController!.enqueue(
+      encoder.encode(
+        `event: preferences.updated\ndata: ${JSON.stringify({
+          theme_color: 'rose',
+          origin_client_id: apiClient.getClientId(),
+        })}\n\n`
+      )
+    );
+    // Remote preferences.updated from another tab/device MUST still apply
+    streamController!.enqueue(
+      encoder.encode(
+        `event: preferences.updated\ndata: ${JSON.stringify({
+          theme_color: 'mint',
+          origin_client_id: 'other-tab-client',
+        })}\n\n`
+      )
+    );
+
+    await waitFor(() => {
+      expect(onPrefs).toHaveBeenCalledTimes(1);
+    });
+    expect(onPrefs).toHaveBeenCalledWith({
+      theme_color: 'mint',
+      origin_client_id: 'other-tab-client',
+    });
+  });
 });

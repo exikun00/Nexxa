@@ -369,3 +369,126 @@ func TestUnifiedEventsPublicShareThemeSSEPreferencesAndTrashPreviewHTTP(t *testi
 		t.Fatalf("expected file.restored and note.restored all_trash SSE events, got file=%v note=%v", sawFileRestored, sawNoteRestored)
 	}
 }
+
+func TestOriginClientIDPropagatedInRealtimeSSEEvents(t *testing.T) {
+	router, _, token := setupWave3APITest(t)
+	ts := httptest.NewServer(router)
+	defer ts.Close()
+
+	sseCtx, cancelSSE := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelSSE()
+	evReq, _ := http.NewRequestWithContext(sseCtx, http.MethodGet, ts.URL+"/api/v1/events", nil)
+	evReq.Header.Set("Authorization", "Bearer "+token)
+	evRes, err := http.DefaultClient.Do(evReq)
+	if err != nil || evRes.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/v1/events failed: res=%v err=%v", evRes, err)
+	}
+	defer evRes.Body.Close()
+	evReader := bufio.NewReader(evRes.Body)
+	if evType, _ := readSSEEvent(t, evReader); evType != "connected" {
+		t.Fatalf("expected connected event, got %q", evType)
+	}
+
+	doReqWithClient := func(method, path string, body any, clientID string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		req := httptest.NewRequest(method, path, &buf)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		if clientID != "" {
+			req.Header.Set("X-Client-ID", clientID)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+
+	waitForEvent := func(wantType string) map[string]any {
+		t.Helper()
+		for i := 0; i < 10; i++ {
+			evType, raw := readSSEEvent(t, evReader)
+			if evType == wantType {
+				var parsed map[string]any
+				if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+					t.Fatalf("unmarshal %s SSE data: %v", wantType, err)
+				}
+				return parsed
+			}
+		}
+		t.Fatalf("did not observe SSE event %q", wantType)
+		return nil
+	}
+
+	const clientA = "tab-client-alpha-123"
+
+	// 1. Note create + update + delete propagate origin_client_id
+	createNote := doReqWithClient(http.MethodPost, "/api/v1/notes", map[string]any{
+		"title":   "Nota SSE",
+		"content": "v1",
+	}, clientA)
+	if createNote.Code != http.StatusCreated {
+		t.Fatalf("create note status = %d", createNote.Code)
+	}
+	var note domain.Note
+	_ = json.Unmarshal(createNote.Body.Bytes(), &note)
+	if data := waitForEvent("note.created"); data["origin_client_id"] != clientA {
+		t.Fatalf("note.created origin_client_id = %v, want %q", data["origin_client_id"], clientA)
+	}
+
+	patchNote := doReqWithClient(http.MethodPatch, "/api/v1/notes/"+note.ID, map[string]any{
+		"content":          "v2",
+		"expected_version": 1,
+	}, clientA)
+	if patchNote.Code != http.StatusOK {
+		t.Fatalf("patch note status = %d", patchNote.Code)
+	}
+	if data := waitForEvent("note.updated"); data["origin_client_id"] != clientA {
+		t.Fatalf("note.updated origin_client_id = %v, want %q", data["origin_client_id"], clientA)
+	}
+
+	delNote := doReqWithClient(http.MethodDelete, "/api/v1/notes/"+note.ID, nil, clientA)
+	if delNote.Code != http.StatusNoContent {
+		t.Fatalf("delete note status = %d", delNote.Code)
+	}
+	if data := waitForEvent("note.deleted"); data["origin_client_id"] != clientA {
+		t.Fatalf("note.deleted origin_client_id = %v, want %q", data["origin_client_id"], clientA)
+	}
+
+	// 2. Text file content update propagates origin_client_id
+	createFile := doReqWithClient(http.MethodPost, "/api/v1/files/text", map[string]any{
+		"name":    "doc.txt",
+		"content": "v1",
+	}, clientA)
+	if createFile.Code != http.StatusCreated {
+		t.Fatalf("create file status = %d", createFile.Code)
+	}
+	var file domain.File
+	_ = json.Unmarshal(createFile.Body.Bytes(), &file)
+	if data := waitForEvent("file.created"); data["origin_client_id"] != clientA {
+		t.Fatalf("file.created origin_client_id = %v, want %q", data["origin_client_id"], clientA)
+	}
+
+	putFile := doReqWithClient(http.MethodPut, "/api/v1/files/"+file.ID+"/content", map[string]any{
+		"content":          "v2",
+		"expected_version": 1,
+	}, clientA)
+	if putFile.Code != http.StatusOK {
+		t.Fatalf("put file status = %d", putFile.Code)
+	}
+	if data := waitForEvent("file.updated"); data["origin_client_id"] != clientA {
+		t.Fatalf("file.updated origin_client_id = %v, want %q", data["origin_client_id"], clientA)
+	}
+
+	// 3. Preferences update propagates origin_client_id
+	patchPref := doReqWithClient(http.MethodPatch, "/api/v1/account/preferences", map[string]any{
+		"theme_color": "sky",
+	}, clientA)
+	if patchPref.Code != http.StatusOK {
+		t.Fatalf("patch preferences status = %d", patchPref.Code)
+	}
+	if data := waitForEvent("preferences.updated"); data["origin_client_id"] != clientA {
+		t.Fatalf("preferences.updated origin_client_id = %v, want %q", data["origin_client_id"], clientA)
+	}
+}

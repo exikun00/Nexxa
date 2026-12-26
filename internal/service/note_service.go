@@ -155,12 +155,12 @@ func (s *NoteService) Create(ctx context.Context, ownerID string, in CreateNoteI
 		return domain.Note{}, err
 	}
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "note.created", map[string]any{
+		s.hub.PublishUser(ownerID, "note.created", attachOriginClientID(ctx, map[string]any{
 			"note_id":           note.ID,
 			"version":           note.Version,
 			"updated_at":        note.UpdatedAt,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return note, nil
 }
@@ -278,12 +278,12 @@ func (s *NoteService) Update(ctx context.Context, ownerID, noteID string, in Upd
 		return domain.Note{}, err
 	}
 	if s.hub != nil {
-		s.hub.PublishUser(ownerID, "note.updated", map[string]any{
+		s.hub.PublishUser(ownerID, "note.updated", attachOriginClientID(ctx, map[string]any{
 			"note_id":           updated.ID,
 			"version":           updated.Version,
 			"updated_at":        updated.UpdatedAt,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return updated, nil
 }
@@ -295,10 +295,10 @@ func (s *NoteService) Delete(ctx context.Context, ownerID, noteID string) error 
 		return domain.NewError(http.StatusNotFound, domain.ErrCodeNotFound, "Nota no encontrada.")
 	}
 	if err == nil && s.hub != nil {
-		s.hub.PublishUser(ownerID, "note.deleted", map[string]any{
+		s.hub.PublishUser(ownerID, "note.deleted", attachOriginClientID(ctx, map[string]any{
 			"note_id":           noteID,
 			"origin_session_id": OriginSessionIDFromContext(ctx),
-		})
+		}))
 	}
 	return err
 }

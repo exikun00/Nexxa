@@ -17,6 +17,7 @@ const (
 )
 
 type originSessionCtxKey struct{}
+type originClientCtxKey struct{}
 
 // WithOriginSessionID attaches the caller's session ID to ctx so emitted SSE events can
 // identify which session originated a mutation.
@@ -34,6 +35,31 @@ func OriginSessionIDFromContext(ctx context.Context) string {
 	}
 	v, _ := ctx.Value(originSessionCtxKey{}).(string)
 	return v
+}
+
+// WithOriginClientID attaches the caller's per-tab/client correlation ID to ctx so emitted SSE
+// events can identify the exact tab or client instance that originated a mutation.
+func WithOriginClientID(ctx context.Context, clientID string) context.Context {
+	if clientID == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, originClientCtxKey{}, clientID)
+}
+
+// OriginClientIDFromContext retrieves the client correlation ID attached via WithOriginClientID.
+func OriginClientIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	v, _ := ctx.Value(originClientCtxKey{}).(string)
+	return v
+}
+
+func attachOriginClientID(ctx context.Context, payload map[string]any) map[string]any {
+	if cid := OriginClientIDFromContext(ctx); cid != "" {
+		payload["origin_client_id"] = cid
+	}
+	return payload
 }
 
 // RealtimeEvent represents one typed SSE message dispatched through EventHub.

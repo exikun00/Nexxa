@@ -268,6 +268,7 @@ export interface PreferencesRealtimePayload {
   time_format?: TimeFormat;
   timezone_offset_min?: number;
   trash_retention_days?: number;
+  origin_client_id?: string;
 }
 
 export interface NoteRealtimePayload {
@@ -275,12 +276,15 @@ export interface NoteRealtimePayload {
   version?: number;
   updated_at?: string;
   origin_session_id?: string;
+  origin_client_id?: string;
 }
 
 export interface FileRealtimePayload {
   file_id?: string;
   folder_id?: string | null;
   version?: number;
+  origin_session_id?: string;
+  origin_client_id?: string;
 }
 
 export interface PaginatedResponse<T> {

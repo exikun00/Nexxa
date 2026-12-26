@@ -129,24 +129,24 @@ func (s *TrashService) Restore(ctx context.Context, ownerID, itemType, itemID st
 		origin := OriginSessionIDFromContext(ctx)
 		switch itemType {
 		case "file":
-			s.hub.PublishUser(ownerID, "file.restored", map[string]any{
+			s.hub.PublishUser(ownerID, "file.restored", attachOriginClientID(ctx, map[string]any{
 				"file_id":           restoredFile.ID,
 				"folder_id":         restoredFile.FolderID,
 				"version":           restoredFile.Version,
 				"item":              restoredFile,
 				"origin_session_id": origin,
-			})
+			}))
 		case "folder":
-			s.hub.PublishUser(ownerID, "folder.restored", map[string]any{
+			s.hub.PublishUser(ownerID, "folder.restored", attachOriginClientID(ctx, map[string]any{
 				"folder_id":         restoredFolder.ID,
 				"parent_id":         restoredFolder.ParentID,
 				"origin_session_id": origin,
-			})
+			}))
 		case "note":
-			s.hub.PublishUser(ownerID, "note.restored", map[string]any{
+			s.hub.PublishUser(ownerID, "note.restored", attachOriginClientID(ctx, map[string]any{
 				"note_id":           itemID,
 				"origin_session_id": origin,
-			})
+			}))
 		}
 	}
 	return nil
@@ -163,25 +163,25 @@ func (s *TrashService) RestoreAll(ctx context.Context, ownerID string) (reposito
 	if s.hub != nil && res.RestoredCount > 0 {
 		origin := OriginSessionIDFromContext(ctx)
 		if res.FoldersCount > 0 {
-			s.hub.PublishUser(ownerID, "folder.restored", map[string]any{
+			s.hub.PublishUser(ownerID, "folder.restored", attachOriginClientID(ctx, map[string]any{
 				"all_trash":         true,
 				"count":             res.FoldersCount,
 				"origin_session_id": origin,
-			})
+			}))
 		}
 		if res.FilesCount > 0 {
-			s.hub.PublishUser(ownerID, "file.restored", map[string]any{
+			s.hub.PublishUser(ownerID, "file.restored", attachOriginClientID(ctx, map[string]any{
 				"all_trash":         true,
 				"count":             res.FilesCount,
 				"origin_session_id": origin,
-			})
+			}))
 		}
 		if res.NotesCount > 0 {
-			s.hub.PublishUser(ownerID, "note.restored", map[string]any{
+			s.hub.PublishUser(ownerID, "note.restored", attachOriginClientID(ctx, map[string]any{
 				"all_trash":         true,
 				"count":             res.NotesCount,
 				"origin_session_id": origin,
-			})
+			}))
 		}
 	}
 	return res, nil
@@ -231,13 +231,13 @@ func (s *TrashService) PurgeItem(ctx context.Context, ownerID, itemType, itemID 
 		origin := OriginSessionIDFromContext(ctx)
 		switch itemType {
 		case "file":
-			s.hub.PublishUser(ownerID, "file.purged", map[string]any{"file_id": itemID, "origin_session_id": origin})
+			s.hub.PublishUser(ownerID, "file.purged", attachOriginClientID(ctx, map[string]any{"file_id": itemID, "origin_session_id": origin}))
 			s.hub.PublishUser(ownerID, "storage.updated", map[string]any{})
 		case "folder":
-			s.hub.PublishUser(ownerID, "folder.purged", map[string]any{"folder_id": itemID, "origin_session_id": origin})
+			s.hub.PublishUser(ownerID, "folder.purged", attachOriginClientID(ctx, map[string]any{"folder_id": itemID, "origin_session_id": origin}))
 			s.hub.PublishUser(ownerID, "storage.updated", map[string]any{})
 		case "note":
-			s.hub.PublishUser(ownerID, "note.purged", map[string]any{"note_id": itemID, "origin_session_id": origin})
+			s.hub.PublishUser(ownerID, "note.purged", attachOriginClientID(ctx, map[string]any{"note_id": itemID, "origin_session_id": origin}))
 		}
 	}
 	return nil
@@ -262,7 +262,7 @@ func (s *TrashService) EmptyTrash(ctx context.Context, ownerID string) error {
 			s.hub.PublishShareRevoked(res.RevokedShareTokens...)
 		}
 		s.hub.PublishUser(ownerID, "storage.updated", map[string]any{})
-		s.hub.PublishUser(ownerID, "file.purged", map[string]any{"all_trash": true, "origin_session_id": OriginSessionIDFromContext(ctx)})
+		s.hub.PublishUser(ownerID, "file.purged", attachOriginClientID(ctx, map[string]any{"all_trash": true, "origin_session_id": OriginSessionIDFromContext(ctx)}))
 	}
 	return nil
 }

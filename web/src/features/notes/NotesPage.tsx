@@ -175,6 +175,8 @@ export function NotesPage() {
   const conflictOpenRef = useRef(false);
   const inFlightSaveRef = useRef<Promise<boolean> | null>(null);
   const inFlightSavesRef = useRef<Map<string, Promise<boolean>>>(new Map());
+  const pendingRemoteVersionByNoteRef = useRef<Map<string, number>>(new Map());
+  const deletingNoteIdsRef = useRef<Set<string>>(new Set());
   const bypassNavigationGuardRef = useRef(false);
   const flushingNavigationRef = useRef(false);
   const loadedNotesCountRef = useRef(0);
@@ -365,6 +367,7 @@ export function NotesPage() {
         };
         lastSavedRef.current = snapshot;
         lastSavedByNoteRef.current.set(detail.id, snapshot);
+        pendingRemoteVersionByNoteRef.current.delete(detail.id);
         if (lastExitFlushRef.current?.id === detail.id) {
           lastExitFlushRef.current = null;
         }
@@ -407,12 +410,25 @@ export function NotesPage() {
         const payload = event.data as NoteRealtimePayload;
         const currentId = activeNoteIdRef.current;
 
+        if (payload.origin_client_id && payload.origin_client_id === apiClient.getClientId()) {
+          return;
+        }
+
         if (event.type === 'note.updated' && currentId && payload.note_id === currentId) {
           const savedVersion = lastSavedRef.current?.version;
           if (typeof payload.version === 'number' && typeof savedVersion === 'number' && payload.version <= savedVersion) {
             return;
           }
-          if (saveStatusRef.current === 'dirty') {
+          if (inFlightSavesRef.current.has(currentId)) {
+            const incomingVersion =
+              typeof payload.version === 'number' ? payload.version : Number.MAX_SAFE_INTEGER;
+            const prevPending = pendingRemoteVersionByNoteRef.current.get(currentId) ?? 0;
+            if (incomingVersion > prevPending) {
+              pendingRemoteVersionByNoteRef.current.set(currentId, incomingVersion);
+            }
+            return;
+          }
+          if (saveStatusRef.current === 'dirty' || hasUnsavedChanges()) {
             clearAutosaveTimer();
             setConflictMessage(t('notes.conflictEditedWhileEditing'));
             setConflictOpen(true);
@@ -426,6 +442,9 @@ export function NotesPage() {
           currentId &&
           payload.note_id === currentId
         ) {
+          if (deletingNoteIdsRef.current.has(currentId)) {
+            return;
+          }
           clearAutosaveTimer();
           setActiveNote(null);
           notify(t('notes.deletedRemotely'), 'info');
@@ -438,7 +457,7 @@ export function NotesPage() {
         }
       }
     );
-  }, [realtime, scheduleSilentListRefresh, clearAutosaveTimer, loadNoteDetail, navigate, notify, t]);
+  }, [realtime, scheduleSilentListRefresh, clearAutosaveTimer, hasUnsavedChanges, loadNoteDetail, navigate, notify, t]);
 
   const persistNote = useCallback(
     async (
@@ -557,9 +576,20 @@ export function NotesPage() {
           };
 
           setActiveNote(normalizedUpdated);
-          if (inFlightSavesRef.current.get(id) === task) {
-            saveStatusRef.current = 'saved';
-            setSaveStatus('saved');
+          const editedWhileInFlight = !isSameNoteContent(
+            { title: nextTitle, content: nextContent, tags: nextTags, isPinned: nextPinned },
+            {
+              title: titleRef.current,
+              content: contentRef.current,
+              tags: tagsRef.current,
+              isPinned: isPinnedRef.current,
+            }
+          );
+          const isLatestTask = inFlightSavesRef.current.get(id) === task;
+          if (isLatestTask) {
+            const nextStatus: SaveStatus = editedWhileInFlight ? 'dirty' : 'saved';
+            saveStatusRef.current = nextStatus;
+            setSaveStatus(nextStatus);
           }
           setNotes((prev) =>
             prev.map((n) =>
@@ -576,8 +606,26 @@ export function NotesPage() {
                 : n
             )
           );
+
+          if (isLatestTask) {
+            const pendingRemoteVer = pendingRemoteVersionByNoteRef.current.get(id);
+            pendingRemoteVersionByNoteRef.current.delete(id);
+            if (
+              pendingRemoteVer !== undefined &&
+              (typeof resolvedVersion !== 'number' || pendingRemoteVer > resolvedVersion)
+            ) {
+              if (editedWhileInFlight || hasUnsavedChanges()) {
+                clearAutosaveTimer();
+                setConflictMessage(t('notes.conflictEditedWhileEditing'));
+                setConflictOpen(true);
+              } else {
+                void loadNoteDetail(id, true);
+              }
+            }
+          }
           return true;
         } catch (err) {
+          pendingRemoteVersionByNoteRef.current.delete(id);
           if (lastExitFlushRef.current?.id === id) {
             lastExitFlushRef.current = null;
           }
@@ -609,7 +657,7 @@ export function NotesPage() {
         }
       }
     },
-    [notify, t]
+    [clearAutosaveTimer, hasUnsavedChanges, loadNoteDetail, notify, t]
   );
 
   const flushActiveNote = useCallback(async (): Promise<boolean> => {
@@ -791,6 +839,7 @@ export function NotesPage() {
 
   const scheduleAutosave = useCallback(
     (id: string, nextTitle: string, nextContent: string, nextTags: string[], nextPinned: boolean) => {
+      saveStatusRef.current = 'dirty';
       setSaveStatus('dirty');
       clearAutosaveTimer();
       const debounceMs = nextContent.length > LARGE_NOTE_THRESHOLD ? 2000 : 800;
@@ -881,10 +930,12 @@ export function NotesPage() {
 
   const handleConfirmDeleteNote = async () => {
     if (!activeNote) return;
+    const noteIdToDelete = activeNote.id;
+    deletingNoteIdsRef.current.add(noteIdToDelete);
     setDeleting(true);
     clearAutosaveTimer();
     try {
-      await apiClient.delete(`/notes/${activeNote.id}`);
+      await apiClient.delete(`/notes/${noteIdToDelete}`);
       setConfirmDeleteOpen(false);
       notify(t('notes.deletedToast'), 'info');
       setActiveNote(null);
@@ -898,6 +949,7 @@ export function NotesPage() {
     } catch (err) {
       notify(err instanceof ApiError ? err.message : t('notes.deleteError'), 'danger');
     } finally {
+      deletingNoteIdsRef.current.delete(noteIdToDelete);
       setDeleting(false);
     }
   };
@@ -1305,6 +1357,7 @@ export function NotesPage() {
                 value={title}
                 onChange={(e) => {
                   const val = e.target.value;
+                  titleRef.current = val;
                   setTitle(val);
                   scheduleAutosave(activeNote.id, val, content, tags, isPinned);
                 }}
@@ -1388,6 +1441,7 @@ export function NotesPage() {
                   value={content}
                   onChange={(e) => {
                     const val = e.target.value;
+                    contentRef.current = val;
                     setContent(val);
                     scheduleAutosave(activeNote.id, title, val, tags, isPinned);
                   }}

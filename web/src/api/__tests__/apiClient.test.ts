@@ -464,4 +464,21 @@ describe('ApiClient', () => {
     expect(onUnauthorized).not.toHaveBeenCalled();
     expect(client.getAccessToken()).toBe('valid-jwt');
   });
+
+  it('exposes a unique per-instance clientId and attaches X-Client-ID header on requests', async () => {
+    const clientA = makeClient();
+    const clientB = makeClient();
+    expect(clientA.getClientId()).toBeTruthy();
+    expect(clientB.getClientId()).toBeTruthy();
+    expect(clientA.getClientId()).not.toBe(clientB.getClientId());
+
+    let seenHeader: string | null = null;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      seenHeader = new Headers(init?.headers).get('X-Client-ID');
+      return jsonResponse({ ok: true });
+    });
+
+    await clientA.patch('/notes/n1', { content: 'hola' });
+    expect(seenHeader).toBe(clientA.getClientId());
+  });
 });

@@ -27,7 +27,7 @@ COPY internal/ ./internal/
 COPY docs/ ./docs/
 COPY --from=web-builder /src/web/dist ./internal/embedfs/dist
 
-ARG VERSION=v1.0.1
+ARG VERSION=v1.0.2
 ARG TARGETOS=linux
 ARG TARGETARCH
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build \

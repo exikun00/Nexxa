@@ -1134,4 +1134,250 @@ describe('NotesPage', () => {
     expect(hashLink).toHaveAttribute('href', '#seccion');
     expect(hashLink).not.toHaveAttribute('target');
   });
+
+  it('does not trigger a false conflict when own SSE note.updated arrives while user keeps typing during an in-flight PATCH (with or without origin_client_id)', async () => {
+    const rt = createMockRealtime();
+    const initialNote = {
+      id: 'n-race',
+      title: 'Nueva nota',
+      content: 'Linea 1',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n-race') return initialNote;
+      return {
+        items: [{ ...initialNote, excerpt: 'Linea 1' }],
+        total: 1,
+        limit: 50,
+        offset: 0,
+      };
+    });
+
+    let resolveFirstPatch!: (value: unknown) => void;
+    let resolveSecondPatch!: (value: unknown) => void;
+    let patchCount = 0;
+
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockImplementation(() => {
+      patchCount += 1;
+      if (patchCount === 1) {
+        return new Promise((resolve) => {
+          resolveFirstPatch = resolve;
+        });
+      }
+      return new Promise((resolve) => {
+        resolveSecondPatch = resolve;
+      });
+    });
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n-race', rt.value);
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, ' A');
+
+    // Wait for debounced autosave #1 (expected_version: 1) to be in flight
+    await waitFor(
+      () => {
+        expect(patchSpy).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 2500 }
+    );
+    expect(patchSpy).toHaveBeenNthCalledWith(
+      1,
+      '/notes/n-race',
+      expect.objectContaining({
+        content: 'Linea 1 A',
+        expected_version: 1,
+      })
+    );
+
+    // User keeps typing while PATCH #1 is still in flight -> editor becomes dirty again
+    await user.type(textarea, ' B');
+
+    // Server broadcasts our OWN note.updated (v2) over SSE BEFORE PATCH #1's HTTP response resolves
+    // (tested WITHOUT origin_client_id to verify client-side defense-in-depth as well)
+    act(() => {
+      rt.emit('note.updated', { note_id: 'n-race', version: 2 });
+    });
+
+    // Must NOT open conflict modal!
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Now PATCH #1 resolves with version 2
+    await act(async () => {
+      resolveFirstPatch({
+        ...initialNote,
+        content: 'Linea 1 A',
+        version: 2,
+        updated_at: '2026-12-08T10:01:00.000Z',
+      });
+      await Promise.resolve();
+    });
+
+    // Must STILL have no conflict modal AND must NOT falsely show "Guardado" while " B" is unsaved
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByText(/cambios sin guardar/i)).toBeInTheDocument();
+
+    // Debounced autosave #2 MUST still fire (was not cancelled) with expected_version: 2
+    await waitFor(
+      () => {
+        expect(patchSpy).toHaveBeenCalledTimes(2);
+      },
+      { timeout: 2500 }
+    );
+    expect(patchSpy).toHaveBeenNthCalledWith(
+      2,
+      '/notes/n-race',
+      expect.objectContaining({
+        content: 'Linea 1 A B',
+        expected_version: 2,
+      })
+    );
+
+    // Own SSE with origin_client_id arriving during PATCH #2 is also ignored
+    act(() => {
+      rt.emit('note.updated', {
+        note_id: 'n-race',
+        version: 3,
+        origin_client_id: apiClient.getClientId(),
+      });
+    });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveSecondPatch({
+        ...initialNote,
+        content: 'Linea 1 A B',
+        version: 3,
+        updated_at: '2026-12-08T10:02:00.000Z',
+      });
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.getByText(/^guardado$/i)).toBeInTheDocument();
+  });
+
+  it('still opens conflict modal when a genuine remote version > our resolved PATCH version arrives while PATCH is in flight', async () => {
+    const rt = createMockRealtime();
+    const initialNote = {
+      id: 'n-real-conflict',
+      title: 'Compartida',
+      content: 'Base',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n-real-conflict') return initialNote;
+      return { items: [{ ...initialNote, excerpt: 'Base' }], total: 1, limit: 50, offset: 0 };
+    });
+
+    let resolveFirstPatch!: (value: unknown) => void;
+    const patchSpy = vi.spyOn(apiClient, 'patch').mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveFirstPatch = resolve;
+        })
+    );
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n-real-conflict', rt.value);
+
+    const textarea = await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.type(textarea, ' local1');
+
+    await waitFor(
+      () => {
+        expect(patchSpy).toHaveBeenCalledTimes(1);
+      },
+      { timeout: 2500 }
+    );
+
+    // User types more locally while PATCH #1 (v1 -> v2) is in flight
+    await user.type(textarea, ' local2');
+
+    // Another device saves v3 before PATCH #1's response returns
+    act(() => {
+      rt.emit('note.updated', {
+        note_id: 'n-real-conflict',
+        version: 3,
+        origin_client_id: 'other-device-client',
+      });
+    });
+
+    await act(async () => {
+      resolveFirstPatch({
+        ...initialNote,
+        content: 'Base local1',
+        version: 2,
+        updated_at: '2026-12-08T10:01:00.000Z',
+      });
+      await Promise.resolve();
+    });
+
+    const dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByRole('heading', { name: /modificada desde otro dispositivo/i })).toBeInTheDocument();
+  });
+
+  it('does not show a false "deleted from another device" toast when own SSE note.deleted arrives before DELETE resolves', async () => {
+    const rt = createMockRealtime();
+    const initialNote = {
+      id: 'n-self-del',
+      title: 'Para borrar',
+      content: 'Hola',
+      is_pinned: false,
+      tags: [],
+      version: 1,
+      created_at: '2026-12-08T10:00:00.000Z',
+      updated_at: '2026-12-08T10:00:00.000Z',
+    };
+
+    vi.spyOn(apiClient, 'get').mockImplementation(async (path) => {
+      if (path === '/notes/tags') return { items: [] };
+      if (path === '/notes/n-self-del') return initialNote;
+      return { items: [{ ...initialNote, excerpt: 'Hola' }], total: 1, limit: 50, offset: 0 };
+    });
+
+    let resolveDelete!: () => void;
+    vi.spyOn(apiClient, 'delete').mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDelete = resolve;
+        })
+    );
+
+    const user = userEvent.setup();
+    renderNotes('/notes/n-self-del', rt.value);
+
+    await screen.findByLabelText(/contenido markdown de la nota/i);
+    await user.click(screen.getByRole('button', { name: /eliminar nota/i }));
+    const dialog = await screen.findByRole('dialog');
+    await user.click(within(dialog).getByRole('button', { name: /eliminar nota/i }));
+
+    // Own note.deleted SSE arrives BEFORE DELETE HTTP 204 returns
+    act(() => {
+      rt.emit('note.deleted', { note_id: 'n-self-del' });
+    });
+
+    expect(screen.queryByText(/eliminada desde otro dispositivo/i)).not.toBeInTheDocument();
+
+    await act(async () => {
+      resolveDelete();
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/nota enviada a la papelera/i)).toBeInTheDocument();
+    expect(screen.queryByText(/eliminada desde otro dispositivo/i)).not.toBeInTheDocument();
+  });
 });
